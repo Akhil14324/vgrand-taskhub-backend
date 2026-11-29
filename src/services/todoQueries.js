@@ -46,6 +46,10 @@ const TODO_SELECT = `
          (SELECT COUNT(*)::int FROM todo_blockers bl WHERE bl.todo_id = t.id AND bl.resolved_at IS NULL) AS open_blocker_count,
          (SELECT json_agg(json_build_object('id', dp.id, 'title', dp.title, 'due_date', dp.due_date, 'is_done', dp.is_done) ORDER BY dp.id)
           FROM todo_dependencies td JOIN todos dp ON dp.id = td.depends_on_id WHERE td.todo_id = t.id) AS depends_on,
+         (SELECT json_agg(json_build_object('id', wb.id, 'name', COALESCE(wu.name, wb.blocked_by_name), 'user_id', wb.blocked_by_user_id, 'note', wb.note) ORDER BY wb.id)
+          FROM todo_blockers wb LEFT JOIN users wu ON wu.id = wb.blocked_by_user_id
+          WHERE wb.todo_id = t.id AND wb.resolved_at IS NULL AND wb.kind IN ('dependency', 'waiting_on') AND wb.blocked_by_todo_id IS NULL
+            AND (wb.blocked_by_user_id IS NOT NULL OR wb.blocked_by_name IS NOT NULL)) AS waiting_on,
          (SELECT COUNT(*)::int FROM todos c WHERE c.parent_id = t.id) AS subtask_count,
          (SELECT COUNT(*)::int FROM todos c WHERE c.parent_id = t.id AND c.is_done) AS subtask_done_count,
          (SELECT COUNT(*)::int FROM todo_comments tc WHERE tc.todo_id = t.id) AS comment_count,
