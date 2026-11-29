@@ -23,6 +23,7 @@ const planRoutes = require('./routes/plan');
 const workflowRoutes = require('./routes/workflows');
 const assistantRoutes = require('./routes/assistant');
 const reportRoutes = require('./routes/reports');
+const departmentRoutes = require('./routes/departments');
 const monitorRoutes = require('./routes/monitor');
 const orgRoutes = require('./routes/org');
 const orgStructureRoutes = require('./routes/orgStructure');
@@ -219,6 +220,10 @@ app.use('/api/plan', planRoutes);
 app.use('/api/workflows', workflowRoutes);
 app.use('/api/assistant', rateLimit({ windowMs: 15 * 60 * 1000, max: 120, standardHeaders: true, legacyHeaders: false, message: { error: 'Too many requests to the assistant. Try again in a few minutes.' } }), assistantRoutes);
 app.use('/api/reports', reportRoutes);
+app.use('/api/departments/analyze', rateLimit({ windowMs: 15 * 60 * 1000, max: 60, standardHeaders: true, legacyHeaders: false, message: { error: 'Too many analysis requests. Try again in a few minutes.' } }));
+// Only suggestions that ask the AI are counted; the free ones typed against as a task is written are not.
+app.use('/api/departments/suggest', rateLimit({ windowMs: 15 * 60 * 1000, max: 60, skip: (req) => !req.body?.ai, standardHeaders: true, legacyHeaders: false, message: { error: 'Too many AI requests. Try again in a few minutes.' } }));
+app.use('/api/departments', departmentRoutes);
 app.use('/api/monitor', monitorRoutes);
 app.use('/api/engage', engageRoutes);
 app.use('/api/templates', templateRoutes);

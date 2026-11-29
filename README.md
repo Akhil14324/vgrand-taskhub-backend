@@ -145,6 +145,9 @@ Statuses: `todo` · `in_progress` · `blocked` · `in_review` · `on_hold` · `d
 
 The Team Monitor (`/api/monitor`) follows the hierarchy: leadership sees people strictly below them, business heads those below them in their business; nobody sees upward.
 
+### Business & departments (`/api/departments`, migration 079)
+Departments belong to a business (`departments`, with `department_members` for people and managers). `task_classifications` holds what a person confirmed and what the analysis suggests; **no task row is changed**. A business task's business stays `todos.business_id`; for a personal task the business is only a label, so visibility never changes. Endpoints and permissions are described at the top of `routes/departments.js` and `services/departments.js`. `POST /api/todos` also accepts `department_id` (and `class_business_id` for a personal task). `POST /analyze` suggests for unplaced tasks (OpenAI when `OPENAI_API_KEY` is set, else the rules in `utils/classify.js`); suggestions apply only after `POST /approve`. History entries use the event kind `classified`.
+
 ### Notes (`/api/notes`)
 A private notepad (migration 060): only the person who wrote a note sees it.
 - `GET /` (`?q=` searches title and text; pinned first), `POST /` `{ title?, body? }`, `GET|PATCH|DELETE /:id` (`PATCH` takes `title`, `body`, `pinned`; delete hides the note)
