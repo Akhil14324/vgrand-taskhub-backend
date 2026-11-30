@@ -194,8 +194,26 @@ SQL files in `src/migrations/` run in filename order and are tracked in the `mig
 
 ## AI agents (MCP)
 
-AI agents (Claude and other MCP clients) can read a person's to-dos at `<backend>/mcp`. Read only: the tools are
-`list_my_todos`, `get_todo` and `search_todos`, with the same visibility rules as the app.
+AI agents (Claude and other MCP clients) can work with a person's TaskHub at `<backend>/mcp`. They always run **as that
+person**, through the same service functions and permission checks as the web app (`src/services/todoWrites.js`,
+`listWrites.js`, `todoTimelineWrites.js`, `recycle.js`: the web routes call them too).
+
+- **Reading** (every connection): `list_my_todos`, `list_todos` (filters, cursor paging; "visible" is everything the person
+  may see, the whole app only with the `view_all_todos` permission), `get_todo`, `search_todos`, `list_comments`,
+  `list_attachments`, `list_blockers`, `list_lists`, `list_sections`, `list_labels`, `list_businesses`, `get_business`,
+  `list_users`, `get_user`, `get_team_monitor`, `get_person_monitor`, `list_recycle_bin`.
+- **Writing** (only when `MCP_WRITES_ENABLED=true` **and** the person ticked "Also let it create, change and delete" on the
+  sign-in page, scope `todos:write`; otherwise these tools are not registered at all): `create_todo`, `create_subtask`,
+  `add_comment`, `add_attachment_by_url` (https only), `add_blocker`, `create_list`, `create_section`, `update_todo`,
+  `set_todo_status`, `set_todo_done`, `assign_todo`, `reorder_todos`, `resolve_blocker`, `update_list`, `update_section`,
+  `rename_label`, `delete_todo`, `delete_comment`, `delete_attachment`, `delete_list`, `delete_section`, `delete_label`,
+  `restore_todo`, plus `list_my_mcp_actions`.
+- **Deleting:** a deleted to-do sits in the recycle bin for 90 days (`delete_todo` says so and gives the entry id for
+  `restore_todo`). Comments, attachments, lists, sections and labels are archived in `deleted_rows` too but have no restore tool.
+- **Audit:** every create, update, delete and restore writes one row to `mcp_audit_log` (user, connection, tool, entity,
+  entity id, before / after JSON, `via = 'mcp'`) in the same transaction as the change. The table is append-only.
+- **Limits:** 60 write calls per person per 15 minutes (in memory, per server process), on top of the 300 requests per
+  15 minutes for everything.
 
 Switch it on with these host variables, then redeploy:
 
@@ -205,6 +223,7 @@ Switch it on with these host variables, then redeploy:
 | `MCP_ENABLED` | `true` |
 | `MCP_ALLOWED_USERNAMES` | pilot usernames, comma separated, or `*` |
 | `MCP_PUBLIC_URL` | the public https address, if Railway's own domain is not the one to use |
+| `MCP_WRITES_ENABLED` | `true` to offer the write tools (default off). Migration 078 adds `agent_grants.scope` and `mcp_audit_log`; connections made before it stay read-only |
 
 A person adds `<backend>/mcp` as a connector in their AI app, signs in on the TaskHub page and presses Allow.
 Agent tokens work only on `/mcp` (access 1 hour, refresh 30 days, stored hashed). `GET /api/agents` lists a
