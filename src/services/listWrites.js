@@ -29,6 +29,23 @@ async function ownsList(listId, userId, d = real) {
 }
 
 /**
+ * Where a to-do sits in *my* lists. A section implies its list. Returns { listId, sectionId }
+ * or { error } when the list/section is not mine.
+ */
+async function resolvePlacement(userId, listId, sectionId, d = real) {
+  if (sectionId) {
+    const result = await d.db.query(
+      'SELECT s.id, s.list_id FROM todo_sections s WHERE s.id = $1 AND s.owner_id = $2',
+      [sectionId, userId]
+    );
+    if (!result.rows.length) return { error: 'Section not found' };
+    return { listId: result.rows[0].list_id, sectionId };
+  }
+  if (!(await ownsList(listId, userId, d))) return { error: 'List not found' };
+  return { listId: listId || null, sectionId: null };
+}
+
+/**
  * Make room for a new section: `position` is the zero-based place it should take among the owner's
  * sections of the same board (a list's, or the Inbox's). Returns the sort_order to give it.
  */
@@ -204,7 +221,7 @@ async function deleteLabel(actor, labelName, d = real) {
 }
 
 module.exports = {
-  LIST_COLORS, parseLabels, ownsList, sectionSlot, changeableSection, businessAudience,
+  LIST_COLORS, parseLabels, ownsList, resolvePlacement, sectionSlot, changeableSection, businessAudience,
   createList, updateList, deleteList, createSection, createBusinessSection, updateSection, deleteSection,
   renameLabel, deleteLabel,
 };

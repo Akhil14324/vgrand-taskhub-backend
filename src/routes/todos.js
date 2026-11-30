@@ -25,68 +25,22 @@ const {
 
 const { announce, announceTo } = require('../services/realtime');
 const {
-  LIST_COLORS, parseLabels, ownsList, sectionSlot, changeableSection, businessAudience,
+  LIST_COLORS, parseLabels, ownsList, resolvePlacement, sectionSlot, changeableSection, businessAudience,
   createList, updateList, deleteList, createSection, createBusinessSection, updateSection, deleteSection,
   renameLabel, deleteLabel,
 } = require('../services/listWrites');
 const {
-  deleteTodo, addComment, deleteComment, toggleTodo, finishTodo, ensureMember, addMentionedMembers, COMMENT_SELECT,
+  deleteTodo, addComment, deleteComment, toggleTodo, updateTodo, finishTodo, ensureMember, addMentionedMembers, COMMENT_SELECT,
 } = require('../services/todoWrites');
+
+const {
+  RECURRENCES, parsePriority, parseDate, parseTime, parseDuration, parseReminder, parseOffsets,
+} = require('../services/todoInput');
 
 const router = express.Router();
 
-const RECURRENCES = ['daily', 'weekdays', 'weekly', 'monthly'];
-// Minutes before the due time at which an extra reminder may fire.
-const REMINDER_OFFSETS = [5, 10, 15, 30, 60, 120, 1440, 2880];
 const FILTER_DUE = ['any', 'overdue', 'today', 'week', 'nodate'];
 const FILTER_ASSIGNED = ['any', 'mine', 'others', 'shared'];
-
-function parsePriority(value, fallback = 4) {
-  const n = parseInt(value, 10);
-  return n >= 1 && n <= 4 ? n : fallback;
-}
-
-function parseDate(value) {
-  if (!value) return null;
-  const s = String(value).slice(0, 10);
-  return /^\d{4}-\d{2}-\d{2}$/.test(s) ? s : null;
-}
-
-function parseTime(value) {
-  if (!value) return null;
-  const m = String(value).match(/^(\d{1,2}):(\d{2})/);
-  if (!m) return null;
-  const h = Number(m[1]);
-  const min = Number(m[2]);
-  if (h > 23 || min > 59) return null;
-  return `${String(h).padStart(2, '0')}:${String(min).padStart(2, '0')}`;
-}
-
-/** Labels are lower-case words (letters, digits, - and _), at most 10 per to-do. */
-
-function parseDuration(value) {
-  if (value === null || value === '' || value === undefined) return null;
-  const n = parseInt(value, 10);
-  return n >= 1 && n <= 14400 ? n : null;
-}
-
-const REMIND_REPEATS = ['daily', 'weekly', 'monthly'];
-
-/** The stand-alone reminder: a date, a time, and an optional repeat. Needs both date and time to count. */
-function parseReminder(body, current = {}) {
-  const date = body.remind_date !== undefined ? parseDate(body.remind_date) : (current.remind_date || null);
-  const time = body.remind_time !== undefined ? parseTime(body.remind_time) : (current.remind_time || null);
-  const repeat = body.remind_repeat !== undefined
-    ? (REMIND_REPEATS.includes(body.remind_repeat) ? body.remind_repeat : null)
-    : (current.remind_repeat || null);
-  if (!date || !time) return { date: null, time: null, repeat: null };
-  return { date, time, repeat };
-}
-
-function parseOffsets(value) {
-  if (!Array.isArray(value)) return [];
-  return [...new Set(value.map(Number).filter((n) => REMINDER_OFFSETS.includes(n)))].sort((a, b) => a - b);
-}
 
 /** Saved filters are evaluated on the client; only known keys and values are stored. */
 function parseFilterConfig(raw) {
@@ -118,24 +72,6 @@ async function visibleTodo(req, res, actor) {
     return null;
   }
   return todo;
-}
-
-
-/**
- * Where a to-do sits in *my* lists. A section implies its list. Returns { listId, sectionId }
- * or { error } when the list/section is not mine.
- */
-async function resolvePlacement(userId, listId, sectionId) {
-  if (sectionId) {
-    const result = await db.query(
-      'SELECT s.id, s.list_id FROM todo_sections s WHERE s.id = $1 AND s.owner_id = $2',
-      [sectionId, userId]
-    );
-    if (!result.rows.length) return { error: 'Section not found' };
-    return { listId: result.rows[0].list_id, sectionId };
-  }
-  if (!(await ownsList(listId, userId))) return { error: 'List not found' };
-  return { listId: listId || null, sectionId: null };
 }
 
 /** Everyone on the parent also sits on its new sub-task; my own copy keeps the parent's placement. */
@@ -709,162 +645,16 @@ router.get('/:id(\\d+)', authenticate, async (req, res, next) => {
   }
 });
 
-// PUT /api/todos/:id — edit; list_id / section_id only move it in *my* lists (personal to-dos)
+// PUT /api/todos/:id — edit; list_id / section_id only move it in *my* lists (personal to-dos).
+// The logic is updateTodo in services/todoWrites.js.
 router.put('/:id(\\d+)', authenticate, async (req, res, next) => {
   try {
     const actor = await actorOf(req, res);
     if (!actor) return;
     const existing = await visibleTodo(req, res, actor);
     if (!existing) return;
-    if (!existing.permissions.can_edit) {
-      return res.status(403).json({ error: 'Only the person who set this, or someone senior to them, can edit it' });
-    }
-
-    const title = req.body.title !== undefined ? sanitizeText(req.body.title, 500) : existing.title;
-    if (!title) return res.status(400).json({ error: 'Title cannot be empty' });
-    const notes = req.body.notes !== undefined ? sanitizeText(req.body.notes, 5000) : existing.notes;
-    const dueDate = req.body.due_date !== undefined ? parseDate(req.body.due_date) : existing.due_date;
-    const dueTime = req.body.due_time !== undefined ? parseTime(req.body.due_time) : existing.due_time;
-    const priority = req.body.priority !== undefined ? parsePriority(req.body.priority, existing.priority) : existing.priority;
-    const recurrence = req.body.recurrence !== undefined
-      ? (RECURRENCES.includes(req.body.recurrence) ? req.body.recurrence : null)
-      : existing.recurrence;
-    const labels = req.body.labels !== undefined ? parseLabels(req.body.labels) : existing.labels;
-    const deadline = req.body.deadline_date !== undefined ? parseDate(req.body.deadline_date) : existing.deadline_date;
-    const deadlineTime = !deadline ? null : req.body.deadline_time !== undefined ? parseTime(req.body.deadline_time) : (existing.deadline_time || null);
-    const startDate = req.body.start_date !== undefined ? parseDate(req.body.start_date) : (existing.start_date || null);
-    const duration = req.body.duration_minutes !== undefined ? parseDuration(req.body.duration_minutes) : existing.duration_minutes;
-    const offsets = dueTime
-      ? (req.body.reminder_offsets !== undefined ? parseOffsets(req.body.reminder_offsets) : existing.reminder_offsets)
-      : [];
-    const requiresApproval = existing.business_id && !existing.parent_id && req.body.requires_approval !== undefined
-      ? !!req.body.requires_approval
-      : existing.requires_approval;
-    let businessSectionId = existing.business_section_id || null;
-    if (existing.business_id && req.body.business_section_id !== undefined) {
-      const wanted = parseInt(req.body.business_section_id, 10) || null;
-      if (wanted !== businessSectionId) {
-        if (!(existing.permissions.can_edit || existing.permissions.can_assign)) return res.status(403).json({ error: 'You cannot move this one' });
-        if (wanted) {
-          const ok = await db.query('SELECT 1 FROM todo_sections WHERE id = $1 AND business_id = $2', [wanted, existing.business_id]);
-          if (!ok.rows.length) return res.status(404).json({ error: 'Section not found' });
-        }
-        businessSectionId = wanted;
-      }
-    }
-    const remind = parseReminder(req.body, existing);
-    const remindChanged = remind.date !== (existing.remind_date || null) || remind.time !== (existing.remind_time || null)
-      || remind.repeat !== (existing.remind_repeat || null);
-    const scheduleChanged = dueDate !== existing.due_date || dueTime !== existing.due_time;
-    const offsetsChanged = JSON.stringify(offsets) !== JSON.stringify(existing.reminder_offsets);
-
-    // Validate placement / nesting / assignment before touching anything.
-    const touchesPlacement = !existing.business_id && (req.body.list_id !== undefined || req.body.section_id !== undefined);
-    let place = null;
-    if (touchesPlacement) {
-      const listId = req.body.list_id !== undefined ? (parseInt(req.body.list_id, 10) || null) : existing.list_id;
-      const sectionId = req.body.section_id !== undefined
-        ? (parseInt(req.body.section_id, 10) || null)
-        : (listId === existing.list_id ? existing.section_id : null);
-      place = await resolvePlacement(actor.id, listId, sectionId);
-      if (place.error) return res.status(404).json({ error: place.error });
-    }
-
-    let newParent;
-    if (req.body.parent_id !== undefined) {
-      newParent = parseInt(req.body.parent_id, 10) || null;
-      if (newParent) {
-        if (newParent === existing.id) return res.status(400).json({ error: 'A to-do cannot be its own sub-task' });
-        const parent = await getTodoFor(newParent, actor.id, actor);
-        if (!parent) return res.status(404).json({ error: 'To-do not found' });
-        if (!parent.permissions.can_add_subtask) return res.status(403).json({ error: 'You cannot add to that to-do' });
-        if ((parent.business_id || null) !== (existing.business_id || null)) {
-          return res.status(400).json({ error: 'A to-do cannot move between personal and business' });
-        }
-        if ((await descendantIds(existing.id)).includes(parent.id)) {
-          return res.status(400).json({ error: 'A to-do cannot go inside its own sub-tasks' });
-        }
-        if ((await depthOf(parent.id)) + 1 + (await heightOf(existing.id)) > MAX_DEPTH) {
-          return res.status(400).json({ error: `Sub-tasks can go ${MAX_DEPTH} levels deep` });
-        }
-        if (!existing.business_id) place = { listId: parent.list_id, sectionId: parent.section_id };
-      }
-    }
-
-    let newAssignee = null;
-    if (req.body.assigned_user_id !== undefined && existing.business_id) {
-      newAssignee = parseInt(req.body.assigned_user_id, 10) || null;
-      if (newAssignee !== existing.assignee_id) {
-        if (!existing.permissions.can_assign) return res.status(403).json({ error: 'You cannot give this to someone else' });
-        if (newAssignee && !(await isAssignable(newAssignee, existing.business_id))) {
-          return res.status(400).json({ error: 'That person is not part of this business' });
-        }
-      }
-    }
-
-    await db.query(
-      `UPDATE todos SET title = $1, notes = $2, due_date = $3, due_time = $4, priority = $5, recurrence = $6,
-         labels = $7, deadline_date = $8, duration_minutes = $9, reminder_offsets = $10, requires_approval = $14,
-         reminded_at = CASE WHEN $11::boolean THEN NULL ELSE reminded_at END,
-         last_overdue_notification_at = CASE WHEN $11::boolean THEN NULL ELSE last_overdue_notification_at END,
-         reminders_sent = CASE WHEN $11::boolean OR $12::boolean THEN '{}'::int[] ELSE reminders_sent END,
-         remind_date = $15, remind_time = $16, remind_repeat = $17,
-         remind_sent_at = CASE WHEN $18::boolean THEN NULL ELSE remind_sent_at END,
-         business_section_id = $19, start_date = $20, deadline_time = $21
-       WHERE id = $13`,
-      [title, notes || '', dueDate, dueTime, priority, recurrence, labels, deadline, duration, offsets,
-        scheduleChanged, offsetsChanged, existing.id, requiresApproval,
-        remind.date, remind.time, remind.repeat, remindChanged, businessSectionId, startDate, deadlineTime]
-    );
-    // The tasks that wait for this one move with it.
-    if (dueDate !== existing.due_date) await followDueChange(existing, existing.due_date, dueDate, actor.id);
-    if (startDate !== (existing.start_date || null)) {
-      await logEvent({ todoId: existing.id, userId: actor.id, subjectId: existing.assignee_id, kind: 'start_changed', from: existing.start_date || null, to: startDate });
-    }
-    if (newParent !== undefined) {
-      await db.query('UPDATE todos SET parent_id = $1 WHERE id = $2', [newParent, existing.id]);
-    }
-
-    // Timeline: schedule and priority changes are what a manager asks about ("why was this moved?").
-    const when = (d, t) => (d ? `${d}${t ? ` ${t}` : ''}` : null);
-    const evt = { todoId: existing.id, userId: actor.id, subjectId: existing.assignee_id };
-    if (scheduleChanged) {
-      await logEvent({ ...evt, kind: 'due_changed', from: when(existing.due_date, existing.due_time), to: when(dueDate, dueTime) });
-    }
-    if (deadline !== existing.deadline_date) {
-      await logEvent({ ...evt, kind: 'deadline_changed', from: existing.deadline_date, to: deadline });
-    }
-    if (priority !== existing.priority) {
-      await logEvent({ ...evt, kind: 'priority_changed', from: `P${existing.priority}`, to: `P${priority}` });
-    }
-    if (title !== existing.title || (notes || '') !== (existing.notes || '')) {
-      await logEvent({ ...evt, kind: 'edited', note: title !== existing.title ? 'Title changed' : 'Description changed' });
-    }
-
-    if (place) {
-      await db.query(
-        'UPDATE todo_members SET list_id = $1, section_id = $2 WHERE todo_id = $3 AND user_id = $4',
-        [place.listId, place.sectionId, existing.id, actor.id]
-      );
-      // Sub-tasks, however deep, stay with their parent in my lists.
-      await db.query(
-        'UPDATE todo_members SET list_id = $1, section_id = $2 WHERE user_id = $3 AND todo_id = ANY($4::int[])',
-        [place.listId, place.sectionId, actor.id, await descendantIds(existing.id)]
-      );
-    }
-
-    if (existing.business_id && req.body.assigned_user_id !== undefined && newAssignee !== existing.assignee_id) {
-      if (newAssignee) await assignTodo({ id: existing.id, title }, newAssignee, actor);
-      else {
-        await db.query('UPDATE todos SET assignee_id = NULL, assigned_at = NULL, started_at = NULL WHERE id = $1', [existing.id]);
-        await logEvent({ ...evt, kind: 'assigned', from: existing.assignee_name, to: null, note: 'Open to the business' });
-      }
-    }
-
-    await addMentionedMembers({ id: existing.id, title }, `${title} ${notes || ''}`, req.body.mention_ids, actor);
-
-    await announce(existing.id);
-    res.json({ todo: await getTodoFor(existing.id, actor.id, actor) });
+    const out = await updateTodo(actor, existing, req.body);
+    res.status(out.status).json(out.body);
   } catch (err) {
     next(err);
   }

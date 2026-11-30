@@ -6,13 +6,20 @@ const db = require('../db');
 const { notify } = require('../utils/notify');
 const { sanitizeText } = require('../middleware/sanitize');
 const { resolveMentions } = require('../utils/mentions');
-const { audienceIds, descendantIds, memberIds, getTodoFor } = require('./todoQueries');
+const {
+  audienceIds, descendantIds, memberIds, getTodoFor, depthOf, heightOf,
+} = require('./todoQueries');
 const { clearWarnings } = require('./todoGovernance');
 const { completionSnapshot } = require('../utils/timeline');
 const { todayInAppZone, nextOccurrence } = require('../utils/recurrence');
 const { stepGoUrl } = require('../utils/quickAction');
 const { isLeader } = require('../utils/org');
-const { reviewersFor } = require('./todoGovernance');
+const { reviewersFor, MAX_DEPTH, isAssignable } = require('./todoGovernance');
+const { followDueChange } = require('./dependencies');
+const {
+  RECURRENCES, parsePriority, parseDate, parseTime, parseDuration, parseReminder, parseOffsets,
+} = require('./todoInput');
+const { parseLabels, resolvePlacement } = require('./listWrites');
 const {
   logEvent, assignTodo, setStatus, resolveOpenBlockers, releaseDependents,
 } = require('./todoTimeline');
@@ -52,6 +59,7 @@ async function addMentionedMembers(todo, text, explicitIds, actor, { quietFor = 
 const real = {
   db, notify, audienceIds, descendantIds, clearWarnings, logEvent, assignTodo, announceTo, announce,
   memberIds, getTodoFor, resolveMentions, addMentionedMembers, ensureMember,
+  depthOf, heightOf, isAssignable, resolvePlacement, followDueChange,
   setStatus, isLeader, reopenTodo, submitForReview, finishTodo, requestStepReview,
 };
 
@@ -303,6 +311,162 @@ async function toggleTodo(actor, existing, d = real) {
   return { status: 200, body: { todo: await d.getTodoFor(existing.id, actor.id, actor), rolled_to: rolledTo } };
 }
 
+/**
+ * PUT /api/todos/:id — edit; list_id / section_id only move it in *my* lists (personal to-dos).
+ * `input` is the request body. `existing` is the to-do as getTodoFor() returns it for `actor`.
+ */
+async function updateTodo(actor, existing, input, d = real) {
+  if (!existing.permissions.can_edit) {
+    return { status: 403, body: { error: 'Only the person who set this, or someone senior to them, can edit it' } };
+  }
+
+  const title = input.title !== undefined ? sanitizeText(input.title, 500) : existing.title;
+  if (!title) return { status: 400, body: { error: 'Title cannot be empty' } };
+  const notes = input.notes !== undefined ? sanitizeText(input.notes, 5000) : existing.notes;
+  const dueDate = input.due_date !== undefined ? parseDate(input.due_date) : existing.due_date;
+  const dueTime = input.due_time !== undefined ? parseTime(input.due_time) : existing.due_time;
+  const priority = input.priority !== undefined ? parsePriority(input.priority, existing.priority) : existing.priority;
+  const recurrence = input.recurrence !== undefined
+    ? (RECURRENCES.includes(input.recurrence) ? input.recurrence : null)
+    : existing.recurrence;
+  const labels = input.labels !== undefined ? parseLabels(input.labels) : existing.labels;
+  const deadline = input.deadline_date !== undefined ? parseDate(input.deadline_date) : existing.deadline_date;
+  const deadlineTime = !deadline ? null : input.deadline_time !== undefined ? parseTime(input.deadline_time) : (existing.deadline_time || null);
+  const startDate = input.start_date !== undefined ? parseDate(input.start_date) : (existing.start_date || null);
+  const duration = input.duration_minutes !== undefined ? parseDuration(input.duration_minutes) : existing.duration_minutes;
+  const offsets = dueTime
+    ? (input.reminder_offsets !== undefined ? parseOffsets(input.reminder_offsets) : existing.reminder_offsets)
+    : [];
+  const requiresApproval = existing.business_id && !existing.parent_id && input.requires_approval !== undefined
+    ? !!input.requires_approval
+    : existing.requires_approval;
+  let businessSectionId = existing.business_section_id || null;
+  if (existing.business_id && input.business_section_id !== undefined) {
+    const wanted = parseInt(input.business_section_id, 10) || null;
+    if (wanted !== businessSectionId) {
+      if (!(existing.permissions.can_edit || existing.permissions.can_assign)) return { status: 403, body: { error: 'You cannot move this one' } };
+      if (wanted) {
+        const ok = await d.db.query('SELECT 1 FROM todo_sections WHERE id = $1 AND business_id = $2', [wanted, existing.business_id]);
+        if (!ok.rows.length) return { status: 404, body: { error: 'Section not found' } };
+      }
+      businessSectionId = wanted;
+    }
+  }
+  const remind = parseReminder(input, existing);
+  const remindChanged = remind.date !== (existing.remind_date || null) || remind.time !== (existing.remind_time || null)
+    || remind.repeat !== (existing.remind_repeat || null);
+  const scheduleChanged = dueDate !== existing.due_date || dueTime !== existing.due_time;
+  const offsetsChanged = JSON.stringify(offsets) !== JSON.stringify(existing.reminder_offsets);
+
+  // Validate placement / nesting / assignment before touching anything.
+  const touchesPlacement = !existing.business_id && (input.list_id !== undefined || input.section_id !== undefined);
+  let place = null;
+  if (touchesPlacement) {
+    const listId = input.list_id !== undefined ? (parseInt(input.list_id, 10) || null) : existing.list_id;
+    const sectionId = input.section_id !== undefined
+      ? (parseInt(input.section_id, 10) || null)
+      : (listId === existing.list_id ? existing.section_id : null);
+    place = await d.resolvePlacement(actor.id, listId, sectionId);
+    if (place.error) return { status: 404, body: { error: place.error } };
+  }
+
+  let newParent;
+  if (input.parent_id !== undefined) {
+    newParent = parseInt(input.parent_id, 10) || null;
+    if (newParent) {
+      if (newParent === existing.id) return { status: 400, body: { error: 'A to-do cannot be its own sub-task' } };
+      const parent = await d.getTodoFor(newParent, actor.id, actor);
+      if (!parent) return { status: 404, body: { error: 'To-do not found' } };
+      if (!parent.permissions.can_add_subtask) return { status: 403, body: { error: 'You cannot add to that to-do' } };
+      if ((parent.business_id || null) !== (existing.business_id || null)) {
+        return { status: 400, body: { error: 'A to-do cannot move between personal and business' } };
+      }
+      if ((await d.descendantIds(existing.id)).includes(parent.id)) {
+        return { status: 400, body: { error: 'A to-do cannot go inside its own sub-tasks' } };
+      }
+      if ((await d.depthOf(parent.id)) + 1 + (await d.heightOf(existing.id)) > MAX_DEPTH) {
+        return { status: 400, body: { error: `Sub-tasks can go ${MAX_DEPTH} levels deep` } };
+      }
+      if (!existing.business_id) place = { listId: parent.list_id, sectionId: parent.section_id };
+    }
+  }
+
+  let newAssignee = null;
+  if (input.assigned_user_id !== undefined && existing.business_id) {
+    newAssignee = parseInt(input.assigned_user_id, 10) || null;
+    if (newAssignee !== existing.assignee_id) {
+      if (!existing.permissions.can_assign) return { status: 403, body: { error: 'You cannot give this to someone else' } };
+      if (newAssignee && !(await d.isAssignable(newAssignee, existing.business_id))) {
+        return { status: 400, body: { error: 'That person is not part of this business' } };
+      }
+    }
+  }
+
+  await d.db.query(
+    `UPDATE todos SET title = $1, notes = $2, due_date = $3, due_time = $4, priority = $5, recurrence = $6,
+       labels = $7, deadline_date = $8, duration_minutes = $9, reminder_offsets = $10, requires_approval = $14,
+       reminded_at = CASE WHEN $11::boolean THEN NULL ELSE reminded_at END,
+       last_overdue_notification_at = CASE WHEN $11::boolean THEN NULL ELSE last_overdue_notification_at END,
+       reminders_sent = CASE WHEN $11::boolean OR $12::boolean THEN '{}'::int[] ELSE reminders_sent END,
+       remind_date = $15, remind_time = $16, remind_repeat = $17,
+       remind_sent_at = CASE WHEN $18::boolean THEN NULL ELSE remind_sent_at END,
+       business_section_id = $19, start_date = $20, deadline_time = $21
+     WHERE id = $13`,
+    [title, notes || '', dueDate, dueTime, priority, recurrence, labels, deadline, duration, offsets,
+      scheduleChanged, offsetsChanged, existing.id, requiresApproval,
+      remind.date, remind.time, remind.repeat, remindChanged, businessSectionId, startDate, deadlineTime]
+  );
+  // The tasks that wait for this one move with it.
+  if (dueDate !== existing.due_date) await d.followDueChange(existing, existing.due_date, dueDate, actor.id);
+  if (startDate !== (existing.start_date || null)) {
+    await d.logEvent({ todoId: existing.id, userId: actor.id, subjectId: existing.assignee_id, kind: 'start_changed', from: existing.start_date || null, to: startDate });
+  }
+  if (newParent !== undefined) {
+    await d.db.query('UPDATE todos SET parent_id = $1 WHERE id = $2', [newParent, existing.id]);
+  }
+
+  // Timeline: schedule and priority changes are what a manager asks about ("why was this moved?").
+  const when = (d, t) => (d ? `${d}${t ? ` ${t}` : ''}` : null);
+  const evt = { todoId: existing.id, userId: actor.id, subjectId: existing.assignee_id };
+  if (scheduleChanged) {
+    await d.logEvent({ ...evt, kind: 'due_changed', from: when(existing.due_date, existing.due_time), to: when(dueDate, dueTime) });
+  }
+  if (deadline !== existing.deadline_date) {
+    await d.logEvent({ ...evt, kind: 'deadline_changed', from: existing.deadline_date, to: deadline });
+  }
+  if (priority !== existing.priority) {
+    await d.logEvent({ ...evt, kind: 'priority_changed', from: `P${existing.priority}`, to: `P${priority}` });
+  }
+  if (title !== existing.title || (notes || '') !== (existing.notes || '')) {
+    await d.logEvent({ ...evt, kind: 'edited', note: title !== existing.title ? 'Title changed' : 'Description changed' });
+  }
+
+  if (place) {
+    await d.db.query(
+      'UPDATE todo_members SET list_id = $1, section_id = $2 WHERE todo_id = $3 AND user_id = $4',
+      [place.listId, place.sectionId, existing.id, actor.id]
+    );
+    // Sub-tasks, however deep, stay with their parent in my lists.
+    await d.db.query(
+      'UPDATE todo_members SET list_id = $1, section_id = $2 WHERE user_id = $3 AND todo_id = ANY($4::int[])',
+      [place.listId, place.sectionId, actor.id, await d.descendantIds(existing.id)]
+    );
+  }
+
+  if (existing.business_id && input.assigned_user_id !== undefined && newAssignee !== existing.assignee_id) {
+    if (newAssignee) await d.assignTodo({ id: existing.id, title }, newAssignee, actor);
+    else {
+      await d.db.query('UPDATE todos SET assignee_id = NULL, assigned_at = NULL, started_at = NULL WHERE id = $1', [existing.id]);
+      await d.logEvent({ ...evt, kind: 'assigned', from: existing.assignee_name, to: null, note: 'Open to the business' });
+    }
+  }
+
+  await d.addMentionedMembers({ id: existing.id, title }, `${title} ${notes || ''}`, input.mention_ids, actor);
+
+  await d.announce(existing.id);
+  return { status: 200, body: { todo: await d.getTodoFor(existing.id, actor.id, actor) } };
+}
+
 const COMMENT_SELECT = `
   SELECT c.id, c.todo_id, c.user_id, c.body, c.kind, c.parent_id, c.created_at,
          u.name AS user_name, u.username AS user_username, u.profile_picture AS user_picture,
@@ -395,6 +559,6 @@ async function deleteComment(actor, commentId, d = real) {
 }
 
 module.exports = {
-  deleteTodo, addComment, deleteComment, toggleTodo, ensureMember, addMentionedMembers, COMMENT_SELECT,
+  deleteTodo, addComment, deleteComment, toggleTodo, updateTodo, ensureMember, addMentionedMembers, COMMENT_SELECT,
   finishTodo, reopenTodo, submitForReview, requestStepReview,
 };

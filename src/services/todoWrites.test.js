@@ -320,3 +320,148 @@ test('toggle: work in review can be taken back only by whoever sent it or a revi
     assert.ok(!names(calls).includes('notify'));
   }
 });
+
+// ---------------------------------------------------------------------------
+// Edit (PUT /todos/:id)
+// ---------------------------------------------------------------------------
+const { updateTodo } = require('./todoWrites');
+
+function editFakes({ parent = null, below = [], depth = 0, height = 0, assignable = true, place = { listId: 2, sectionId: 3 } } = {}) {
+  const f = fakes();
+  const log = f.calls;
+  f.d.db.query = async (sql, params) => {
+    log.push(['query', sql.replace(/\s+/g, ' ').trim().slice(0, 36), params]);
+    if (sql.startsWith('SELECT 1 FROM todo_sections')) return { rows: assignable ? [{}] : [] };
+    return { rows: [] };
+  };
+  f.d.getTodoFor = async (id) => { log.push(['getTodoFor', id]); return id === 40 ? { id: 40, fresh: true } : parent; };
+  f.d.descendantIds = async () => below;
+  f.d.depthOf = async () => depth;
+  f.d.heightOf = async () => height;
+  f.d.isAssignable = async () => assignable;
+  f.d.resolvePlacement = async (...a) => { log.push(['resolvePlacement', ...a]); return place; };
+  f.d.followDueChange = async (...a) => { log.push(['followDueChange', ...a]); };
+  f.d.addMentionedMembers = async (...a) => { log.push(['addMentionedMembers', ...a]); return []; };
+  f.d.announce = async (...a) => { log.push(['announce', ...a]); };
+  return f;
+}
+const editable = {
+  ...base, notes: 'n', due_date: '2026-12-01', due_time: null, priority: 3, recurrence: null, labels: ['a'],
+  deadline_date: null, deadline_time: null, start_date: null, duration_minutes: null, reminder_offsets: [],
+  requires_approval: false, remind_date: null, remind_time: null, remind_repeat: null, list_id: 1, section_id: null,
+  assignee_name: 'Asha', permissions: { can_edit: true, can_assign: true },
+};
+const kinds = (calls) => calls.filter((c) => c[0] === 'logEvent').map((c) => c[1].kind);
+const updateSql = (calls) => calls.find((c) => c[0] === 'query' && c[1].startsWith('UPDATE todos SET title'));
+
+test('edit: without can_edit it is 403 and nothing is written', async () => {
+  const { calls, d } = editFakes();
+  const out = await updateTodo(actor, { ...editable, permissions: {} }, { title: 'x' }, d);
+  assert.deepStrictEqual(out, { status: 403, body: { error: 'Only the person who set this, or someone senior to them, can edit it' } });
+  assert.deepStrictEqual(calls, []);
+});
+
+test('edit: an empty title is refused', async () => {
+  const { d } = editFakes();
+  assert.deepStrictEqual(await updateTodo(actor, editable, { title: '  ' }, d), { status: 400, body: { error: 'Title cannot be empty' } });
+});
+
+test('edit: an empty body saves the same values, logs nothing, and answers with the fresh to-do', async () => {
+  const { calls, d } = editFakes();
+  const out = await updateTodo(actor, editable, {}, d);
+  assert.deepStrictEqual(out, { status: 200, body: { todo: { id: 40, fresh: true } } });
+  assert.deepStrictEqual(kinds(calls), []);
+  const params = updateSql(calls)[2];
+  assert.deepStrictEqual(params.slice(0, 10), ['Pay rent', 'n', '2026-12-01', null, 3, null, ['a'], null, null, []]);
+  assert.strictEqual(params[12], 40);
+  assert.ok(!calls.some((c) => c[0] === 'followDueChange'));
+  assert.deepStrictEqual(calls.at(-2), ['announce', 40]);
+});
+
+test('edit: a new date and time, priority, deadline and title are saved and each is logged with from and to', async () => {
+  const { calls, d } = editFakes();
+  await updateTodo(actor, editable, { due_date: '2026-12-05', due_time: '17:30', priority: 1, deadline_date: '2026-12-09', title: 'Pay rent now' }, d);
+  assert.deepStrictEqual(calls.filter((c) => c[0] === 'logEvent').map((c) => [c[1].kind, c[1].from, c[1].to, c[1].note]), [
+    ['due_changed', '2026-12-01', '2026-12-05 17:30', undefined],
+    ['deadline_changed', null, '2026-12-09', undefined],
+    ['priority_changed', 'P3', 'P1', undefined],
+    ['edited', undefined, undefined, 'Title changed'],
+  ]);
+  assert.deepStrictEqual(calls.find((c) => c[0] === 'followDueChange').slice(2), ['2026-12-01', '2026-12-05', 5]);
+  const params = updateSql(calls)[2];
+  assert.strictEqual(params[10], true);  // schedule changed: reminders restart
+  assert.deepStrictEqual(calls.find((c) => c[0] === 'addMentionedMembers').slice(1, 3), [{ id: 40, title: 'Pay rent now' }, 'Pay rent now n']);
+});
+
+test('edit: junk values are read the way the app always read them', async () => {
+  const { calls, d } = editFakes();
+  await updateTodo(actor, editable, { due_date: 'soon', priority: 9, recurrence: 'yearly', labels: ['#Hot', 'hot'], duration_minutes: 99999 }, d);
+  const p = updateSql(calls)[2];
+  assert.deepStrictEqual([p[2], p[4], p[5], p[6], p[8]], [null, 3, null, ['hot'], null]);
+});
+
+test('edit: a personal to-do moved to another list is validated, then its members row and sub-tasks follow', async () => {
+  const { calls, d } = editFakes({ below: [41], place: { listId: 7, sectionId: null } });
+  await updateTodo(actor, editable, { list_id: 7 }, d);
+  assert.deepStrictEqual(calls.find((c) => c[0] === 'resolvePlacement').slice(1), [5, 7, null]);
+  const moves = calls.filter((c) => c[0] === 'query' && c[1].startsWith('UPDATE todo_members'));
+  assert.deepStrictEqual(moves.map((m) => m[2]), [[7, null, 40, 5], [7, null, 5, [41]]]);
+});
+
+test('edit: an unknown list or section is 404 before anything is saved', async () => {
+  const { calls, d } = editFakes({ place: { error: 'List not found' } });
+  const out = await updateTodo(actor, editable, { list_id: 99 }, d);
+  assert.deepStrictEqual(out, { status: 404, body: { error: 'List not found' } });
+  assert.ok(!updateSql(calls));
+});
+
+test('edit: moving under another to-do enforces every nesting rule', async () => {
+  const parent = { id: 50, business_id: null, list_id: 8, section_id: 9, permissions: { can_add_subtask: true } };
+  const cases = [
+    [{ parent_id: 40 }, editFakes(), 400, 'A to-do cannot be its own sub-task'],
+    [{ parent_id: 50 }, editFakes({ parent: null }), 404, 'To-do not found'],
+    [{ parent_id: 50 }, editFakes({ parent: { ...parent, permissions: {} } }), 403, 'You cannot add to that to-do'],
+    [{ parent_id: 50 }, editFakes({ parent: { ...parent, business_id: 3 } }), 400, 'A to-do cannot move between personal and business'],
+    [{ parent_id: 50 }, editFakes({ parent, below: [50] }), 400, 'A to-do cannot go inside its own sub-tasks'],
+  ];
+  for (const [input, f, status, error] of cases) {
+    assert.deepStrictEqual(await updateTodo(actor, editable, input, f.d), { status, body: { error } }, error);
+    assert.ok(!updateSql(f.calls), error);
+  }
+  const { MAX_DEPTH } = require('./todoGovernance');
+  const deep = editFakes({ parent, depth: MAX_DEPTH, height: 0 });
+  assert.deepStrictEqual(await updateTodo(actor, editable, { parent_id: 50 }, deep.d), { status: 400, body: { error: `Sub-tasks can go ${MAX_DEPTH} levels deep` } });
+});
+
+test('edit: a valid new parent is saved and a personal to-do takes the parent\'s place in my lists', async () => {
+  const parent = { id: 50, business_id: null, list_id: 8, section_id: 9, permissions: { can_add_subtask: true } };
+  const { calls, d } = editFakes({ parent });
+  await updateTodo(actor, editable, { parent_id: 50 }, d);
+  assert.deepStrictEqual(calls.find((c) => c[0] === 'query' && c[1].startsWith('UPDATE todos SET parent_id'))[2], [50, 40]);
+  const first = calls.find((c) => c[0] === 'query' && c[1].startsWith('UPDATE todo_members'));
+  assert.deepStrictEqual(first[2], [8, 9, 40, 5]);
+});
+
+test('edit: business task rules: reassigning needs can_assign and a person of the business; clearing opens it to everyone', async () => {
+  const biz = { ...editable, business_id: 3, assignee_id: 11, permissions: { can_edit: true, can_assign: false } };
+  const a = editFakes();
+  assert.deepStrictEqual(await updateTodo(actor, biz, { assigned_user_id: 12 }, a.d), { status: 403, body: { error: 'You cannot give this to someone else' } });
+  const b = editFakes({ assignable: false });
+  assert.deepStrictEqual(await updateTodo(actor, { ...biz, permissions: { can_edit: true, can_assign: true } }, { assigned_user_id: 12 }, b.d), { status: 400, body: { error: 'That person is not part of this business' } });
+  const c = editFakes();
+  await updateTodo(actor, { ...biz, permissions: { can_edit: true, can_assign: true } }, { assigned_user_id: 12 }, c.d);
+  assert.deepStrictEqual(c.calls.find((x) => x[0] === 'assignTodo').slice(1), [{ id: 40, title: 'Pay rent' }, 12, actor]);
+  const e = editFakes();
+  await updateTodo(actor, { ...biz, permissions: { can_edit: true, can_assign: true } }, { assigned_user_id: null }, e.d);
+  assert.ok(e.calls.some((x) => x[0] === 'query' && x[1].startsWith('UPDATE todos SET assignee_id = NULL')));
+  const ev = e.calls.find((x) => x[0] === 'logEvent')[1];
+  assert.deepStrictEqual([ev.kind, ev.from, ev.to, ev.note], ['assigned', 'Asha', null, 'Open to the business']);
+});
+
+test('edit: a business section must belong to the business, and a valid one is saved', async () => {
+  const biz = { ...editable, business_id: 3, business_section_id: 1, permissions: { can_edit: false, can_assign: false } };
+  assert.deepStrictEqual(await updateTodo(actor, { ...biz, permissions: { can_edit: true } }, { business_section_id: 2 }, editFakes({ assignable: false }).d), { status: 404, body: { error: 'Section not found' } });
+  const ok = editFakes();
+  await updateTodo(actor, { ...biz, permissions: { can_edit: true } }, { business_section_id: 2 }, ok.d);
+  assert.strictEqual(updateSql(ok.calls)[2][18], 2);
+});
