@@ -8,7 +8,14 @@ const { sanitizeText } = require('../middleware/sanitize');
 const { resolveMentions } = require('../utils/mentions');
 const { audienceIds, descendantIds, memberIds, getTodoFor } = require('./todoQueries');
 const { clearWarnings } = require('./todoGovernance');
-const { logEvent, assignTodo } = require('./todoTimeline');
+const { completionSnapshot } = require('../utils/timeline');
+const { todayInAppZone, nextOccurrence } = require('../utils/recurrence');
+const { stepGoUrl } = require('../utils/quickAction');
+const { isLeader } = require('../utils/org');
+const { reviewersFor } = require('./todoGovernance');
+const {
+  logEvent, assignTodo, setStatus, resolveOpenBlockers, releaseDependents,
+} = require('./todoTimeline');
 const { announce, announceTo } = require('./realtime');
 
 /** Put someone on a to-do (and optionally everything below it) without touching their list placement. */
@@ -44,7 +51,8 @@ async function addMentionedMembers(todo, text, explicitIds, actor, { quietFor = 
 
 const real = {
   db, notify, audienceIds, descendantIds, clearWarnings, logEvent, assignTodo, announceTo, announce,
-  memberIds, getTodoFor, resolveMentions, addMentionedMembers,
+  memberIds, getTodoFor, resolveMentions, addMentionedMembers, ensureMember,
+  setStatus, isLeader, reopenTodo, submitForReview, finishTodo, requestStepReview,
 };
 
 /**
@@ -103,6 +111,196 @@ async function deleteTodo(actor, existing, d = real) {
   }
   d.announceTo(audience, existing.id);
   return { status: 200, body: { left: true } };
+}
+
+/**
+ * Mark a to-do finished (or, when it repeats, roll it to its next date and start every clock again).
+ * Everything below it is finished too. Returns the next due date for a repeating to-do, else null.
+ */
+async function finishTodo(existing, actor, { doneBy = actor.id } = {}) {
+  const evt = { todoId: existing.id, userId: actor.id, subjectId: existing.assignee_id };
+  const below = await descendantIds(existing.id);
+  const snapshot = completionSnapshot(existing);
+
+  if (existing.recurrence) {
+    const rolledTo = nextOccurrence(existing.due_date || todayInAppZone(), existing.recurrence, todayInAppZone());
+    await db.query(
+      `UPDATE todos SET due_date = $1, reminded_at = NULL, reminders_sent = '{}', done_at = NOW(), done_by = $2,
+         submitted_by = NULL, submitted_at = NULL, approved_by = NULL, approved_at = NULL
+       WHERE id = $3`,
+      [rolledTo, doneBy, existing.id]
+    );
+    await resolveOpenBlockers(existing.id, actor.id, 'Completed');
+    // A new round starts: sub-tasks are unticked again and every clock restarts.
+    await db.query(
+      `UPDATE todos SET status = 'todo', status_since = NOW(), status_seconds = '{}'::jsonb, started_at = NULL, assigned_at = NOW()
+       WHERE id = $1`,
+      [existing.id]
+    );
+    await db.query(
+      `UPDATE todos SET is_done = FALSE, done_at = NULL, done_by = NULL, status = 'todo', status_since = NOW(),
+              status_seconds = '{}'::jsonb, started_at = NULL
+       WHERE id = ANY($1::int[])`,
+      [below]
+    );
+    await logEvent({ ...evt, kind: 'completed', meta: { ...snapshot, recurring: true, next_due: rolledTo } });
+    return rolledTo;
+  }
+
+  await db.query('UPDATE todos SET is_done = TRUE, done_at = NOW(), done_by = $1 WHERE id = $2', [doneBy, existing.id]);
+  await setStatus(existing.id, 'done');
+  await resolveOpenBlockers(existing.id, actor.id, 'Completed');
+  await db.query(
+    `UPDATE todos SET is_done = TRUE, done_at = NOW(), done_by = $1, status = 'done', status_since = NOW()
+     WHERE id = ANY($2::int[]) AND is_done = FALSE`,
+    [doneBy, below]
+  );
+  await clearWarnings(existing.id);
+  await logEvent({ ...evt, kind: 'completed', meta: snapshot });
+  await releaseDependents(existing.id, actor);
+  return null;
+}
+
+/**
+ * A finished step (a direct sub-task of a top-level to-do) waits for the person who set the work to decide:
+ * go on, redo, stop, hand over or raise a roadblock (POST /:id/step-review in todoTimeline.js).
+ */
+async function requestStepReview(step, actor) {
+  if (!step.parent_id) return;
+  const parent = (await db.query('SELECT id, title, parent_id, created_by FROM todos WHERE id = $1', [step.parent_id])).rows[0];
+  if (!parent || parent.parent_id) return;
+  await db.query("UPDATE todos SET step_state = 'awaiting_review', step_since = NOW(), step_chased_at = NULL WHERE id = $1", [step.id]);
+  await logEvent({ todoId: step.id, userId: actor.id, subjectId: step.assignee_id, kind: 'step_done', note: 'Waiting for a decision' });
+  if (parent.created_by && parent.created_by !== actor.id) {
+    await notify([parent.created_by], {
+      type: 'step_review',
+      title: `${actor.name} finished a step`,
+      body: `${step.title} (${parent.title}): go on, redo or stop?`,
+      data: { todoId: parent.id, stepId: step.id, quickUrl: stepGoUrl(step.id, parent.created_by) },
+    });
+  }
+}
+
+/** Reopen a finished to-do; a finished parent (at any level above) is reopened with it. */
+async function reopenTodo(existing, actor) {
+  const target = existing.started_at ? 'in_progress' : 'todo';
+  await db.query(
+    `UPDATE todos SET is_done = FALSE, done_at = NULL, done_by = NULL, approved_by = NULL, approved_at = NULL,
+            submitted_by = NULL, submitted_at = NULL, step_state = NULL WHERE id = $1`,
+    [existing.id]
+  );
+  await setStatus(existing.id, target);
+  await logEvent({ todoId: existing.id, userId: actor.id, subjectId: existing.assignee_id, kind: 'reopened', to: target });
+
+  let parentId = existing.parent_id;
+  while (parentId) {
+    const parent = (await db.query(
+      'SELECT id, parent_id, assignee_id, started_at, is_done FROM todos WHERE id = $1', [parentId]
+    )).rows[0];
+    if (!parent || !parent.is_done) break;
+    await db.query(
+      'UPDATE todos SET is_done = FALSE, done_at = NULL, done_by = NULL, approved_by = NULL, approved_at = NULL WHERE id = $1',
+      [parent.id]
+    );
+    const parentTarget = parent.started_at ? 'in_progress' : 'todo';
+    await setStatus(parent.id, parentTarget);
+    await logEvent({
+      todoId: parent.id, userId: actor.id, subjectId: parent.assignee_id, kind: 'reopened', to: parentTarget,
+      note: 'A sub-task was reopened',
+    });
+    parentId = parent.parent_id;
+  }
+}
+
+/** Hand finished work to a reviewer instead of closing it. */
+async function submitForReview(existing, actor) {
+  await db.query(
+    `UPDATE todos SET submitted_by = $1, submitted_at = NOW(), approved_by = NULL, approved_at = NULL WHERE id = $2`,
+    [actor.id, existing.id]
+  );
+  await resolveOpenBlockers(existing.id, actor.id, 'Sent for review');
+  const moved = await setStatus(existing.id, 'in_review');
+  await logEvent({
+    todoId: existing.id, userId: actor.id, subjectId: existing.assignee_id, kind: 'submitted',
+    from: moved.from, to: 'in_review',
+  });
+  await notify(await reviewersFor(existing, actor), {
+    type: 'approval_request',
+    title: `${actor.name} finished a task and needs your review`,
+    body: existing.title,
+    data: { todoId: existing.id },
+  }, { exclude: [actor.id] });
+}
+
+/**
+ * POST /api/todos/:id/toggle — tick / untick. Recurring to-dos roll forward; business work that needs
+ * review goes "in review" instead of closing. Ticking a parent ticks everything below it; reopening a
+ * sub-task reopens its finished parents. `existing` is the to-do as getTodoFor() returns it for `actor`.
+ */
+async function toggleTodo(actor, existing, d = real) {
+  if (!existing.permissions.can_change_status) {
+    return { status: 403, body: { error: 'You cannot update this one' } };
+  }
+  if (existing.review_state !== 'accepted') {
+    return { status: 400, body: { error: 'This is still waiting for review' } };
+  }
+  // Required board columns (F-MORE-04): an item is not finished while one of them is still empty.
+  if (!existing.is_done && existing.status !== 'in_review' && existing.board_id) {
+    const empty = (await d.db.query(
+      `SELECT c.title FROM board_columns c
+       WHERE c.board_id = $1 AND c.archived_at IS NULL AND c.system_key IS NULL AND (c.settings->>'required')::boolean
+         AND NOT EXISTS (SELECT 1 FROM item_values v WHERE v.column_id = c.id AND v.todo_id = $2)
+       ORDER BY c.sort_order`,
+      [existing.board_id, existing.id]
+    )).rows.map((r) => r.title);
+    if (empty.length) return { status: 400, body: { error: `Fill ${empty.join(', ')} before marking it done` } };
+  }
+
+  let rolledTo = null;
+  if (existing.is_done) {
+    await d.reopenTodo(existing, actor);
+  } else if (existing.status === 'in_review') {
+    // Pull finished work back out of review (the person who sent it, or the reviewer).
+    if (existing.submitted_by !== actor.id && !existing.permissions.can_approve) {
+      return { status: 403, body: { error: 'Only the person who sent it, or a reviewer, can take it back' } };
+    }
+    const target = existing.started_at ? 'in_progress' : 'todo';
+    await d.db.query('UPDATE todos SET submitted_by = NULL, submitted_at = NULL WHERE id = $1', [existing.id]);
+    await d.setStatus(existing.id, target);
+    await d.logEvent({
+      todoId: existing.id, userId: actor.id, subjectId: existing.assignee_id, kind: 'reopened', to: target,
+      note: 'Taken back from review',
+    });
+  } else if (existing.business_id && existing.requires_approval && !existing.permissions.can_edit && !d.isLeader(actor)) {
+    await d.submitForReview(existing, actor);
+  } else {
+    rolledTo = await d.finishTodo(existing, actor);
+    if (existing.business_id) await d.ensureMember(existing.id, actor.id, actor.id);
+    if (!rolledTo) await d.requestStepReview(existing, actor);
+  }
+
+  const finished = !existing.is_done && existing.status !== 'in_review';
+  if (finished && !(existing.business_id && existing.requires_approval && !existing.permissions.can_edit)) {
+    const people = [...new Set([...(await d.memberIds(existing.id)), existing.created_by, existing.assignee_id].filter(Boolean))];
+    if (existing.business_id) {
+      await d.notify(people, {
+        type: 'task_completed',
+        title: `${actor.name} completed a task`,
+        body: existing.title,
+        data: { todoId: existing.id },
+      }, { exclude: [actor.id] });
+    } else if (people.length > 1) {
+      await d.notify(people, {
+        type: 'todo_done',
+        title: `${actor.name} ticked off a shared to-do`,
+        body: existing.title,
+        data: { todoId: existing.id },
+      }, { exclude: [actor.id] });
+    }
+  }
+
+  await d.announce(existing.id);
+  return { status: 200, body: { todo: await d.getTodoFor(existing.id, actor.id, actor), rolled_to: rolledTo } };
 }
 
 const COMMENT_SELECT = `
@@ -196,4 +394,7 @@ async function deleteComment(actor, commentId, d = real) {
   return { status: 200, body: { deleted: true } };
 }
 
-module.exports = { deleteTodo, addComment, deleteComment, ensureMember, addMentionedMembers, COMMENT_SELECT };
+module.exports = {
+  deleteTodo, addComment, deleteComment, toggleTodo, ensureMember, addMentionedMembers, COMMENT_SELECT,
+  finishTodo, reopenTodo, submitForReview, requestStepReview,
+};

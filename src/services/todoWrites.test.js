@@ -206,3 +206,117 @@ test('delete comment: the author, the to-do creator or an editor deletes it and 
     assert.deepStrictEqual(calls.slice(-2), [['query', 'DELETE FROM todo_comments WHERE id = $1', [5]], ['announce', 40, 'commented']]);
   }
 });
+
+// ---------------------------------------------------------------------------
+// Tick / untick
+// ---------------------------------------------------------------------------
+const { toggleTodo } = require('./todoWrites');
+
+function toggleFakes({ empty = [], members = [5], isLeader = false } = {}) {
+  const f = fakes();
+  const log = f.calls;
+  const rec = (name, ret) => async (...a) => { log.push([name, ...a]); return ret; };
+  f.d.db.query = async (sql, params) => {
+    log.push(['query', sql.replace(/\s+/g, ' ').trim().slice(0, 40), params]);
+    return { rows: empty.map((title) => ({ title })) };
+  };
+  f.d.reopenTodo = rec('reopenTodo');
+  f.d.submitForReview = rec('submitForReview');
+  f.d.finishTodo = rec('finishTodo', null);
+  f.d.requestStepReview = rec('requestStepReview');
+  f.d.ensureMember = rec('ensureMember');
+  f.d.setStatus = rec('setStatus');
+  f.d.memberIds = rec('memberIds', members);
+  f.d.announce = rec('announce');
+  f.d.getTodoFor = rec('getTodoFor', { id: 40, fresh: true });
+  f.d.isLeader = () => isLeader;
+  return f;
+}
+const open = { ...base, review_state: 'accepted', permissions: { can_change_status: true } };
+const names = (calls) => calls.map((c) => c[0]);
+
+test('toggle: no can_change_status is 403, a task waiting for review of its proposal is 400, nothing else runs', async () => {
+  const a = toggleFakes();
+  assert.deepStrictEqual(await toggleTodo(actor, { ...open, permissions: {} }, a.d), { status: 403, body: { error: 'You cannot update this one' } });
+  const b = toggleFakes();
+  assert.deepStrictEqual(await toggleTodo(actor, { ...open, review_state: 'proposed' }, b.d), { status: 400, body: { error: 'This is still waiting for review' } });
+  assert.deepStrictEqual([...a.calls, ...b.calls], []);
+});
+
+test('toggle: a board task with an empty required column cannot be finished', async () => {
+  const { calls, d } = toggleFakes({ empty: ['Budget', 'Site'] });
+  const out = await toggleTodo(actor, { ...open, board_id: 2 }, d);
+  assert.deepStrictEqual(out, { status: 400, body: { error: 'Fill Budget, Site before marking it done' } });
+  assert.deepStrictEqual(calls.map((c) => c[0]), ['query']);
+  assert.deepStrictEqual(calls[0][2], [2, 40]);
+});
+
+test('toggle: ticking a personal to-do finishes it, asks for a step review, and answers with the fresh to-do and no roll date', async () => {
+  const { calls, d } = toggleFakes();
+  const out = await toggleTodo(actor, open, d);
+  assert.deepStrictEqual(out, { status: 200, body: { todo: { id: 40, fresh: true }, rolled_to: null } });
+  assert.deepStrictEqual(names(calls), ['finishTodo', 'requestStepReview', 'memberIds', 'announce', 'getTodoFor']);
+});
+
+test('toggle: a repeating to-do reports the date it rolled to and skips the step review', async () => {
+  const { calls, d } = toggleFakes();
+  d.finishTodo = async () => '2026-12-08';
+  const out = await toggleTodo(actor, { ...open, recurrence: 'weekly' }, d);
+  assert.strictEqual(out.body.rolled_to, '2026-12-08');
+  assert.ok(!names(calls).includes('requestStepReview'));
+});
+
+test('toggle: a shared personal to-do tells the other people; a to-do only I am on tells nobody', async () => {
+  const shared = toggleFakes({ members: [5, 6] });
+  await toggleTodo(actor, { ...open, created_by: 6, assignee_id: 6 }, shared.d);
+  const n = shared.calls.find((c) => c[0] === 'notify');
+  assert.deepStrictEqual(n[1], [5, 6]);
+  assert.deepStrictEqual(n[2], { type: 'todo_done', title: 'Asha ticked off a shared to-do', body: 'Pay rent', data: { todoId: 40 } });
+  assert.deepStrictEqual(n[3], { exclude: [5] });
+  const alone = toggleFakes({ members: [5] });
+  await toggleTodo(actor, open, alone.d);
+  assert.ok(!names(alone.calls).includes('notify'));
+});
+
+test('toggle: a business task is finished, the person joins it, and everyone is told it is completed', async () => {
+  const { calls, d } = toggleFakes({ members: [5, 6] });
+  await toggleTodo(actor, { ...open, business_id: 3, assignee_id: 6 }, d);
+  assert.deepStrictEqual(names(calls), ['finishTodo', 'ensureMember', 'requestStepReview', 'memberIds', 'notify', 'announce', 'getTodoFor']);
+  assert.deepStrictEqual(calls.find((c) => c[0] === 'ensureMember').slice(1), [40, 5, 5]);
+  assert.strictEqual(calls.find((c) => c[0] === 'notify')[2].type, 'task_completed');
+});
+
+test('toggle: a business task that needs approval goes to review instead of closing, and nobody is told it is done', async () => {
+  const { calls, d } = toggleFakes();
+  const todo = { ...open, business_id: 3, requires_approval: true, permissions: { can_change_status: true, can_edit: false } };
+  const out = await toggleTodo(actor, todo, d);
+  assert.strictEqual(out.status, 200);
+  assert.deepStrictEqual(names(calls), ['submitForReview', 'announce', 'getTodoFor']);
+});
+
+test('toggle: leadership closes an approval-needing task directly', async () => {
+  const { calls, d } = toggleFakes({ isLeader: true });
+  const todo = { ...open, business_id: 3, requires_approval: true, permissions: { can_change_status: true, can_edit: false } };
+  await toggleTodo(actor, todo, d);
+  assert.ok(names(calls).includes('finishTodo'));
+});
+
+test('toggle: a finished to-do is reopened and nobody is told', async () => {
+  const { calls, d } = toggleFakes({ members: [5, 6] });
+  await toggleTodo(actor, { ...open, is_done: true }, d);
+  assert.deepStrictEqual(names(calls), ['reopenTodo', 'announce', 'getTodoFor']);
+});
+
+test('toggle: work in review can be taken back only by whoever sent it or a reviewer; it returns to todo or in_progress', async () => {
+  const denied = toggleFakes();
+  const inReview = { ...open, status: 'in_review', submitted_by: 99 };
+  assert.deepStrictEqual(await toggleTodo(actor, inReview, denied.d), { status: 403, body: { error: 'Only the person who sent it, or a reviewer, can take it back' } });
+  for (const [started, target, row] of [[null, 'todo', { ...inReview, submitted_by: 5 }], ['t', 'in_progress', { ...inReview, permissions: { can_change_status: true, can_approve: true }, started_at: 't' }]]) {
+    const { calls, d } = toggleFakes();
+    await toggleTodo(actor, row, d);
+    assert.deepStrictEqual(calls.find((c) => c[0] === 'setStatus').slice(1), [40, target]);
+    const ev = calls.find((c) => c[0] === 'logEvent')[1];
+    assert.deepStrictEqual([ev.kind, ev.to, ev.note], ['reopened', target, 'Taken back from review']);
+    assert.ok(!names(calls).includes('notify'));
+  }
+});
