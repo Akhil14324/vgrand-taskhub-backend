@@ -208,6 +208,12 @@ router.post('/:id(\\d+)/status', authenticate, async (req, res, next) => {
     if (todo.is_done) return res.status(400).json({ error: 'Reopen it first' });
     if (todo.status === 'blocked') return res.status(400).json({ error: 'Clear the blockers first' });
     if (todo.status === 'in_review' && !personal) return res.status(400).json({ error: 'It is waiting for review' });
+    if (todo.needs_review && status === 'in_review' && todo.status !== 'in_review') {
+      return res.status(403).json({ error: 'Use Submit for Review so a reviewer receives it', code: 'review_required' });
+    }
+    if (todo.needs_review && todo.status === 'in_review' && todo.submitted_by && todo.submitted_by !== req.actor.id) {
+      return res.status(403).json({ error: 'It is waiting for review. Only the person who submitted it can take it back.', code: 'review_required' });
+    }
 
     const moved = await setStatus(todo.id, status);
     if (moved.changed) {

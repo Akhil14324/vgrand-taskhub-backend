@@ -55,6 +55,7 @@ const { scheduleRisk } = require('./jobs/risk');
 const { scheduleProcessAlerts } = require('./jobs/processAlerts');
 const { scheduleDailyBrief } = require('./jobs/dailyBrief');
 const { scheduleErpApprovals } = require('./jobs/erpApprovals');
+const { scheduleReviewReminders } = require('./jobs/reviewReminders');
 const engageRoutes = require('./routes/engage');
 const templateRoutes = require('./routes/templates');
 const insightRoutes = require('./routes/insights');
@@ -307,6 +308,7 @@ if (require.main === module) {
       scheduleProcessAlerts();
       scheduleDailyBrief();
       scheduleErpApprovals();
+      scheduleReviewReminders();
       automationEngine.start();
     } catch (err) {
       console.error('Failed to start server:', err);

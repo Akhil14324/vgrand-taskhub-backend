@@ -138,6 +138,9 @@ router.delete('/attachments/:id(\\d+)', authenticate, async (req, res, next) => 
     if (row.user_id !== actor.id && todo.created_by !== actor.id && !todo.permissions.can_edit) {
       return res.status(403).json({ error: 'You can only remove your own files' });
     }
+    // What was sent for review stays, so every earlier submission can still be seen as it was.
+    const sent = await db.query('SELECT 1 FROM task_reviews WHERE todo_id = $1 AND attachment_ids @> to_jsonb($2::int) LIMIT 1', [row.todo_id, row.id]);
+    if (sent.rows.length) return res.status(409).json({ error: 'This file was sent for review, so it stays in the review history' });
     await db.query('DELETE FROM todo_attachments WHERE id = $1', [row.id]);
     await announce(row.todo_id);
     res.json({ deleted: true });

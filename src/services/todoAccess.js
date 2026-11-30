@@ -138,6 +138,17 @@ function businessPermissions(row, actor) {
 }
 
 /**
+ * Sent back by the reviewer and not yet sent again: 'required' (rework) or 'rescheduled' (pushed to tomorrow) until
+ * work starts, then 'working'. Null otherwise.
+ */
+function reworkState(row) {
+  const last = row.last_review;
+  if (!last || !['changes_requested', 'rejected'].includes(last.status) || row.is_done || row.status === 'in_review') return null;
+  if (row.status !== 'todo') return 'working';
+  return last.kind === 'push' ? 'rescheduled' : 'required';
+}
+
+/**
  * Attach permission flags and drop the internal columns (_creator_*, ...) used to compute them.
  * `row` comes from TODO_SELECT.
  */
@@ -151,9 +162,15 @@ function decorateTodo(row, actor) {
   }
   // With a chosen reviewer (task_reviews), only that person decides, on the Review page: the other approve buttons go.
   if (row.review_reviewer_id) permissions.can_approve = false;
+  // A task someone else gave to its assignee is finished only through the Review page (services/reviewRule.js).
+  if (row.needs_review) {
+    permissions.can_approve = false;
+    permissions.must_review = true;
+  }
   todo.permissions = permissions;
+  todo.rework_state = reworkState(row);
   todo.my_level = row.business_id == null ? null : actorLevelIn(actor, row.business_id);
   return todo;
 }
 
-module.exports = { decorateTodo, viewerParams, listOnlyParams };
+module.exports = { decorateTodo, reworkState, viewerParams, listOnlyParams };

@@ -24,6 +24,7 @@ const {
 } = require('../services/todoTimeline');
 
 const departments = require('../services/departments');
+const { completionProblem } = require('../services/reviewRule');
 
 const router = express.Router();
 
@@ -856,6 +857,10 @@ router.put('/:id(\\d+)', authenticate, async (req, res, next) => {
       newAssignee = parseInt(req.body.assigned_user_id, 10) || null;
       if (newAssignee !== existing.assignee_id) {
         if (!existing.permissions.can_assign) return res.status(403).json({ error: 'You cannot give this to someone else' });
+        // Dropping my own name would turn work I was given into work anyone can tick.
+        if (!newAssignee && existing.needs_review && existing.assignee_id === actor.id) {
+          return res.status(403).json({ error: 'This task was given to you. Submit it for review, decline it or hand it to someone else.', code: 'review_required' });
+        }
         if (newAssignee && !(await isAssignable(newAssignee, existing.business_id))) {
           return res.status(400).json({ error: 'That person is not part of this business' });
         }
@@ -934,7 +939,10 @@ router.put('/:id(\\d+)', authenticate, async (req, res, next) => {
  * Mark a to-do finished (or, when it repeats, roll it to its next date and start every clock again).
  * Everything below it is finished too. Returns the next due date for a repeating to-do, else null.
  */
-async function finishTodo(existing, actor, { doneBy = actor.id } = {}) {
+async function finishTodo(existing, actor, { doneBy = actor.id, reviewed = false } = {}) {
+  // The last gate: however finishing was asked for, a task that needs review is only finished by its approval.
+  const refused = await completionProblem(existing.id, actor.id, { reviewed });
+  if (refused) throw Object.assign(new Error(refused.error), { statusCode: refused.status });
   const evt = { todoId: existing.id, userId: actor.id, subjectId: existing.assignee_id };
   const below = await descendantIds(existing.id);
   const snapshot = completionSnapshot(existing);
@@ -1076,10 +1084,24 @@ router.post('/:id(\\d+)/toggle', authenticate, async (req, res, next) => {
       if (empty.length) return res.status(400).json({ error: `Fill ${empty.join(', ')} before marking it done` });
     }
 
+    // Ticking never completes a task that needs review, and does not send it for review either (that includes
+    // choosing a reviewer: POST /api/reviews).
+    if (!existing.is_done && existing.status !== 'in_review') {
+      const refused = await completionProblem(existing.id, actor.id);
+      // Work that goes to the older approval flow below is not completed here, so open steps do not stop it.
+      const toApproval = existing.business_id && existing.requires_approval && !existing.permissions.can_edit && !isLeader(actor);
+      if (refused && (refused.code === 'review_required' || !toApproval)) {
+        return res.status(refused.status).json({ error: refused.error, code: refused.code });
+      }
+    }
+
     let rolledTo = null;
     if (existing.is_done) {
       await reopenTodo(existing, actor);
     } else if (existing.status === 'in_review') {
+      if (existing.needs_review && existing.submitted_by && existing.submitted_by !== actor.id) {
+        return res.status(403).json({ error: 'Approve or reject it on the Review page. Only the person who submitted it can take it back.', code: 'review_required' });
+      }
       // Pull finished work back out of review (the person who sent it, or the reviewer).
       if (existing.submitted_by !== actor.id && !existing.permissions.can_approve) {
         return res.status(403).json({ error: 'Only the person who sent it, or a reviewer, can take it back' });
@@ -1133,6 +1155,7 @@ router.post('/:id(\\d+)/approve', authenticate, async (req, res, next) => {
     if (!actor) return;
     const existing = await visibleTodo(req, res, actor);
     if (!existing) return;
+    if (existing.needs_review) return res.status(403).json({ error: 'Approve or reject this task on the Review page', code: 'review_required' });
     if (!existing.permissions.can_approve) return res.status(403).json({ error: 'You cannot approve this' });
 
     const note = sanitizeText(req.body.note, 1000);
@@ -1165,6 +1188,7 @@ router.post('/:id(\\d+)/reject', authenticate, async (req, res, next) => {
     if (!actor) return;
     const existing = await visibleTodo(req, res, actor);
     if (!existing) return;
+    if (existing.needs_review) return res.status(403).json({ error: 'Approve or reject this task on the Review page', code: 'review_required' });
     if (!existing.permissions.can_approve) return res.status(403).json({ error: 'You cannot review this' });
 
     const note = sanitizeText(req.body.note, 1000);
