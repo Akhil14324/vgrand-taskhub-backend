@@ -23,6 +23,9 @@ const {
   logEvent, setStatus, resolveOpenBlockers, assignTodo, releaseDependents,
 } = require('../services/todoTimeline');
 
+const { announce, announceTo } = require('../services/realtime');
+const { deleteTodo } = require('../services/todoWrites');
+
 const router = express.Router();
 
 const LIST_COLORS = ['indigo', 'red', 'orange', 'amber', 'green', 'teal', 'blue', 'purple', 'pink', 'gray'];
@@ -184,15 +187,6 @@ async function attachSubtaskMembers(subtaskId, parent, userId) {
      ON CONFLICT DO NOTHING`,
     [subtaskId, parent.id, userId, parent.list_id, parent.section_id]
   );
-}
-
-/** Tell everyone who can see the to-do that it changed. */
-async function announce(todoId, action = 'updated') {
-  emitToUsers(await audienceIds(todoId), 'todo:changed', { todoId: Number(todoId), action });
-}
-
-function announceTo(userIds, todoId, action = 'updated') {
-  emitToUsers(userIds, 'todo:changed', { todoId: Number(todoId), action });
 }
 
 // GET /api/todos — my lists, every to-do on them, and the business to-dos I can see
@@ -1462,53 +1456,8 @@ router.delete('/:id(\\d+)', authenticate, async (req, res, next) => {
     if (!actor) return;
     const existing = await visibleTodo(req, res, actor);
     if (!existing) return;
-    const audience = await audienceIds(existing.id);
-    const evtMeta = {
-      title: existing.title, status: existing.status, was_done: existing.is_done,
-      created_at: existing.created_at, due_date: existing.due_date, business_id: existing.business_id,
-    };
-
-    if (existing.business_id) {
-      if (!existing.permissions.can_delete) {
-        return res.status(403).json({
-          error: 'Only the person who set this, or someone senior, can delete it. You can ask for it to be deleted instead.',
-          can_request: existing.permissions.can_request_delete,
-        });
-      }
-      // The log outlives the to-do: deleting does not erase the record of it.
-      await logEvent({ todoId: null, userId: actor.id, subjectId: existing.assignee_id, kind: 'deleted', meta: evtMeta });
-      await clearWarnings(existing.id);
-      await db.query('DELETE FROM todos WHERE id = $1', [existing.id]);
-      await notify([existing.assignee_id, existing.created_by], {
-        type: 'task_deleted',
-        title: `${actor.name} deleted a task`,
-        body: existing.title,
-        data: {},
-      }, { exclude: [actor.id] });
-      announceTo(audience, existing.id, 'deleted');
-      return res.json({ deleted: true });
-    }
-
-    if (existing.created_by === actor.id) {
-      await logEvent({ todoId: null, userId: actor.id, subjectId: existing.assignee_id, kind: 'deleted', meta: evtMeta });
-      await db.query('DELETE FROM todos WHERE id = $1', [existing.id]);
-      announceTo(audience, existing.id, 'deleted');
-      return res.json({ deleted: true });
-    }
-    await logEvent({
-      todoId: existing.id, userId: actor.id, subjectId: existing.assignee_id, kind: 'left',
-      meta: { title: existing.title },
-    });
-    await db.query(
-      'DELETE FROM todo_members WHERE user_id = $2 AND todo_id = ANY($1::int[])',
-      [[existing.id, ...(await descendantIds(existing.id))], actor.id]
-    );
-    // Someone who walks away from a to-do cannot stay accountable for it: it goes back to its creator.
-    if (existing.assignee_id === actor.id) {
-      await assignTodo({ id: existing.id, title: existing.title }, existing.created_by, actor);
-    }
-    announceTo(audience, existing.id);
-    res.json({ left: true });
+    const out = await deleteTodo(actor, existing);
+    res.status(out.status).json(out.body);
   } catch (err) {
     next(err);
   }
