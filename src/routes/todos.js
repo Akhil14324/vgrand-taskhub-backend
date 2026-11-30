@@ -24,7 +24,9 @@ const {
 } = require('../services/todoTimeline');
 
 const { announce, announceTo } = require('../services/realtime');
-const { deleteTodo } = require('../services/todoWrites');
+const {
+  deleteTodo, addComment, deleteComment, ensureMember, addMentionedMembers, COMMENT_SELECT,
+} = require('../services/todoWrites');
 
 const router = express.Router();
 
@@ -145,37 +147,6 @@ async function resolvePlacement(userId, listId, sectionId) {
   }
   if (!(await ownsList(listId, userId))) return { error: 'List not found' };
   return { listId: listId || null, sectionId: null };
-}
-
-/** Put someone on a to-do (and optionally everything below it) without touching their list placement. */
-async function ensureMember(todoId, userId, addedBy, { withDescendants = false } = {}) {
-  const ids = [todoId, ...(withDescendants ? await descendantIds(todoId) : [])];
-  await db.query(
-    `INSERT INTO todo_members (todo_id, user_id, list_id, added_by)
-     SELECT d, $2::int, NULL::int, $3::int FROM unnest($1::int[]) AS d ON CONFLICT DO NOTHING`,
-    [ids, userId, addedBy]
-  );
-}
-
-/** Add @mentioned people to a to-do (and everything below it) and tell them about it. Returns added user ids. */
-async function addMentionedMembers(todo, text, explicitIds, actor, { quietFor = null } = {}) {
-  const mentioned = await resolveMentions(text, explicitIds);
-  const existing = new Set(await memberIds(todo.id));
-  const added = mentioned.filter((m) => !existing.has(m.id) && m.id !== actor.id);
-  const subject = (await db.query('SELECT assignee_id FROM todos WHERE id = $1', [todo.id])).rows[0]?.assignee_id;
-  for (const m of added) {
-    await ensureMember(todo.id, m.id, actor.id, { withDescendants: true });
-    await logEvent({ todoId: todo.id, userId: actor.id, subjectId: subject, kind: 'shared', to: m.name, meta: { user_id: m.id } });
-  }
-  if (added.length) {
-    await notify(added.map((m) => m.id).filter((id) => id !== quietFor), {
-      type: 'todo_shared',
-      title: `${actor.name} added a to-do for you`,
-      body: todo.title,
-      data: { todoId: todo.id },
-    });
-  }
-  return added.map((m) => m.id);
 }
 
 /** Everyone on the parent also sits on its new sub-task; my own copy keeps the parent's placement. */
@@ -1495,15 +1466,6 @@ router.delete('/:id(\\d+)/members/:userId', authenticate, async (req, res, next)
 // Comments (a conversation about the work; the description lives in `notes`)
 // ---------------------------------------------------------------------------
 // $2 is the viewer: "mine" on a reaction says whether they have used it.
-const COMMENT_SELECT = `
-  SELECT c.id, c.todo_id, c.user_id, c.body, c.kind, c.parent_id, c.created_at,
-         u.name AS user_name, u.username AS user_username, u.profile_picture AS user_picture,
-         COALESCE((SELECT json_agg(json_build_object('kind', r.kind, 'count', r.n, 'mine', r.mine) ORDER BY r.first)
-                   FROM (SELECT kind, COUNT(*)::int AS n, BOOL_OR(user_id = $2) AS mine, MIN(created_at) AS first
-                         FROM todo_comment_reactions WHERE comment_id = c.id GROUP BY kind) r), '[]'::json) AS reactions,
-         COALESCE((SELECT json_agg(json_build_object('id', a.id, 'url', a.url, 'filename', a.filename, 'mime', a.mime, 'size', a.size_bytes) ORDER BY a.id)
-                   FROM todo_attachments a WHERE a.comment_id = c.id), '[]'::json) AS attachments
-  FROM todo_comments c LEFT JOIN users u ON u.id = c.user_id`;
 
 router.get('/:id(\\d+)/comments', authenticate, async (req, res, next) => {
   try {
@@ -1526,66 +1488,8 @@ router.post('/:id(\\d+)/comments', authenticate, async (req, res, next) => {
     if (!actor) return;
     const existing = await visibleTodo(req, res, actor);
     if (!existing) return;
-    const body = sanitizeText(req.body.body, 3000) || '';
-    const attachmentIds = (Array.isArray(req.body.attachment_ids) ? req.body.attachment_ids : []).map(Number).filter(Number.isInteger).slice(0, 10);
-    if (!body && !attachmentIds.length) return res.status(400).json({ error: 'Write a comment first' });
-
-    let parent = null;
-    if (req.body.parent_id) {
-      const p = await db.query('SELECT id, user_id, parent_id FROM todo_comments WHERE id = $1 AND todo_id = $2', [Number(req.body.parent_id), existing.id]);
-      if (!p.rows.length) return res.status(400).json({ error: 'The comment you are replying to is gone' });
-      parent = { id: p.rows[0].parent_id || p.rows[0].id, author: p.rows[0].user_id };
-    }
-
-    const inserted = await db.query(
-      'INSERT INTO todo_comments (todo_id, user_id, body, parent_id) VALUES ($1, $2, $3, $4) RETURNING id',
-      [existing.id, actor.id, body, parent?.id || null]
-    );
-    if (attachmentIds.length) {
-      await db.query(
-        'UPDATE todo_attachments SET comment_id = $1, draft = FALSE WHERE id = ANY($2::int[]) AND todo_id = $3 AND user_id = $4 AND comment_id IS NULL',
-        [inserted.rows[0].id, attachmentIds, existing.id, actor.id]
-      );
-    }
-    const mentioned = await addMentionedMembers({ id: existing.id, title: existing.title }, body, req.body.mention_ids, actor);
-    // Everyone named with @ hears about it, even if they were already on the to-do.
-    const named = (await resolveMentions(body, req.body.mention_ids)).map((m) => m.id).filter((id) => id !== actor.id);
-    const stillToTell = named.filter((id) => !mentioned.includes(id));
-    if (stillToTell.length) {
-      await notify(stillToTell, {
-        type: 'todo_mention',
-        title: `${actor.name} mentioned you`,
-        body: `${existing.title}: ${body.slice(0, 120)}`,
-        data: { todoId: existing.id },
-      });
-    }
-    // The person being replied to is told too, unless a mention already did.
-    const replyTo = parent && parent.author && parent.author !== actor.id && !named.includes(parent.author) ? parent.author : null;
-    if (replyTo) {
-      await notify([replyTo], {
-        type: 'todo_reply',
-        title: `${actor.name} replied to you`,
-        body: `${existing.title}: ${body.slice(0, 120)}`,
-        data: { todoId: existing.id },
-      });
-    }
-
-    const members = await memberIds(existing.id);
-    // People who asked a question (e.g. a manager monitoring) hear about the answer too.
-    const askers = (await db.query(
-      `SELECT DISTINCT user_id FROM todo_comments WHERE todo_id = $1 AND kind = 'question' AND user_id IS NOT NULL`,
-      [existing.id]
-    )).rows.map((r) => r.user_id);
-    await notify([...members, ...askers, existing.created_by, existing.assignee_id].filter(Boolean), {
-      type: 'todo_comment',
-      title: `${actor.name} commented`,
-      body: `${existing.title}: ${body.slice(0, 120)}`,
-      data: { todoId: existing.id },
-    }, { exclude: [actor.id, ...mentioned, ...named, ...(replyTo ? [replyTo] : [])] });
-    await announce(existing.id, 'commented');
-
-    const comment = await db.query(`${COMMENT_SELECT} WHERE c.id = $1`, [inserted.rows[0].id, actor.id]);
-    res.status(201).json({ comment: comment.rows[0] });
+    const out = await addComment(actor, existing, req.body);
+    res.status(out.status).json(out.body);
   } catch (err) {
     next(err);
   }
@@ -1596,16 +1500,8 @@ router.delete('/comments/:commentId(\\d+)', authenticate, async (req, res, next)
   try {
     const actor = await actorOf(req, res);
     if (!actor) return;
-    const found = await db.query('SELECT id, user_id, todo_id FROM todo_comments WHERE id = $1', [req.params.commentId]);
-    const row = found.rows[0];
-    const todo = row ? await getTodoFor(row.todo_id, actor.id, actor) : null;
-    if (!row || !todo) return res.status(404).json({ error: 'Comment not found' });
-    if (row.user_id !== actor.id && todo.created_by !== actor.id && !todo.permissions.can_edit) {
-      return res.status(403).json({ error: 'You can only delete your own comments' });
-    }
-    await db.query('DELETE FROM todo_comments WHERE id = $1', [row.id]);
-    await announce(row.todo_id, 'commented');
-    res.json({ deleted: true });
+    const out = await deleteComment(actor, req.params.commentId);
+    res.status(out.status).json(out.body);
   } catch (err) {
     next(err);
   }
