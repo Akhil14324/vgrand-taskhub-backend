@@ -25,12 +25,16 @@ const {
 
 const { announce, announceTo } = require('../services/realtime');
 const {
+  LIST_COLORS, parseLabels, ownsList, sectionSlot, changeableSection, businessAudience,
+  createList, updateList, deleteList, createSection, createBusinessSection, updateSection, deleteSection,
+  renameLabel, deleteLabel,
+} = require('../services/listWrites');
+const {
   deleteTodo, addComment, deleteComment, ensureMember, addMentionedMembers, COMMENT_SELECT,
 } = require('../services/todoWrites');
 
 const router = express.Router();
 
-const LIST_COLORS = ['indigo', 'red', 'orange', 'amber', 'green', 'teal', 'blue', 'purple', 'pink', 'gray'];
 const RECURRENCES = ['daily', 'weekdays', 'weekly', 'monthly'];
 // Minutes before the due time at which an extra reminder may fire.
 const REMINDER_OFFSETS = [5, 10, 15, 30, 60, 120, 1440, 2880];
@@ -59,16 +63,6 @@ function parseTime(value) {
 }
 
 /** Labels are lower-case words (letters, digits, - and _), at most 10 per to-do. */
-function parseLabels(value) {
-  if (!Array.isArray(value)) return [];
-  const out = [];
-  for (const raw of value) {
-    const label = String(raw || '').toLowerCase().replace(/^[#+@]+/, '').replace(/[^a-z0-9_-]/g, '').slice(0, 30);
-    if (label && !out.includes(label)) out.push(label);
-    if (out.length >= 10) break;
-  }
-  return out;
-}
 
 function parseDuration(value) {
   if (value === null || value === '' || value === undefined) return null;
@@ -126,11 +120,6 @@ async function visibleTodo(req, res, actor) {
   return todo;
 }
 
-async function ownsList(listId, userId) {
-  if (!listId) return true;
-  const result = await db.query('SELECT 1 FROM todo_lists WHERE id = $1 AND owner_id = $2', [listId, userId]);
-  return result.rows.length > 0;
-}
 
 /**
  * Where a to-do sits in *my* lists. A section implies its list. Returns { listId, sectionId }
@@ -1512,16 +1501,8 @@ router.delete('/comments/:commentId(\\d+)', authenticate, async (req, res, next)
 // ---------------------------------------------------------------------------
 router.post('/lists', authenticate, async (req, res, next) => {
   try {
-    const name = sanitizeText(req.body.name, 120);
-    if (!name) return res.status(400).json({ error: 'List name is required' });
-    const color = LIST_COLORS.includes(req.body.color) ? req.body.color : 'indigo';
-    const emoji = sanitizeText(req.body.emoji, 16) || null;
-    const order = await db.query('SELECT COALESCE(MAX(sort_order), 0) + 1 AS next FROM todo_lists WHERE owner_id = $1', [req.user.id]);
-    const result = await db.query(
-      `INSERT INTO todo_lists (owner_id, name, color, emoji, sort_order) VALUES ($1, $2, $3, $4, $5) RETURNING *`,
-      [req.user.id, name, color, emoji, order.rows[0].next]
-    );
-    res.status(201).json({ list: result.rows[0] });
+    const out = await createList({ id: req.user.id }, req.body);
+    res.status(out.status).json(out.body);
   } catch (err) {
     next(err);
   }
@@ -1529,16 +1510,8 @@ router.post('/lists', authenticate, async (req, res, next) => {
 
 router.put('/lists/:id', authenticate, async (req, res, next) => {
   try {
-    const name = sanitizeText(req.body.name, 120);
-    if (!name) return res.status(400).json({ error: 'List name is required' });
-    const color = LIST_COLORS.includes(req.body.color) ? req.body.color : 'indigo';
-    const emoji = sanitizeText(req.body.emoji, 16) || null;
-    const result = await db.query(
-      `UPDATE todo_lists SET name = $1, color = $2, emoji = $3 WHERE id = $4 AND owner_id = $5 RETURNING *`,
-      [name, color, emoji, req.params.id, req.user.id]
-    );
-    if (!result.rows.length) return res.status(404).json({ error: 'List not found' });
-    res.json({ list: result.rows[0] });
+    const out = await updateList({ id: req.user.id }, req.params.id, req.body);
+    res.status(out.status).json(out.body);
   } catch (err) {
     next(err);
   }
@@ -1547,9 +1520,8 @@ router.put('/lists/:id', authenticate, async (req, res, next) => {
 // DELETE /api/todos/lists/:id — its to-dos move back to the Inbox
 router.delete('/lists/:id', authenticate, async (req, res, next) => {
   try {
-    const result = await db.query('DELETE FROM todo_lists WHERE id = $1 AND owner_id = $2 RETURNING id', [req.params.id, req.user.id]);
-    if (!result.rows.length) return res.status(404).json({ error: 'List not found' });
-    res.json({ deleted: true });
+    const out = await deleteList({ id: req.user.id }, req.params.id);
+    res.status(out.status).json(out.body);
   } catch (err) {
     next(err);
   }
@@ -1558,101 +1530,35 @@ router.delete('/lists/:id', authenticate, async (req, res, next) => {
 // ---------------------------------------------------------------------------
 // Sections (inside one of my lists)
 // ---------------------------------------------------------------------------
-/**
- * Make room for a new section: `position` is the zero-based place it should take among the owner's
- * sections of the same board (a list's, or the Inbox's). Returns the sort_order to give it.
- */
-async function sectionSlot(userId, listId, position, businessId = null) {
-  const rows = (businessId
-    ? await db.query('SELECT id FROM todo_sections WHERE business_id = $1 ORDER BY sort_order, id', [businessId])
-    : await db.query(
-      'SELECT id FROM todo_sections WHERE owner_id = $1 AND business_id IS NULL AND list_id IS NOT DISTINCT FROM $2::int ORDER BY sort_order, id',
-      [userId, listId]
-    )).rows;
-  const at = Number.isInteger(position) ? Math.max(0, Math.min(position, rows.length)) : rows.length;
-  // Renumber everything after the gap so the new section fits exactly there.
-  if (at < rows.length) {
-    await db.query(
-      `UPDATE todo_sections s SET sort_order = o.ord::int + 1
-       FROM unnest($1::int[]) WITH ORDINALITY AS o(id, ord)
-       WHERE s.id = o.id AND o.ord > $2`,
-      [rows.map((r) => r.id), at]
-    );
-  }
-  return at + 1;
-}
 
-async function createSection(req, res, next, listId) {
+async function createSectionRoute(req, res, next, listId) {
   try {
-    const name = sanitizeText(req.body.name, 120);
-    if (!name) return res.status(400).json({ error: 'Section name is required' });
-    if (listId && !(await ownsList(listId, req.user.id))) return res.status(404).json({ error: 'List not found' });
-    const position = req.body.position === undefined || req.body.position === null ? null : parseInt(req.body.position, 10);
-    const slot = await sectionSlot(req.user.id, listId, Number.isNaN(position) ? null : position);
-    const result = await db.query(
-      'INSERT INTO todo_sections (list_id, owner_id, name, description, sort_order) VALUES ($1, $2, $3, $4, $5) RETURNING *',
-      [listId, req.user.id, name, sanitizeText(req.body.description, 1000) || '', slot]
-    );
-    res.status(201).json({ section: result.rows[0] });
+    const out = await createSection({ id: req.user.id }, listId, req.body);
+    res.status(out.status).json(out.body);
   } catch (err) {
     next(err);
   }
 }
 
 // POST /api/todos/lists/:id/sections — { name, description?, position? }
-router.post('/lists/:id/sections', authenticate, (req, res, next) => createSection(req, res, next, parseInt(req.params.id, 10)));
+router.post('/lists/:id/sections', authenticate, (req, res, next) => createSectionRoute(req, res, next, parseInt(req.params.id, 10)));
 
 // POST /api/todos/sections — a section of the Inbox (no list)
-router.post('/sections', authenticate, (req, res, next) => createSection(req, res, next, null));
+router.post('/sections', authenticate, (req, res, next) => createSectionRoute(req, res, next, null));
 
-/**
- * A section the caller may change: one of their own, or a section of a business they manage.
- * Returns the row, or null.
- */
-async function changeableSection(id, actor) {
-  const found = await db.query('SELECT * FROM todo_sections WHERE id = $1', [id]);
-  const section = found.rows[0];
-  if (!section) return null;
-  if (section.business_id) return isLeader(actor) || managesBusiness(actor, section.business_id) ? section : null;
-  return section.owner_id === actor.id ? section : null;
-}
 
 // POST /api/todos/businesses/:id/sections — { name, description?, position? } a section of a business (managers only)
 router.post('/businesses/:id(\\d+)/sections', authenticate, async (req, res, next) => {
   try {
     const actor = await actorOf(req, res);
     if (!actor) return;
-    const businessId = parseInt(req.params.id, 10);
-    if (!(isLeader(actor) || managesBusiness(actor, businessId))) {
-      return res.status(403).json({ error: 'Only the people who manage this business can add sections' });
-    }
-    const name = sanitizeText(req.body.name, 120);
-    if (!name) return res.status(400).json({ error: 'Section name is required' });
-    const biz = await db.query('SELECT id FROM businesses WHERE id = $1', [businessId]);
-    if (!biz.rows.length) return res.status(404).json({ error: 'Business not found' });
-    const position = req.body.position === undefined || req.body.position === null ? null : parseInt(req.body.position, 10);
-    const slot = await sectionSlot(actor.id, null, Number.isNaN(position) ? null : position, businessId);
-    const result = await db.query(
-      'INSERT INTO todo_sections (list_id, owner_id, business_id, name, description, sort_order) VALUES (NULL, $1, $2, $3, $4, $5) RETURNING *',
-      [actor.id, businessId, name, sanitizeText(req.body.description, 1000) || '', slot]
-    );
-    emitToUsers(await businessAudience(businessId), 'todo:changed', { todoId: 0, action: 'section' });
-    res.status(201).json({ section: result.rows[0] });
+    const out = await createBusinessSection(actor, parseInt(req.params.id, 10), req.body);
+    res.status(out.status).json(out.body);
   } catch (err) {
     next(err);
   }
 });
 
-/** Everyone who should hear that a business changed shape: its members and leadership. */
-async function businessAudience(businessId) {
-  const result = await db.query(
-    `SELECT user_id FROM user_businesses WHERE business_id = $1
-     UNION
-     SELECT id FROM users WHERE status != 'inactive' AND (org_level IS NOT NULL OR role IN ('admin', 'super_admin'))`,
-    [businessId]
-  );
-  return result.rows.map((r) => r.user_id);
-}
 
 // PUT /api/todos/sections/order — { ids } sections of one board (a list's, the Inbox's, or one business's) in their
 // new order. Ids the caller may not change are ignored.
@@ -1692,18 +1598,8 @@ router.put('/sections/:id(\\d+)', authenticate, async (req, res, next) => {
   try {
     const actor = await actorOf(req, res);
     if (!actor) return;
-    const row = await changeableSection(req.params.id, actor);
-    if (!row) return res.status(404).json({ error: 'Section not found' });
-    const name = req.body.name !== undefined ? sanitizeText(req.body.name, 120) : row.name;
-    if (!name) return res.status(400).json({ error: 'Section name is required' });
-    const description = req.body.description !== undefined ? (sanitizeText(req.body.description, 1000) || '') : row.description;
-    const archived = req.body.archived !== undefined ? !!req.body.archived : row.archived;
-    const result = await db.query(
-      'UPDATE todo_sections SET name = $1, description = $2, archived = $3 WHERE id = $4 RETURNING *',
-      [name, description, archived, row.id]
-    );
-    if (row.business_id) emitToUsers(await businessAudience(row.business_id), 'todo:changed', { todoId: 0, action: 'section' });
-    res.json({ section: result.rows[0] });
+    const out = await updateSection(actor, req.params.id, req.body);
+    res.status(out.status).json(out.body);
   } catch (err) {
     next(err);
   }
@@ -1758,11 +1654,8 @@ router.delete('/sections/:id(\\d+)', authenticate, async (req, res, next) => {
   try {
     const actor = await actorOf(req, res);
     if (!actor) return;
-    const row = await changeableSection(req.params.id, actor);
-    if (!row) return res.status(404).json({ error: 'Section not found' });
-    await db.query('DELETE FROM todo_sections WHERE id = $1', [row.id]);
-    if (row.business_id) emitToUsers(await businessAudience(row.business_id), 'todo:changed', { todoId: 0, action: 'section' });
-    res.json({ deleted: true });
+    const out = await deleteSection(actor, req.params.id);
+    res.status(out.status).json(out.body);
   } catch (err) {
     next(err);
   }
@@ -1852,22 +1745,8 @@ router.put('/favorites', authenticate, async (req, res, next) => {
 // PUT /api/todos/labels/:name — { name } rename a label on every to-do I am on (a new name that exists merges)
 router.put('/labels/:name', authenticate, async (req, res, next) => {
   try {
-    const from = parseLabels([req.params.name])[0];
-    const to = parseLabels([req.body.name])[0];
-    if (!from || !to) return res.status(400).json({ error: 'A label name is required' });
-    await db.query(
-      `UPDATE todos t
-       SET labels = (SELECT COALESCE(array_agg(DISTINCT CASE WHEN l = $2 THEN $3 ELSE l END), '{}') FROM unnest(t.labels) AS l)
-       WHERE $2 = ANY(t.labels)
-         AND EXISTS (SELECT 1 FROM todo_members m WHERE m.todo_id = t.id AND m.user_id = $1)`,
-      [req.user.id, from, to]
-    );
-    await db.query(
-      "UPDATE todo_favorites SET ref = $3 WHERE owner_id = $1 AND kind = 'label' AND ref = $2",
-      [req.user.id, from, to]
-    );
-    announceTo([req.user.id], 0, 'updated');
-    res.json({ ok: true });
+    const out = await renameLabel({ id: req.user.id }, req.params.name, req.body);
+    res.status(out.status).json(out.body);
   } catch (err) {
     next(err);
   }
@@ -1876,17 +1755,8 @@ router.put('/labels/:name', authenticate, async (req, res, next) => {
 // DELETE /api/todos/labels/:name — take the label off every to-do I am on
 router.delete('/labels/:name', authenticate, async (req, res, next) => {
   try {
-    const name = parseLabels([req.params.name])[0];
-    if (!name) return res.status(400).json({ error: 'A label name is required' });
-    await db.query(
-      `UPDATE todos t SET labels = array_remove(t.labels, $2)
-       WHERE $2 = ANY(t.labels)
-         AND EXISTS (SELECT 1 FROM todo_members m WHERE m.todo_id = t.id AND m.user_id = $1)`,
-      [req.user.id, name]
-    );
-    await db.query("DELETE FROM todo_favorites WHERE owner_id = $1 AND kind = 'label' AND ref = $2", [req.user.id, name]);
-    announceTo([req.user.id], 0, 'updated');
-    res.json({ deleted: true });
+    const out = await deleteLabel({ id: req.user.id }, req.params.name);
+    res.status(out.status).json(out.body);
   } catch (err) {
     next(err);
   }
