@@ -204,13 +204,29 @@ router.delete('/tasks/:id(\\d+)', async (req, res, next) => {
   }
 });
 
-// POST /api/pool/tasks/:id/approve — hand it to the person the pool proposed.
+// POST /api/pool/tasks/:id/approve — send it. With no body it goes to the person the pool proposed. A body may carry
+// edits (same fields as PUT /tasks/:id) and `user_id` to send it to someone else; edits are saved first.
 router.post('/tasks/:id(\\d+)/approve', async (req, res, next) => {
   try {
     const id = parseInt(req.params.id, 10);
     const row = (await db.query("SELECT proposed_user_id, proposed_reason, assigned_method FROM pool_tasks WHERE id = $1 AND status = 'proposed'", [id])).rows[0];
     if (!row) return res.status(409).json({ error: 'There is nothing to approve' });
-    const out = await svc.assignItem(id, row.proposed_user_id, { method: row.assigned_method || 'ai', reason: row.proposed_reason, from: ['proposed'] });
+    if (req.body && req.body.title !== undefined) {
+      const f = await taskFields(req.body, req.actor);
+      if (f.error) return res.status(400).json({ error: f.error });
+      const size = SIZES.includes(req.body.size) ? req.body.size : 'medium';
+      await db.query(
+        `UPDATE pool_tasks SET title = $2, notes = $3, business_id = $4, board_id = $5, priority = $6, size = $7, skills = $8,
+                due_date = $9, due_in_days = $10, updated_at = NOW() WHERE id = $1 AND status = 'proposed'`,
+        [id, f.value.title, f.value.notes, f.value.business_id, f.value.board_id, f.value.priority, size,
+          clean(req.body.skills, 300), f.value.due_date, f.value.due_in_days]
+      );
+    }
+    const target = int(req.body && req.body.user_id) || row.proposed_user_id;
+    const changed = target !== row.proposed_user_id;
+    const out = await svc.assignItem(id, target, {
+      method: changed ? 'hand' : row.assigned_method || 'ai', reason: changed ? null : row.proposed_reason, from: ['proposed'],
+    });
     if (!out.ok) return res.status(400).json({ error: out.error });
     res.json({ ok: true, todo_id: out.todo_id });
   } catch (err) {
