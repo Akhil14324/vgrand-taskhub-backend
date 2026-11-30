@@ -30,7 +30,7 @@ const {
   renameLabel, deleteLabel,
 } = require('../services/listWrites');
 const {
-  deleteTodo, addComment, deleteComment, toggleTodo, updateTodo, finishTodo, ensureMember, addMentionedMembers, COMMENT_SELECT,
+  deleteTodo, addComment, deleteComment, toggleTodo, updateTodo, reorderTodos, finishTodo, ensureMember, addMentionedMembers, COMMENT_SELECT,
 } = require('../services/todoWrites');
 
 const {
@@ -278,15 +278,8 @@ router.post('/board-order', authenticate, async (req, res, next) => {
 // POST /api/todos/reorder — { ids: [...] } puts these to-dos in that order in *my* lists
 router.post('/reorder', authenticate, async (req, res, next) => {
   try {
-    const ids = [...new Set((Array.isArray(req.body.ids) ? req.body.ids : []).map(Number).filter(Boolean))].slice(0, 500);
-    if (!ids.length) return res.json({ reordered: 0 });
-    await db.query(
-      `UPDATE todo_members tm SET sort_order = o.ord::int
-       FROM unnest($2::int[]) WITH ORDINALITY AS o(id, ord)
-       WHERE tm.todo_id = o.id AND tm.user_id = $1`,
-      [req.user.id, ids]
-    );
-    res.json({ reordered: ids.length });
+    const out = await reorderTodos({ id: req.user.id }, req.body);
+    res.status(out.status).json(out.body);
   } catch (err) {
     next(err);
   }

@@ -467,6 +467,60 @@ async function updateTodo(actor, existing, input, d = real) {
   return { status: 200, body: { todo: await d.getTodoFor(existing.id, actor.id, actor) } };
 }
 
+/** POST /api/todos/reorder — { ids }: my own order for these to-dos (at most 500). */
+async function reorderTodos(actor, input, d = real) {
+  const ids = [...new Set((Array.isArray(input.ids) ? input.ids : []).map(Number).filter(Boolean))].slice(0, 500);
+  if (!ids.length) return { status: 200, body: { reordered: 0 } };
+  await d.db.query(
+    `UPDATE todo_members tm SET sort_order = o.ord::int
+     FROM unnest($2::int[]) WITH ORDINALITY AS o(id, ord)
+     WHERE tm.todo_id = o.id AND tm.user_id = $1`,
+    [actor.id, ids]
+  );
+  return { status: 200, body: { reordered: ids.length } };
+}
+
+/**
+ * DELETE /api/collab/attachments/:id — the uploader, the to-do's creator, or whoever may edit it.
+ */
+async function deleteAttachment(actor, attachmentId, d = real) {
+  const found = await d.db.query('SELECT id, todo_id, user_id FROM todo_attachments WHERE id = $1', [attachmentId]);
+  const row = found.rows[0];
+  const todo = row ? await d.getTodoFor(row.todo_id, actor.id, actor) : null;
+  if (!row || !todo) return { status: 404, body: { error: 'File not found' } };
+  if (row.user_id !== actor.id && todo.created_by !== actor.id && !todo.permissions.can_edit) {
+    return { status: 403, body: { error: 'You can only remove your own files' } };
+  }
+  await d.db.query('DELETE FROM todo_attachments WHERE id = $1', [row.id]);
+  await d.announce(row.todo_id, 'commented');
+  return { status: 200, body: { deleted: true } };
+}
+
+const ATTACHMENT_COLUMNS = 'id, todo_id, comment_id, user_id, url, filename, mime, size_bytes AS size, created_at';
+
+/**
+ * A file that already lives at a web address, attached to a to-do. Same rule as uploading: whoever can see the
+ * to-do may attach. Only https addresses (no credentials, at most 2000 characters) are accepted, and the app
+ * never fetches them.
+ */
+async function addAttachmentByUrl(actor, todo, input, d = real) {
+  let url;
+  try { url = new URL(String(input.url || '').trim()); } catch { url = null; }
+  if (!url || url.protocol !== 'https:' || url.username || url.password || url.href.length > 2000) {
+    return { status: 400, body: { error: 'Give a full https:// address for the file' } };
+  }
+  const last = decodeURIComponent(url.pathname.split('/').filter(Boolean).pop() || '');
+  const filename = sanitizeText(input.filename, 255) || sanitizeText(last, 255) || 'file';
+  const mime = sanitizeText(input.mime, 120) || null;
+  const row = await d.db.query(
+    `INSERT INTO todo_attachments (todo_id, user_id, url, filename, mime, size_bytes, draft)
+     VALUES ($1, $2, $3, $4, $5, NULL, FALSE) RETURNING ${ATTACHMENT_COLUMNS}`,
+    [todo.id, actor.id, url.href, filename, mime]
+  );
+  await d.announce(todo.id);
+  return { status: 201, body: { attachment: row.rows[0] } };
+}
+
 const COMMENT_SELECT = `
   SELECT c.id, c.todo_id, c.user_id, c.body, c.kind, c.parent_id, c.created_at,
          u.name AS user_name, u.username AS user_username, u.profile_picture AS user_picture,
@@ -559,6 +613,6 @@ async function deleteComment(actor, commentId, d = real) {
 }
 
 module.exports = {
-  deleteTodo, addComment, deleteComment, toggleTodo, updateTodo, ensureMember, addMentionedMembers, COMMENT_SELECT,
+  deleteTodo, addComment, deleteComment, toggleTodo, updateTodo, reorderTodos, deleteAttachment, addAttachmentByUrl, ensureMember, addMentionedMembers, COMMENT_SELECT,
   finishTodo, reopenTodo, submitForReview, requestStepReview,
 };

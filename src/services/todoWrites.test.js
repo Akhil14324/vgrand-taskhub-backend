@@ -465,3 +465,50 @@ test('edit: a business section must belong to the business, and a valid one is s
   await updateTodo(actor, { ...biz, permissions: { can_edit: true } }, { business_section_id: 2 }, ok.d);
   assert.strictEqual(updateSql(ok.calls)[2][18], 2);
 });
+
+// ---------------------------------------------------------------------------
+// Reorder, attachments
+// ---------------------------------------------------------------------------
+const { reorderTodos, deleteAttachment, addAttachmentByUrl } = require('./todoWrites');
+
+test('reorder: no usable ids answers 0 and writes nothing; otherwise my order is saved for up to 500 distinct ids', async () => {
+  const none = fakes();
+  assert.deepStrictEqual(await reorderTodos(actor, { ids: ['x', 0] }, none.d), { status: 200, body: { reordered: 0 } });
+  assert.deepStrictEqual(none.calls, []);
+  const some = fakes();
+  const out = await reorderTodos(actor, { ids: [3, '4', 3, ...Array.from({ length: 600 }, (_, i) => 10 + i)] }, some.d);
+  assert.strictEqual(out.body.reordered, 500);
+  assert.deepStrictEqual(some.calls[0][2][1].slice(0, 3), [3, 4, 10]);
+  assert.strictEqual(some.calls[0][2][0], 5);
+});
+
+test('delete attachment: 404 when unknown or hidden, 403 for someone else\'s file, else deleted and announced as commented', async () => {
+  const f = fakes();
+  f.d.db.query = async () => ({ rows: [] });
+  assert.deepStrictEqual(await deleteAttachment(actor, 3, f.d), { status: 404, body: { error: 'File not found' } });
+  const g = fakes();
+  g.d.db.query = async (sql) => ({ rows: sql.startsWith('SELECT') ? [{ id: 3, todo_id: 40, user_id: 99 }] : [] });
+  g.d.getTodoFor = async () => ({ created_by: 9, permissions: {} });
+  assert.deepStrictEqual(await deleteAttachment(actor, 3, g.d), { status: 403, body: { error: 'You can only remove your own files' } });
+  const h = fakes();
+  h.d.db.query = async (sql, p) => { h.calls.push(['query', sql, p]); return { rows: sql.startsWith('SELECT') ? [{ id: 3, todo_id: 40, user_id: 5 }] : [] }; };
+  h.d.getTodoFor = async () => ({ created_by: 9, permissions: {} });
+  h.d.announce = async (...a) => { h.calls.push(['announce', ...a]); };
+  assert.deepStrictEqual(await deleteAttachment(actor, 3, h.d), { status: 200, body: { deleted: true } });
+  assert.deepStrictEqual(h.calls.slice(-2), [['query', 'DELETE FROM todo_attachments WHERE id = $1', [3]], ['announce', 40, 'commented']]);
+});
+
+test('attach by URL: https only, no credentials, filename taken from the path, stored with no size', async () => {
+  for (const bad of ['http://x.com/a.pdf', 'ftp://x.com/a', 'javascript:alert(1)', 'https://u:p@x.com/a', '', 'nonsense', `https://x.com/${'a'.repeat(2000)}`]) {
+    const f = fakes();
+    assert.deepStrictEqual(await addAttachmentByUrl(actor, { id: 40 }, { url: bad }, f.d), { status: 400, body: { error: 'Give a full https:// address for the file' } }, bad);
+    assert.deepStrictEqual(f.calls, []);
+  }
+  const { calls, d } = fakes();
+  d.db.query = async (sql, p) => { calls.push(['query', sql.replace(/\s+/g, ' ').slice(0, 40), p]); return { rows: [{ id: 8 }] }; };
+  d.announce = async (...a) => { calls.push(['announce', ...a]); };
+  const out = await addAttachmentByUrl(actor, { id: 40 }, { url: 'https://files.example.com/docs/Rent%20Agreement.pdf?x=1', mime: 'application/pdf' }, d);
+  assert.deepStrictEqual(out, { status: 201, body: { attachment: { id: 8 } } });
+  assert.deepStrictEqual(calls[0][2], [40, 5, 'https://files.example.com/docs/Rent%20Agreement.pdf?x=1', 'Rent Agreement.pdf', 'application/pdf']);
+  assert.deepStrictEqual(calls[1], ['announce', 40]);
+});
