@@ -9,7 +9,7 @@ const APP_SCHEMES = ['cursor:', 'vscode:', 'vscode-insiders:'];
  * OPEN_PASSWORD_RESET=false: while anyone can set anyone's password, signing in proves nothing.
  */
 function mcpConfig(env = process.env) {
-  const off = (reason) => ({ on: false, reason, base: null, allowed: [] });
+  const off = (reason) => ({ on: false, reason, base: null, allowed: [], writes: false });
   if (String(env.MCP_ENABLED || '').toLowerCase() !== 'true') return off('MCP_ENABLED is not true');
   const production = env.NODE_ENV === 'production';
   const address = env.MCP_PUBLIC_URL || env.PUBLIC_API_URL
@@ -24,8 +24,18 @@ function mcpConfig(env = process.env) {
     return off('set OPEN_PASSWORD_RESET=false first');
   }
   const allowed = String(env.MCP_ALLOWED_USERNAMES || '').split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
-  return { on: true, reason: null, base: url.origin, allowed };
+  // Write tools exist only when this is switched on; until then they are not even registered.
+  const writes = String(env.MCP_WRITES_ENABLED || '').toLowerCase() === 'true';
+  return { on: true, reason: null, base: url.origin, allowed, writes };
 }
+
+const READ_SCOPE = 'todos:read';
+const WRITE_SCOPE = 'todos:write';
+
+/** The scope a new connection gets: reading always; writing only when the server allows it AND the person ticked it. */
+const scopeFor = (config, ticked) => (config.writes && ticked ? `${READ_SCOPE} ${WRITE_SCOPE}` : READ_SCOPE);
+/** Does a stored scope string include `scope`? */
+const hasScope = (granted, scope) => String(granted || '').split(/\s+/).includes(scope);
 
 /** MCP_ALLOWED_USERNAMES: names, or * for everyone. Empty means nobody. */
 const mayConnect = (config, username) => config.allowed.includes('*') || config.allowed.includes(String(username || '').toLowerCase());
@@ -65,4 +75,4 @@ function verifierMatches(verifier, challenge) {
   return crypto.timingSafeEqual(Buffer.from(made), Buffer.from(challenge));
 }
 
-module.exports = { mcpConfig, mayConnect, validRedirect, redirectMatches, sha256, newSecret, validChallenge, verifierMatches };
+module.exports = { READ_SCOPE, WRITE_SCOPE, scopeFor, hasScope, mcpConfig, mayConnect, validRedirect, redirectMatches, sha256, newSecret, validChallenge, verifierMatches };

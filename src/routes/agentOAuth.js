@@ -3,7 +3,7 @@
 const express = require('express');
 const rateLimit = require('express-rate-limit');
 const access = require('../services/agentAccess');
-const { validRedirect, validChallenge } = require('../utils/agentRules');
+const { validRedirect, validChallenge, scopeFor } = require('../utils/agentRules');
 const { signInPage, messagePage } = require('../utils/agentPages');
 
 const limit = (max, extra = {}) => rateLimit({
@@ -29,13 +29,14 @@ module.exports = function agentOAuth(config) {
   const router = express.Router();
   const { base } = config;
   const resource = `${base}/mcp`;
+  const scopes = config.writes ? ['todos:read', 'todos:write'] : ['todos:read'];
   const form = express.urlencoded({ extended: false, limit: '20kb' });
   const json = express.json({ limit: '20kb' });
 
   router.use(['/.well-known', '/oauth/register', '/oauth/token', '/oauth/revoke'], openCors);
 
   router.get(['/.well-known/oauth-protected-resource', '/.well-known/oauth-protected-resource/mcp'], (req, res) => res.json({
-    resource, authorization_servers: [base], scopes_supported: ['todos:read'], bearer_methods_supported: ['header'], resource_name: 'TaskHub to-dos',
+    resource, authorization_servers: [base], scopes_supported: scopes, bearer_methods_supported: ['header'], resource_name: 'TaskHub to-dos',
   }));
 
   router.get(['/.well-known/oauth-authorization-server', '/.well-known/oauth-authorization-server/mcp'], (req, res) => res.json({
@@ -49,7 +50,7 @@ module.exports = function agentOAuth(config) {
     code_challenge_methods_supported: ['S256'],
     token_endpoint_auth_methods_supported: ['none'],
     revocation_endpoint_auth_methods_supported: ['none'],
-    scopes_supported: ['todos:read'],
+    scopes_supported: scopes,
     authorization_response_iss_parameter_supported: true,
   }));
 
@@ -63,7 +64,7 @@ module.exports = function agentOAuth(config) {
       const id = await access.registerClient(name, uris);
       return res.status(201).json({
         client_id: id, client_id_issued_at: Math.floor(Date.now() / 1000), client_name: name, redirect_uris: uris,
-        grant_types: ['authorization_code', 'refresh_token'], response_types: ['code'], token_endpoint_auth_method: 'none', scope: 'todos:read',
+        grant_types: ['authorization_code', 'refresh_token'], response_types: ['code'], token_endpoint_auth_method: 'none', scope: scopes.join(' '),
       });
     } catch (err) {
       return next(err);
@@ -109,7 +110,7 @@ module.exports = function agentOAuth(config) {
   router.get('/oauth/authorize', limit(100), async (req, res, next) => {
     try {
       const ok = await readRequest(res, req.query);
-      if (ok) page(res, 200, signInPage({ params: ok.p, clientName: ok.client.name }));
+      if (ok) page(res, 200, signInPage({ params: ok.p, clientName: ok.client.name, writesOn: !!config.writes }));
     } catch (err) {
       next(err);
     }
@@ -132,8 +133,10 @@ module.exports = function agentOAuth(config) {
       if (!ok) return undefined;
       if (req.body.action === 'deny') return back(res, ok.p, { error: 'access_denied' });
       const who = await access.checkPassword(config, req.body.username, req.body.password);
-      if (who.error) return page(res, 401, signInPage({ params: ok.p, clientName: ok.client.name, error: who.error }));
-      const code = await access.createCode({ clientId: ok.client.id, userId: who.user.id, redirectUri: ok.p.redirect_uri, challenge: ok.p.code_challenge });
+      if (who.error) return page(res, 401, signInPage({ params: ok.p, clientName: ok.client.name, error: who.error, writesOn: !!config.writes }));
+      // Writing is a separate, unticked choice on the page; what the agent asked for in `scope` never grants it.
+      const scope = scopeFor(config, req.body.allow_write === '1');
+      const code = await access.createCode({ clientId: ok.client.id, userId: who.user.id, redirectUri: ok.p.redirect_uri, challenge: ok.p.code_challenge, scope });
       return back(res, ok.p, { code });
     } catch (err) {
       return next(err);
