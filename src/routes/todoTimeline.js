@@ -239,7 +239,7 @@ router.post('/:id(\\d+)/assign', authenticate, async (req, res, next) => {
     }
 
     await assignTodo({ id: todo.id, title: todo.title }, userId, req.actor);
-    await broadcast(todo.id);
+    await broadcast(todo.id, 'assigned');
     res.json({ todo: await getTodoFor(todo.id, req.actor.id, req.actor) });
   } catch (err) {
     next(err);
