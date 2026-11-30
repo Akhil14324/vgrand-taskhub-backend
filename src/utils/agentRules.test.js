@@ -38,3 +38,16 @@ test('PKCE accepts only the matching verifier', () => {
   assert.equal(r.verifierMatches(undefined, challenge), false);
   assert.equal(r.verifierMatches('short', challenge), false);
 });
+
+test('write access: off unless the server switch is on, and then only when the person ticked it', () => {
+  assert.equal(r.mcpConfig(prod).writes, false);
+  assert.equal(r.mcpConfig({ ...prod, MCP_WRITES_ENABLED: 'TRUE' }).writes, true);
+  assert.equal(r.mcpConfig({ MCP_WRITES_ENABLED: 'true' }).writes, false, 'MCP itself is off');
+  assert.equal(r.scopeFor({ writes: false }, true), 'todos:read');
+  assert.equal(r.scopeFor({ writes: true }, false), 'todos:read');
+  assert.equal(r.scopeFor({ writes: true }, true), 'todos:read todos:write');
+  assert.equal(r.hasScope('todos:read todos:write', 'todos:write'), true);
+  assert.equal(r.hasScope('todos:read', 'todos:write'), false);
+  assert.equal(r.hasScope(undefined, 'todos:write'), false);
+  assert.equal(r.hasScope('todos:writer', 'todos:write'), false);
+});
