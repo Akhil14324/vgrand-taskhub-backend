@@ -9,14 +9,14 @@ const { isAssignable } = require('../services/todoGovernance');
 const svc = require('../services/taskPool');
 
 // /api/pool: the task pool (a backlog that keeps interns at their target number of open tasks) and scheduled
-// tasks (a task for someone that appears on their board at a set time). Needs the `task_pool` switch.
+// tasks (a task for someone that appears on their board at a set time). Super admin only (level 0), not a switch anyone can be given.
 const router = express.Router();
 router.use(authenticate);
 
 router.use(async (req, res, next) => {
   try {
     const actor = await loadActor(req.user.id);
-    if (!actor || !actor.can('task_pool')) return res.status(403).json({ error: 'You cannot use the task pool' });
+    if (!actor || actor.global !== 0) return res.status(403).json({ error: 'Only the super admin can use the task pool' });
     req.actor = actor;
     next();
   } catch (err) {
