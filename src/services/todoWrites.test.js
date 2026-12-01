@@ -589,6 +589,7 @@ test('moveTodosToList: a list that is not mine, a to-do that is not on my lists'
   const out = await moveTodosToList(mine, [40], 3, d);
   assert.strictEqual(out.body.results[0].error, 'This to-do is not on your lists');
   assert.deepStrictEqual(writes, []);
+});
 
 test('toggle: work that needs review is not completed or sent by ticking, and only its sender takes it back', async () => {
   const a = toggleFakes();
