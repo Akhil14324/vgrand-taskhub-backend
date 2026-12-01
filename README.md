@@ -60,6 +60,8 @@ See `.env.example`. Notable ones:
 | `APP_TIMEZONE` | Timezone for "today" and to-do reminders (default `Asia/Kolkata`) |
 | `FIREBASE_SERVICE_ACCOUNT` | Service-account JSON (raw or base64) for FCM — or use `FIREBASE_PROJECT_ID`, `FIREBASE_CLIENT_EMAIL`, `FIREBASE_PRIVATE_KEY` |
 | `SEED_ORGANIZATION`, `SEED_DEFAULT_PASSWORD` | One-time organisation seed |
+| `OPEN_SIGNUP` | Default off. `true` lets anyone make an account (it can then list the staff) |
+| `OPEN_PASSWORD_RESET` | Default off. `true` lets anyone set any account's password with no proof of identity |
 | `UPLOAD_DIR`, `UPLOAD_MAX_SIZE`, `UPLOAD_BASE_URL`, `CLOUDINARY_*` | Chat attachments |
 
 ## Notifications
