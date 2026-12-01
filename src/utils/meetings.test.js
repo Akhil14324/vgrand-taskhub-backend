@@ -36,7 +36,16 @@ test('sign-in asks for lasting calendar access for the company account', () => {
   assert.ok(!url.toString().includes('client_secret'));
 });
 
-test('only the named Workspace account may be connected', () => {
+test('a Gmail address named as the company account may be connected, and only that one', () => {
+  const c = googleConfig({ ...env, GOOGLE_ALLOWED_ACCOUNT: 'Company.Meetings@gmail.com' });
+  assert.strictEqual(accountProblem({ email: 'company.meetings@gmail.com', email_verified: true }, c), null);
+  assert.match(accountProblem({ email: 'someone.else@gmail.com', email_verified: true }, c), /not the company account/);
+  assert.match(accountProblem({ email: 'company.meetings@gmail.com', email_verified: false }, c), /not verified/);
+  assert.strictEqual(new URL(authUrl(c, 's')).searchParams.get('hd'), null);
+  assert.strictEqual(new URL(authUrl(c, 's')).searchParams.get('login_hint'), 'company.meetings@gmail.com');
+});
+
+test('a company-domain address has to be its Workspace account', () => {
   const c = googleConfig(env);
   assert.strictEqual(accountProblem({ email: 'meet@company.example', email_verified: true, hd: 'company.example' }, c), null);
   assert.match(accountProblem({ email: 'someone@company.example', email_verified: true, hd: 'company.example' }, c), /not the company account/);
