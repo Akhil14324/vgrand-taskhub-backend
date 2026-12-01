@@ -246,6 +246,8 @@ app.use('/api/approvals', approvalRoutes);
 app.use('/api/reviews', reviewRoutes);
 app.use('/api/access', accessRoutes);
 app.use('/api/erp', erpRoutes);
+app.use('/api/google', require('./routes/google'));
+app.use('/api/meetings', require('./routes/meetings'));
 
 app.use((req, res) => {
   res.status(404).json({ error: 'Route not found' });
