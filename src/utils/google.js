@@ -62,9 +62,14 @@ function open(sealed, secret) {
   return Buffer.concat([decipher.update(Buffer.from(data, 'base64url')), decipher.final()]).toString('utf8');
 }
 
+const domainOf = (email) => String(email).split('@')[1] || '';
+/** A consumer Gmail address, which belongs to no Google Workspace domain. */
+const isGmail = (email) => ['gmail.com', 'googlemail.com'].includes(domainOf(email));
+
 /** Where an administrator is sent to authorise the company account. */
 function authUrl(config, state) {
-  const domain = config.allowedAccount.split('@')[1] || '';
+  // `hd` narrows Google's account chooser to a Workspace domain; Gmail has none.
+  const domain = isGmail(config.allowedAccount) ? '' : domainOf(config.allowedAccount);
   const params = new URLSearchParams({
     client_id: config.clientId,
     redirect_uri: config.redirectUri,
@@ -125,8 +130,12 @@ function accountProblem(info, config) {
   const email = String(info.email || '').toLowerCase();
   if (info.email_verified === false) return 'That Google account\'s e-mail address is not verified.';
   if (email !== config.allowedAccount) return `Sign in with ${config.allowedAccount}. ${email} is not the company account.`;
-  // `hd` is only present for Google Workspace accounts: a personal Gmail account has none.
-  if (!info.hd) return `${email} is a personal Google account. The company account has to be a Google Workspace account.`;
+  // `hd` is only present for Google Workspace accounts. A Gmail address is accepted when it is the very one named in
+  // GOOGLE_ALLOWED_ACCOUNT (the company's choice); any other address has to be a Workspace account, so that a personal
+  // Google account opened with a company e-mail address cannot stand in for it.
+  if (!info.hd && !isGmail(config.allowedAccount)) {
+    return `${email} is a personal Google account. The company account has to be a Google Workspace account.`;
+  }
   return null;
 }
 

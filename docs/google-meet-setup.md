@@ -1,6 +1,8 @@
 # Google Meet setup
 
-TaskHub makes meetings with **one company Google Workspace account**. Employees never connect their own account.
+TaskHub makes meetings with **one company Google account**: the address in `GOOGLE_ALLOWED_ACCOUNT`, and no other.
+Employees never connect their own account. A Google Workspace account is recommended; a Gmail address works when it is
+the one named there.
 A meeting is an event on that account's calendar with a Google Meet link; Google sends the invitations.
 
 Only the **Google Calendar API** is needed. The Google Meet API is not used (it would only add attendance, recordings
@@ -10,9 +12,9 @@ Never put the account password, client secret, tokens or keys in chat, in the ap
 
 ## 1. Google Cloud project
 
-1. Sign in to <https://console.cloud.google.com> with the company Workspace account.
+1. Sign in to <https://console.cloud.google.com> with the company account.
 2. Open the project picker. If the company already has a suitable project, use it; create one only if there is none.
-   It should belong to the company's Google Workspace organisation.
+   With Workspace, it should belong to the company's organisation.
 3. **APIs & Services > Library** > "Google Calendar API" > **Enable**.
 
 ## 2. Consent screen
@@ -22,6 +24,9 @@ Never put the account password, client secret, tokens or keys in chat, in the ap
 - **Audience: Internal.** Only the company's own accounts can authorise, and Google needs no app review.
   (With *External* in *Testing*, Google expires the authorisation after 7 days. *Internal* is not offered when the
   project is outside a Workspace organisation.)
+- **A Gmail account cannot choose Internal.** Choose **External**, then **Publish app** so the status is
+  **In production**. Left in *Testing*, access stops after 7 days. Until Google has verified the app, it shows an
+  "unverified app" warning when the account is connected, because calendar access is a sensitive permission.
 - App name `TaskHub`, and a support e-mail.
 - **Data access** > add `openid`, `.../auth/userinfo.email` and `.../auth/calendar.events`.
 
@@ -37,6 +42,8 @@ Never put the account password, client secret, tokens or keys in chat, in the ap
 
 ## 4. Workspace administrator (admin.google.com)
 
+Skip this step for a Gmail account.
+
 - **Apps > Google Workspace**: Calendar and Google Meet are **on** for the company account.
 - **Security > Access and data control > API controls**: if third-party app access is restricted, mark the Client ID
   from step 3 as **Trusted**.
@@ -47,7 +54,7 @@ Never put the account password, client secret, tokens or keys in chat, in the ap
 |---|---|
 | `GOOGLE_CLIENT_ID` | from step 3 |
 | `GOOGLE_CLIENT_SECRET` | from step 3 |
-| `GOOGLE_ALLOWED_ACCOUNT` | the company Workspace address; no other account can be connected |
+| `GOOGLE_ALLOWED_ACCOUNT` | the company account's address; no other account can be connected |
 | `GOOGLE_TOKEN_KEY` | 32+ random characters, e.g. `node -e "console.log(require('crypto').randomBytes(32).toString('base64url'))"` |
 | `GOOGLE_REDIRECT_URI` | optional; set it if the default (`PUBLIC_API_URL` or the Railway domain + `/api/google/oauth/callback`) is not what you registered |
 
@@ -88,7 +95,7 @@ notification and sees the link in TaskHub; the app names them when the meeting i
 |---|---|
 | "Set these on the server first" | Add the variables in step 5 |
 | `redirect_uri_mismatch` on Google's page | The URI in step 3 and the server's must be identical |
-| "is not the company account" / "personal Google account" | Sign in as `GOOGLE_ALLOWED_ACCOUNT`, a Workspace account |
+| "is not the company account" / "personal Google account" | Sign in as exactly `GOOGLE_ALLOWED_ACCOUNT`. A company-domain address has to be its Workspace account |
 | "has to be connected again" | Access was revoked or expired, or `GOOGLE_TOKEN_KEY` changed: connect again |
 | "Calendar API is not switched on" | Step 1.3 |
 | "does not allow this" | Step 4, then connect again |
