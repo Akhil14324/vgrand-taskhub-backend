@@ -15,7 +15,7 @@ button.go{background:#D4621A;border-color:#D4621A;color:#fff}.box{border:1px sol
 /** Where the person will be sent: the host, or the app for a desktop address. */
 const destination = (uri) => { const u = new URL(uri); return u.host || `${u.protocol}//`; };
 
-function signInPage({ params, clientName, error, writesOn = false }) {
+function signInPage({ params, clientName, error, writesOn = false, listsOnly = false }) {
   const hidden = Object.entries(params).map(([k, v]) => `<input type="hidden" name="${esc(k)}" value="${esc(v)}">`).join('');
   return shell(`<h1>Connect to TaskHub</h1>
 <div class="box"><p><strong>${esc(clientName)}</strong> asks to read your to-dos.</p>
@@ -23,7 +23,8 @@ function signInPage({ params, clientName, error, writesOn = false }) {
 <p>After you allow it, you go back to <strong>${esc(destination(params.redirect_uri))}</strong>. Continue only if you started this.</p></div>
 ${error ? `<p class="err" role="alert">${esc(error)}</p>` : ''}
 <form method="post" action="/oauth/authorize">${hidden}
-${writesOn ? `<div class="box"><label class="check"><input type="checkbox" name="allow_write" value="1"> Also let it create, change and delete things as me</label>
+${writesOn && listsOnly ? `<div class="box"><label class="check"><input type="checkbox" name="allow_write" value="1"> Also let it organise my to-dos into my lists</label>
+<p>Leave this unticked to keep it read-only. If you tick it, it can create a list and move your own personal to-dos between your lists, and nothing else: it cannot edit, finish or delete anything. It always uses your own permissions, and every change it makes is recorded. You can disconnect it at any time.</p></div>` : writesOn ? `<div class="box"><label class="check"><input type="checkbox" name="allow_write" value="1"> Also let it create, change and delete things as me</label>
 <p>Leave this unticked to keep it read-only. If you tick it, it can add and edit to-dos, comments, links, blockers and lists, move things to the recycle bin and bring them back, always with your own permissions. Every change it makes is recorded. You can disconnect it at any time.</p></div>` : ''}
 <label for="u">Username</label><input id="u" type="text" name="username" autocomplete="username" autocapitalize="none" required>
 <label for="p">Password</label><input id="p" type="password" name="password" autocomplete="current-password" required>

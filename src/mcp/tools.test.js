@@ -41,7 +41,7 @@ test('the tool list (for the record)', () => {
     'list_todos', 'list_comments', 'list_attachments', 'list_blockers', 'list_lists', 'list_sections', 'list_labels',
     'list_businesses', 'get_business', 'list_users', 'get_user', 'get_team_monitor', 'get_person_monitor', 'list_recycle_bin', 'list_my_mcp_actions',
     'create_todo', 'create_subtask', 'add_comment', 'add_attachment_by_url', 'add_blocker', 'create_list', 'create_section',
-    'update_todo', 'set_todo_status', 'set_todo_done', 'assign_todo', 'reorder_todos', 'resolve_blocker', 'update_list', 'update_section', 'rename_label',
+    'update_todo', 'set_todo_status', 'set_todo_done', 'assign_todo', 'reorder_todos', 'resolve_blocker', 'move_todo_to_list', 'move_todos_to_list', 'update_list', 'update_section', 'rename_label',
     'delete_todo', 'delete_comment', 'delete_attachment', 'delete_list', 'delete_section', 'delete_label', 'restore_todo',
   ]);
 });
@@ -58,9 +58,9 @@ test('annotations: reads are readOnly; writes are not; deletes are destructive; 
       assert.strictEqual(a.destructiveHint, t.action === 'delete', t.name);
     }
   }
-  const idem = ['update_todo', 'set_todo_status', 'set_todo_done', 'assign_todo', 'reorder_todos', 'update_list', 'update_section', 'rename_label'];
+  const idem = ['create_list', 'move_todo_to_list', 'move_todos_to_list', 'update_todo', 'set_todo_status', 'set_todo_done', 'assign_todo', 'reorder_todos', 'update_list', 'update_section', 'rename_label'];
   for (const t of writeTools) assert.strictEqual(!!server.tools[t.name].config.annotations.idempotentHint, idem.includes(t.name), t.name);
-  for (const t of writeTools.filter((x) => x.action === 'create')) assert.strictEqual(server.tools[t.name].config.annotations.idempotentHint, false, t.name);
+  for (const t of writeTools.filter((x) => x.action === 'create' && x.name !== 'create_list')) assert.strictEqual(server.tools[t.name].config.annotations.idempotentHint, false, t.name);
 });
 
 test('every write tool names its entity and action for the audit trail', () => {
@@ -175,6 +175,8 @@ const samples = {
   assign_todo: { todo_id: 40, user_id: 9 },
   reorder_todos: { ids: [40, 41] },
   resolve_blocker: { blocker_id: 7 },
+  move_todo_to_list: { todo_id: 40, list_id: 2 },
+  move_todos_to_list: { todo_ids: [40, 41], list_id: 2 },
   update_list: { list_id: 2, name: 'Home 2' },
   update_section: { section_id: 3, name: 'Later' },
   rename_label: { from: 'work', to: 'job' },
@@ -223,6 +225,7 @@ test('every write tool rejects input its schema does not allow', () => {
     add_attachment_by_url: { todo_id: 40 }, add_blocker: { todo_id: 40, kind: 'whatever' }, create_list: { name: '', color: 'neon' },
     create_section: { name: '' }, update_todo: { todo_id: 40, due_date: '1 Dec' }, set_todo_status: { todo_id: 40, status: 'blocked' },
     set_todo_done: { todo_id: 40 }, assign_todo: { todo_id: 40 }, reorder_todos: { ids: [] }, resolve_blocker: { blocker_id: 'x' },
+    move_todo_to_list: { todo_id: 40 }, move_todos_to_list: { todo_ids: Array.from({ length: 61 }, (_, i) => i + 1), list_id: 2 },
     update_list: { list_id: 2, color: 'neon' }, update_section: { section_id: 'x' }, rename_label: { from: '' },
     delete_todo: { todo_id: -1 }, delete_comment: {}, delete_attachment: {}, delete_list: {}, delete_section: {}, delete_label: {}, restore_todo: {},
   };
@@ -429,4 +432,88 @@ test('list_sections for a business needs membership (or leadership)', async () =
   const { call } = setup({ tools: ALL_TOOLS, deps: d });
   assert.match((await call('list_sections', { business_id: 77 })).text, /Business not found/);
   assert.strictEqual((await call('list_sections', { business_id: 3 })).isError, false);
+});
+
+// ---------------------------------------------------------------------------
+// The list tools: the only write tools offered by default
+// ---------------------------------------------------------------------------
+const LIST_TOOLS = ['create_list', 'move_todo_to_list', 'move_todos_to_list'];
+const { mcpConfig, LIST_WRITE_TOOLS, listsOnly } = require('../utils/agentRules');
+
+test('default allowlist: with writes on, only the three list tools (plus the read-only audit reader) are registered; nothing can delete or edit', () => {
+  const config = { writes: true, writeTools: LIST_WRITE_TOOLS };
+  const { names } = setup({ tools: ALL_TOOLS, config, deps: makeDeps().d });
+  assert.deepStrictEqual(names.filter((n) => writeNames.includes(n)), LIST_TOOLS);
+  for (const n of ['delete_todo', 'delete_list', 'update_todo', 'set_todo_status', 'create_todo', 'add_comment', 'update_list']) assert.ok(!names.includes(n), n);
+  assert.ok(names.includes('get_todo') && names.includes('list_lists'));
+});
+
+test('the allowlist still needs the switch and the write scope', () => {
+  const config = { writes: true, writeTools: LIST_WRITE_TOOLS };
+  for (const args of [{ config: { ...config, writes: false } }, { config, user: reader }]) {
+    const { names } = setup({ tools: ALL_TOOLS, deps: makeDeps().d, ...args });
+    for (const n of LIST_TOOLS) assert.ok(!names.includes(n), n);
+  }
+});
+
+test('MCP_WRITE_TOOLS: unset = the list tools, all = no limit, otherwise the names given', () => {
+  const env = { MCP_ENABLED: 'true', MCP_PUBLIC_URL: 'https://api.example.com', NODE_ENV: 'production', OPEN_PASSWORD_RESET: 'false', MCP_WRITES_ENABLED: 'true' };
+  assert.deepStrictEqual(mcpConfig(env).writeTools, LIST_TOOLS);
+  assert.deepStrictEqual(mcpConfig({ ...env, MCP_WRITE_TOOLS: '' }).writeTools, LIST_TOOLS);
+  assert.strictEqual(mcpConfig({ ...env, MCP_WRITE_TOOLS: 'ALL' }).writeTools, null);
+  assert.deepStrictEqual(mcpConfig({ ...env, MCP_WRITE_TOOLS: 'create_list, move_todo_to_list' }).writeTools, ['create_list', 'move_todo_to_list']);
+  assert.deepStrictEqual(mcpConfig({}).writeTools, LIST_TOOLS, 'even switched off, the default is the narrow one');
+  assert.strictEqual(listsOnly({ writeTools: LIST_TOOLS }), true);
+  assert.strictEqual(listsOnly({ writeTools: null }), false);
+  assert.strictEqual(listsOnly({ writeTools: ['create_list', 'delete_todo'] }), false);
+});
+
+test('instructions: with the list allowlist they name exactly the three tools and say nothing else can write', () => {
+  const text = instructionsFor(true, LIST_TOOLS);
+  assert.ok(text.includes('read-only except for these tools') && text.includes('create_list, move_todo_to_list, move_todos_to_list'));
+  assert.ok(text.includes('cannot edit, finish, assign, comment on or delete anything'));
+  for (const n of ['create_todo', 'delete_todo', 'set_todo_status', 'update_todo', 'restore_todo']) assert.ok(!text.includes(n), n);
+  assert.ok(text.includes(DATA_RULE));
+  assert.ok(instructionsFor(true).includes('delete_todo'), 'no allowlist given: the full text, as before');
+  assert.ok(instructionsFor(false, LIST_TOOLS).includes('This connection is read-only: nothing here can change TaskHub.'));
+});
+
+test('list tools carry readOnlyHint false and destructiveHint false', () => {
+  const { server } = setup({ tools: ALL_TOOLS, config: { writes: true, writeTools: LIST_WRITE_TOOLS }, deps: makeDeps().d });
+  for (const n of LIST_TOOLS) {
+    const a = server.tools[n].config.annotations;
+    assert.strictEqual(a.readOnlyHint, false, n);
+    assert.strictEqual(a.destructiveHint, false, n);
+  }
+});
+
+test('create_list that finds an existing list says so and writes no audit entry', async () => {
+  const { d, log } = makeDeps();
+  d.ensureList = async () => ({ status: 200, body: { list: { id: 9, name: 'Home', color: 'red', emoji: null }, existed: true } });
+  const { call } = setup({ tools: ALL_TOOLS, deps: d });
+  const r = await call('create_list', { name: 'home' });
+  assert.strictEqual(r.isError, false);
+  assert.deepStrictEqual([r.json.list.id, r.json.existed], [9, true]);
+  assert.deepStrictEqual(auditInserts(log), []);
+});
+
+test('move tools: a batch that cannot move completely reports every id and leaves no audit entry', async () => {
+  const { d, log } = makeDeps();
+  d.moveTodosToList = async () => ({ status: 403, body: { moved: false, list_id: 2, results: [
+    { todo_id: 40, status: 'not_moved' }, { todo_id: 41, status: 'failed', error: 'Only the person who set this, or someone senior to them, can edit it' },
+  ] } });
+  const { call } = setup({ tools: ALL_TOOLS, deps: d });
+  const r = await call('move_todos_to_list', { todo_ids: [40, 41], list_id: 2 });
+  assert.strictEqual(r.isError, true);
+  assert.match(r.text, /Nothing was moved/);
+  assert.match(r.text, /Only the person who set this, or someone senior to them, can edit it/);
+  assert.deepStrictEqual(auditInserts(log), []);
+});
+
+test('move tools: the web app\'s answer for a list that is not the person\'s comes back as it is', async () => {
+  const { d } = makeDeps();
+  d.moveTodosToList = async () => ({ status: 404, body: { error: 'List not found' } });
+  const { call } = setup({ tools: ALL_TOOLS, deps: d });
+  const r = await call('move_todo_to_list', { todo_id: 40, list_id: 99 });
+  assert.deepStrictEqual([r.isError, r.text], [true, 'List not found']);
 });

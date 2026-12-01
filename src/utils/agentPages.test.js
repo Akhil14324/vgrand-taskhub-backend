@@ -21,3 +21,10 @@ test('with writes on, a separate checkbox is offered and it is not ticked by def
 test('the agent name is escaped', () => {
   assert.ok(!signInPage({ params, clientName: '<script>x</script>', writesOn: true }).includes('<script>x'));
 });
+
+test('sign-in page: with writing limited to the list tools the box says so and does not promise deletes', () => {
+  const params = { redirect_uri: 'https://claude.ai/cb', client_id: 'c', response_type: 'code', state: 's', code_challenge: 'x'.repeat(43), code_challenge_method: 'S256' };
+  const html = signInPage({ params, clientName: 'Claude', writesOn: true, listsOnly: true });
+  assert.ok(html.includes('organise my to-dos into my lists') && html.includes('name="allow_write"'));
+  assert.ok(!html.includes('delete things as me'));
+});

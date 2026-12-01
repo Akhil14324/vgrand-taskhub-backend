@@ -4,12 +4,26 @@ const crypto = require('crypto');
 const LOOPBACK = ['localhost', '127.0.0.1', '[::1]'];
 const APP_SCHEMES = ['cursor:', 'vscode:', 'vscode-insiders:'];
 
+/** The only write tools offered unless MCP_WRITE_TOOLS says otherwise: organise to-dos into lists, nothing else. */
+const LIST_WRITE_TOOLS = ['create_list', 'move_todo_to_list', 'move_todos_to_list'];
+
+/**
+ * Which write tools may be registered. Unset or empty: only LIST_WRITE_TOOLS. `all`: every write tool.
+ * Otherwise a comma separated list of tool names. Returns an array, or null for "no restriction".
+ */
+function writeToolsFrom(value) {
+  const text = String(value || '').trim().toLowerCase();
+  if (!text) return LIST_WRITE_TOOLS;
+  if (text === 'all') return null;
+  return text.split(',').map((s) => s.trim()).filter(Boolean);
+}
+
 /**
  * { on, reason, base, allowed }. Off unless MCP_ENABLED=true. In production it also needs an https address and
  * OPEN_PASSWORD_RESET=false: while anyone can set anyone's password, signing in proves nothing.
  */
 function mcpConfig(env = process.env) {
-  const off = (reason) => ({ on: false, reason, base: null, allowed: [], writes: false });
+  const off = (reason) => ({ on: false, reason, base: null, allowed: [], writes: false, writeTools: LIST_WRITE_TOOLS });
   if (String(env.MCP_ENABLED || '').toLowerCase() !== 'true') return off('MCP_ENABLED is not true');
   const production = env.NODE_ENV === 'production';
   const address = env.MCP_PUBLIC_URL || env.PUBLIC_API_URL
@@ -26,8 +40,11 @@ function mcpConfig(env = process.env) {
   const allowed = String(env.MCP_ALLOWED_USERNAMES || '').split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
   // Write tools exist only when this is switched on; until then they are not even registered.
   const writes = String(env.MCP_WRITES_ENABLED || '').toLowerCase() === 'true';
-  return { on: true, reason: null, base: url.origin, allowed, writes };
+  return { on: true, reason: null, base: url.origin, allowed, writes, writeTools: writeToolsFrom(env.MCP_WRITE_TOOLS) };
 }
+
+/** True when writing is limited to the list tools (the default), so the sign-in page can say so. */
+const listsOnly = (config) => Array.isArray(config.writeTools) && config.writeTools.every((n) => LIST_WRITE_TOOLS.includes(n));
 
 const READ_SCOPE = 'todos:read';
 const WRITE_SCOPE = 'todos:write';
@@ -75,4 +92,4 @@ function verifierMatches(verifier, challenge) {
   return crypto.timingSafeEqual(Buffer.from(made), Buffer.from(challenge));
 }
 
-module.exports = { READ_SCOPE, WRITE_SCOPE, scopeFor, hasScope, mcpConfig, mayConnect, validRedirect, redirectMatches, sha256, newSecret, validChallenge, verifierMatches };
+module.exports = { listsOnly, LIST_WRITE_TOOLS, writeToolsFrom, READ_SCOPE, WRITE_SCOPE, scopeFor, hasScope, mcpConfig, mayConnect, validRedirect, redirectMatches, sha256, newSecret, validChallenge, verifierMatches };

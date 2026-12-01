@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert');
-const { deleteTodo } = require('./todoWrites');
+const { deleteTodo, moveTodosToList } = require('./todoWrites');
 
 /** Fakes that record every call, in order, so a test pins what the handler used to do. */
 function fakes({ audience = [7, 8], below = [] } = {}) {
@@ -511,4 +511,78 @@ test('attach by URL: https only, no credentials, filename taken from the path, s
   assert.deepStrictEqual(out, { status: 201, body: { attachment: { id: 8 } } });
   assert.deepStrictEqual(calls[0][2], [40, 5, 'https://files.example.com/docs/Rent%20Agreement.pdf?x=1', 'Rent Agreement.pdf', 'application/pdf']);
   assert.deepStrictEqual(calls[1], ['announce', 40]);
+});
+
+// ---------------------------------------------------------------------------
+// moveTodosToList: only the person's own placement changes; all or none
+// ---------------------------------------------------------------------------
+function moveFake({ todos, members, lists = [3, 4] }) {
+  // members: Map<todoId, { list_id, section_id }> for actor 5, plus children: Map<parentId, [childIds]>
+  const writes = [];
+  const d = {
+    db: {
+      query: async (sql, params) => {
+        const flat = sql.replace(/\s+/g, ' ').trim();
+        if (flat.startsWith('SELECT list_id, section_id FROM todo_members')) return { rows: members.has(params[0]) ? [members.get(params[0])] : [] };
+        writes.push([flat, params]);
+        return { rows: [] };
+      },
+    },
+    resolvePlacement: async (userId, listId) => (lists.includes(listId) ? { listId, sectionId: null } : { error: 'List not found' }),
+    getTodoFor: async (id) => todos[id] || null,
+    descendantIds: async (id) => (id === 40 ? [140, 141] : []),
+    announceTo: (...a) => writes.push(['announceTo', ...a]),
+  };
+  return { d, writes };
+}
+const mine = { id: 5 };
+const personal = (id, extra = {}) => ({ id, business_id: null, parent_id: null, permissions: { can_edit: true }, ...extra });
+
+test('moveTodosToList: moves only my own placement (list set, section cleared), its sub-tasks follow, one announce', async () => {
+  const { d, writes } = moveFake({ todos: { 40: personal(40), 41: personal(41) }, members: new Map([[40, { list_id: null, section_id: 8 }], [41, { list_id: 4, section_id: 9 }]]) });
+  const out = await moveTodosToList(mine, [40, 41], 3, d);
+  assert.strictEqual(out.status, 200);
+  assert.deepStrictEqual(out.body.results.map((r) => [r.todo_id, r.status]), [[40, 'moved'], [41, 'moved']]);
+  const sql = writes.filter((w) => w[0] !== 'announceTo');
+  assert.deepStrictEqual(sql.map((w) => w[0]), [
+    'UPDATE todo_members SET list_id = $1, section_id = NULL WHERE todo_id = $2 AND user_id = $3',
+    'UPDATE todo_members SET list_id = $1, section_id = NULL WHERE user_id = $2 AND todo_id = ANY($3::int[])',
+    'UPDATE todo_members SET list_id = $1, section_id = NULL WHERE todo_id = $2 AND user_id = $3',
+  ]);
+  assert.deepStrictEqual(sql[0][1], [3, 40, 5]);
+  assert.deepStrictEqual(sql[1][1], [3, 5, [140, 141]]);
+  assert.ok(sql.every((w) => /^UPDATE todo_members /.test(w[0])), 'nothing but the placement table is written');
+  assert.strictEqual(writes.filter((w) => w[0] === 'announceTo').length, 1);
+});
+
+test('moveTodosToList: a to-do already in that list is unchanged and untouched', async () => {
+  const { d, writes } = moveFake({ todos: { 40: personal(40) }, members: new Map([[40, { list_id: 3, section_id: 8 }]]) });
+  const out = await moveTodosToList(mine, [40], 3, d);
+  assert.strictEqual(out.body.results[0].status, 'unchanged');
+  assert.deepStrictEqual(writes, []);
+});
+
+test('moveTodosToList: all or none: one failure means nothing is written and the rest are "not_moved"', async () => {
+  const { d, writes } = moveFake({
+    todos: { 40: personal(40), 41: personal(41, { permissions: { can_edit: false } }), 42: personal(42, { business_id: 7 }), 43: personal(43, { parent_id: 40 }) },
+    members: new Map([[40, { list_id: null, section_id: null }], [41, { list_id: null, section_id: null }]]),
+  });
+  const out = await moveTodosToList(mine, [40, 41, 42, 43, 44, 40], 3, d);
+  assert.strictEqual(out.status, 403);
+  assert.strictEqual(out.body.moved, false);
+  assert.deepStrictEqual(out.body.results.map((r) => r.status), ['not_moved', 'failed', 'failed', 'failed', 'failed', 'failed']);
+  assert.strictEqual(out.body.results[1].error, 'Only the person who set this, or someone senior to them, can edit it');
+  assert.match(out.body.results[2].error, /business task stays in its business/);
+  assert.match(out.body.results[3].error, /sub-task/);
+  assert.strictEqual(out.body.results[4].error, 'To-do not found');
+  assert.strictEqual(out.body.results[5].error, 'Listed more than once');
+  assert.deepStrictEqual(writes, []);
+});
+
+test('moveTodosToList: a list that is not mine, a to-do that is not on my lists', async () => {
+  const { d, writes } = moveFake({ todos: { 40: personal(40) }, members: new Map() });
+  assert.deepStrictEqual(await moveTodosToList(mine, [40], 99, d), { status: 404, body: { error: 'List not found' } });
+  const out = await moveTodosToList(mine, [40], 3, d);
+  assert.strictEqual(out.body.results[0].error, 'This to-do is not on your lists');
+  assert.deepStrictEqual(writes, []);
 });

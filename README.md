@@ -210,12 +210,21 @@ person**, through the same service functions and permission checks as the web ap
   may see, the whole app only with the `view_all_todos` permission), `get_todo`, `search_todos`, `list_comments`,
   `list_attachments`, `list_blockers`, `list_lists`, `list_sections`, `list_labels`, `list_businesses`, `get_business`,
   `list_users`, `get_user`, `get_team_monitor`, `get_person_monitor`, `list_recycle_bin`.
-- **Writing** (only when `MCP_WRITES_ENABLED=true` **and** the person ticked "Also let it create, change and delete" on the
-  sign-in page, scope `todos:write`; otherwise these tools are not registered at all): `create_todo`, `create_subtask`,
-  `add_comment`, `add_attachment_by_url` (https only), `add_blocker`, `create_list`, `create_section`, `update_todo`,
-  `set_todo_status`, `set_todo_done`, `assign_todo`, `reorder_todos`, `resolve_blocker`, `update_list`, `update_section`,
-  `rename_label`, `delete_todo`, `delete_comment`, `delete_attachment`, `delete_list`, `delete_section`, `delete_label`,
-  `restore_todo`, plus `list_my_mcp_actions`.
+- **Writing** (only when `MCP_WRITES_ENABLED=true` **and** the person ticked the unticked option on the sign-in page, scope
+  `todos:write`; otherwise these tools are not registered at all). Which write tools exist is limited by `MCP_WRITE_TOOLS`
+  (see below). **By default only three can write**, and nothing can edit, finish, assign, comment on or delete:
+  - `create_list { name, color?, emoji? }`: a personal list; a list the person already has with that name (any capitals)
+    is returned instead (`existed: true`), checked under an advisory lock so two calls at once make one list.
+  - `move_todo_to_list { todo_id, list_id }` and `move_todos_to_list { todo_ids[1..60], list_id }`: change only
+    `todo_members.list_id / section_id` of the person's own row (and of its sub-tasks, which stay with their parent), through
+    `moveTodosToList` in `services/todoWrites.js`. Personal to-dos only (no business task, no sub-task), the list must be the
+    person's own, and the to-do must be one the web app lets them edit. All or none: every id is checked first, and if any
+    fails nothing is written and the error lists a result per id. A to-do that changes list leaves its section.
+  With `MCP_WRITE_TOOLS=all` the full set is offered: `create_todo`, `create_subtask`, `add_comment`, `add_attachment_by_url`
+  (https only), `add_blocker`, `create_section`, `update_todo`, `set_todo_status`, `set_todo_done`, `assign_todo`,
+  `reorder_todos`, `resolve_blocker`, `update_list`, `update_section`, `rename_label`, `delete_todo`, `delete_comment`,
+  `delete_attachment`, `delete_list`, `delete_section`, `delete_label`, `restore_todo`; a comma list (`create_list,update_todo`)
+  offers just those. `list_my_mcp_actions` (the audit reader) is offered whenever writing is.
 - **Deleting:** a deleted to-do sits in the recycle bin for 90 days (`delete_todo` says so and gives the entry id for
   `restore_todo`). Comments, attachments, lists, sections and labels are archived in `deleted_rows` too but have no restore tool.
 - **Audit:** every create, update, delete and restore writes one row to `mcp_audit_log` (user, connection, tool, entity,
@@ -231,6 +240,7 @@ Switch it on with these host variables, then redeploy:
 | `MCP_ENABLED` | `true` |
 | `MCP_ALLOWED_USERNAMES` | pilot usernames, comma separated, or `*` |
 | `MCP_PUBLIC_URL` | the public https address, if Railway's own domain is not the one to use |
+| `MCP_WRITE_TOOLS` | Which write tools are offered once writes are on: empty = `create_list`, `move_todo_to_list`, `move_todos_to_list` only (default); `all` = every write tool; or a comma list of tool names |
 | `MCP_WRITES_ENABLED` | `true` to offer the write tools (default off). Migration 078 adds `agent_grants.scope` and `mcp_audit_log`; connections made before it stay read-only |
 
 A person adds `<backend>/mcp` as a connector in their AI app, signs in on the TaskHub page and presses Allow.

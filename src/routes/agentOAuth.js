@@ -3,7 +3,7 @@
 const express = require('express');
 const rateLimit = require('express-rate-limit');
 const access = require('../services/agentAccess');
-const { validRedirect, validChallenge, scopeFor } = require('../utils/agentRules');
+const { validRedirect, validChallenge, scopeFor, listsOnly } = require('../utils/agentRules');
 const { signInPage, messagePage } = require('../utils/agentPages');
 
 const limit = (max, extra = {}) => rateLimit({
@@ -110,7 +110,7 @@ module.exports = function agentOAuth(config) {
   router.get('/oauth/authorize', limit(100), async (req, res, next) => {
     try {
       const ok = await readRequest(res, req.query);
-      if (ok) page(res, 200, signInPage({ params: ok.p, clientName: ok.client.name, writesOn: !!config.writes }));
+      if (ok) page(res, 200, signInPage({ params: ok.p, clientName: ok.client.name, writesOn: !!config.writes, listsOnly: listsOnly(config) }));
     } catch (err) {
       next(err);
     }
@@ -133,7 +133,7 @@ module.exports = function agentOAuth(config) {
       if (!ok) return undefined;
       if (req.body.action === 'deny') return back(res, ok.p, { error: 'access_denied' });
       const who = await access.checkPassword(config, req.body.username, req.body.password);
-      if (who.error) return page(res, 401, signInPage({ params: ok.p, clientName: ok.client.name, error: who.error, writesOn: !!config.writes }));
+      if (who.error) return page(res, 401, signInPage({ params: ok.p, clientName: ok.client.name, error: who.error, writesOn: !!config.writes, listsOnly: listsOnly(config) }));
       // Writing is a separate, unticked choice on the page; what the agent asked for in `scope` never grants it.
       const scope = scopeFor(config, req.body.allow_write === '1');
       const code = await access.createCode({ clientId: ok.client.id, userId: who.user.id, redirectUri: ok.p.redirect_uri, challenge: ok.p.code_challenge, scope });

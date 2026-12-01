@@ -467,6 +467,59 @@ async function updateTodo(actor, existing, input, d = real) {
   return { status: 200, body: { todo: await d.getTodoFor(existing.id, actor.id, actor) } };
 }
 
+/**
+ * Move personal to-dos into one of MY lists, all or none. Only where they sit in my lists changes
+ * (todo_members.list_id / section_id of my own row, and of its sub-tasks, which stay with their parent as in
+ * updateTodo): no title, status, date, assignee, comment or sub-task is touched. A section belongs to its list, so
+ * a to-do that changes list leaves its section; one already in that list stays where it is.
+ * Every to-do is checked first with the web app's own rule for editing it; when any fails, nothing is written.
+ * Returns { status, body: { moved, list_id, results } }; results has one entry per id, in order:
+ * { todo_id, status: 'moved' | 'unchanged' | 'not_moved' | 'failed', from_list_id?, error? }.
+ */
+async function moveTodosToList(actor, todoIds, listId, d = real) {
+  const place = await d.resolvePlacement(actor.id, listId, null);
+  if (!listId || place.error) return { status: 404, body: { error: 'List not found' } };
+
+  const results = [];
+  const plan = [];
+  let denied = false;
+  const seen = new Set();
+  for (const id of todoIds) {
+    const r = { todo_id: id };
+    results.push(r);
+    const fail = (error) => { r.status = 'failed'; r.error = error; };
+    if (seen.has(id)) { fail('Listed more than once'); continue; }
+    seen.add(id);
+    const todo = await d.getTodoFor(id, actor.id, actor);
+    if (!todo) { fail('To-do not found'); continue; }
+    if (todo.business_id) { fail('A business task stays in its business; only personal to-dos go into your lists'); continue; }
+    if (todo.parent_id) { fail('This is a sub-task: it stays with its parent. Move the parent instead'); continue; }
+    if (!todo.permissions.can_edit) { denied = true; fail('Only the person who set this, or someone senior to them, can edit it'); continue; }
+    const mine = (await d.db.query('SELECT list_id, section_id FROM todo_members WHERE todo_id = $1 AND user_id = $2', [id, actor.id])).rows[0];
+    if (!mine) { fail('This to-do is not on your lists'); continue; }
+    r.from_list_id = mine.list_id ?? null;
+    r.to_list_id = listId;
+    if (mine.list_id === listId) { r.status = 'unchanged'; continue; }
+    r.status = 'moved';
+    plan.push({ id, from: { list_id: mine.list_id ?? null, section_id: mine.section_id ?? null } });
+  }
+
+  if (results.some((r) => r.status === 'failed')) {
+    for (const r of results) if (r.status !== 'failed') r.status = 'not_moved';
+    return { status: denied ? 403 : 400, body: { moved: false, list_id: listId, results } };
+  }
+
+  for (const p of plan) {
+    await d.db.query('UPDATE todo_members SET list_id = $1, section_id = NULL WHERE todo_id = $2 AND user_id = $3', [listId, p.id, actor.id]);
+    const below = await d.descendantIds(p.id);
+    if (below.length) {
+      await d.db.query('UPDATE todo_members SET list_id = $1, section_id = NULL WHERE user_id = $2 AND todo_id = ANY($3::int[])', [listId, actor.id, below]);
+    }
+  }
+  if (plan.length) d.announceTo([actor.id], 0, 'updated');
+  return { status: 200, body: { moved: true, list_id: listId, results, changed: plan } };
+}
+
 /** POST /api/todos/reorder — { ids }: my own order for these to-dos (at most 500). */
 async function reorderTodos(actor, input, d = real) {
   const ids = [...new Set((Array.isArray(input.ids) ? input.ids : []).map(Number).filter(Boolean))].slice(0, 500);
@@ -613,6 +666,6 @@ async function deleteComment(actor, commentId, d = real) {
 }
 
 module.exports = {
-  deleteTodo, addComment, deleteComment, toggleTodo, updateTodo, reorderTodos, deleteAttachment, addAttachmentByUrl, ensureMember, addMentionedMembers, COMMENT_SELECT,
+  moveTodosToList, deleteTodo, addComment, deleteComment, toggleTodo, updateTodo, reorderTodos, deleteAttachment, addAttachmentByUrl, ensureMember, addMentionedMembers, COMMENT_SELECT,
   finishTodo, reopenTodo, submitForReview, requestStepReview,
 };

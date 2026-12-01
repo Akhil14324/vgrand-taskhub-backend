@@ -118,3 +118,16 @@ test('deleteLabel: removes the label from my to-dos and favourites', async () =>
   assert.deepStrictEqual(calls[0][2], [5, 'work']);
   assert.deepStrictEqual(calls[2], ['announceTo', [5], 0, 'updated']);
 });
+
+test('ensureList: a list with the same name (any capitals) is returned, not duplicated; a new name is created', async () => {
+  const found = fake({ 'SELECT * FROM todo_lists': [{ id: 7, name: 'Home' }] });
+  const same = await w.ensureList(me, { name: ' home ' }, found.d);
+  assert.deepStrictEqual(same, { status: 200, body: { list: { id: 7, name: 'Home' }, existed: true } });
+  assert.ok(found.calls.some((c) => /pg_advisory_xact_lock/.test(c[1])), 'same-name calls queue up');
+  assert.ok(!found.calls.some((c) => /INSERT INTO todo_lists/.test(c[1])));
+  assert.deepStrictEqual(found.calls.find((c) => /SELECT \* FROM todo_lists/.test(c[1]))[2], [5, 'home']);
+
+  const fresh = fake({ 'SELECT COALESCE(MAX': [{ next: 2 }], 'INSERT INTO todo_lists': [{ id: 8, name: 'Work' }] });
+  assert.deepStrictEqual(await w.ensureList(me, { name: 'Work', color: 'red' }, fresh.d), { status: 201, body: { list: { id: 8, name: 'Work' }, existed: false } });
+  assert.strictEqual((await w.ensureList(me, { name: '  ' }, fake().d)).status, 400);
+});

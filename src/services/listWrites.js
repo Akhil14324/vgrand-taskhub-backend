@@ -106,6 +106,19 @@ async function createList(actor, input, d = real) {
   return { status: 201, body: { list: result.rows[0] } };
 }
 
+// MCP create_list: like createList, but a list the person already has with this name (any capitals) is returned
+// instead of a second one. Returns { status, body: { list, existed } }.
+async function ensureList(actor, input, d = real) {
+  const name = sanitizeText(input.name, 120);
+  if (!name) return { status: 400, body: { error: 'List name is required' } };
+  // Two calls for the same name at once must not both create it (the lock lasts to the end of the transaction).
+  await d.db.query('SELECT pg_advisory_xact_lock($1, hashtext($2))', [actor.id, `list:${name.toLowerCase()}`]);
+  const found = await d.db.query('SELECT * FROM todo_lists WHERE owner_id = $1 AND lower(name) = lower($2) ORDER BY id LIMIT 1', [actor.id, name]);
+  if (found.rows.length) return { status: 200, body: { list: found.rows[0], existed: true } };
+  const made = await createList(actor, { ...input, name }, d);
+  return { status: made.status, body: { ...made.body, existed: false } };
+}
+
 // PUT /api/todos/lists/:id — { name, color?, emoji? }
 async function updateList(actor, listId, input, d = real) {
   const name = sanitizeText(input.name, 120);
@@ -222,6 +235,6 @@ async function deleteLabel(actor, labelName, d = real) {
 
 module.exports = {
   LIST_COLORS, parseLabels, ownsList, resolvePlacement, sectionSlot, changeableSection, businessAudience,
-  createList, updateList, deleteList, createSection, createBusinessSection, updateSection, deleteSection,
+  createList, ensureList, updateList, deleteList, createSection, createBusinessSection, updateSection, deleteSection,
   renameLabel, deleteLabel,
 };

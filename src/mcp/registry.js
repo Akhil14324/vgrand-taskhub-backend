@@ -4,6 +4,7 @@
 // Writes are held to extra rules, all here so no tool can skip them:
 //  - they are not registered at all unless the server switch (MCP_WRITES_ENABLED) is on AND this connection was
 //    allowed to write (scope todos:write);
+//  - config.writeTools (MCP_WRITE_TOOLS) is an allowlist of write tool names; null or absent means every write tool;
 //  - at most 60 calls per person per 15 minutes;
 //  - each runs in one database transaction together with its audit entry: an error rolls both back.
 const { z } = require('zod');
@@ -15,6 +16,8 @@ const READ = { readOnlyHint: true, destructiveHint: false, openWorldHint: false 
 const writeHints = (extra = {}) => ({ readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false, ...extra });
 
 const mayWrite = (config, user) => !!config.writes && hasScope(user.scope, WRITE_SCOPE);
+/** Is this write tool on the allowlist? No allowlist (null / absent) means all of them. */
+const toolAllowed = (config, tool) => !Array.isArray(config.writeTools) || config.writeTools.includes(tool.name);
 
 /**
  * @param server  McpServer (or anything with registerTool(name, config, handler))
@@ -26,6 +29,7 @@ function registerTools(server, { tools, user, config, deps, limiter }) {
   for (const tool of tools) {
     // Write tools, and tools that only make sense once writing exists (the audit trail), need the switch and the scope.
     if ((tool.kind === 'write' || tool.needsWrites) && !mayWrite(config, user)) continue;
+    if (tool.kind === 'write' && !toolAllowed(config, tool)) continue;
     names.push(tool.name);
     const annotations = tool.kind === 'read' ? { ...READ, ...tool.annotations } : writeHints(tool.annotations);
     server.registerTool(tool.name, {
@@ -80,4 +84,4 @@ async function runWrite(tool, base, args) {
   });
 }
 
-module.exports = { registerTools, mayWrite, READ, writeHints, z };
+module.exports = { registerTools, mayWrite, toolAllowed, READ, writeHints, z };

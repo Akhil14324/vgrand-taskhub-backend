@@ -62,6 +62,10 @@ function makeDeps({ denied = false, visible = todo(), rows = {} } = {}) {
     assignTodoTo: call('assignTodoTo', async () => answer({ todo: todo({ assignee_id: 9, assignee_name: 'Ravi' }) })),
     addBlocker: call('addBlocker', async () => answer({ todo: todo({ status: 'blocked' }) }, 201)),
     resolveBlocker: call('resolveBlocker', async () => answer({ todo: todo() })),
+    ensureList: call('ensureList', async () => answer({ list: { id: 2, name: 'Home', color: 'indigo', emoji: null }, existed: false }, 201)),
+    moveTodosToList: call('moveTodosToList', async (actor, ids, listId) => (denied
+      ? { status: 403, body: { moved: false, list_id: listId, results: ids.map((id) => ({ todo_id: id, status: 'failed', error: 'You cannot do that' })) } }
+      : { status: 200, body: { moved: true, list_id: listId, results: ids.map((id) => ({ todo_id: id, status: 'moved', from_list_id: null, to_list_id: listId })), changed: ids.map((id) => ({ id, from: { list_id: null, section_id: null } })) } })),
     createList: call('createList', async () => answer({ list: { id: 2, name: 'Home' } }, 201)),
     updateList: call('updateList', async () => answer({ list: { id: 2, name: 'Home 2' } })),
     deleteList: call('deleteList', async () => answer({ deleted: true })),

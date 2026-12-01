@@ -47,6 +47,21 @@ async function setDone(ctx, existing, wantDone) {
   return { todo, note, changed: true };
 }
 
+/** Shared by the move tools: the service decides, this reports and records. Nothing moved is an error with every reason. */
+async function moveToList(ctx, todoIds, listId) {
+  const out = await ctx.d.moveTodosToList(ctx.actor, todoIds, listId);
+  if (out.status >= 400 && !out.body.results) throw toolError(out.body.error || 'That did not work');
+  const { results, changed } = out.body;
+  if (!out.body.moved) {
+    const bad = results.filter((r) => r.status === 'failed');
+    throw toolError(`Nothing was moved: ${bad.length} of ${results.length} to-do(s) could not be moved. ${JSON.stringify(results)}`);
+  }
+  const moved = results.filter((r) => r.status === 'moved').length;
+  const data = { list_id: listId, moved, unchanged: results.length - moved, results };
+  const audit = { entityId: changed.map((c) => c.id).join(',') || todoIds.join(','), before: changed.map((c) => ({ todo_id: c.id, ...c.from })), after: changed.map((c) => ({ todo_id: c.id, list_id: listId, section_id: null })), noop: !changed.length };
+  return { data, audit };
+}
+
 const todoFields = {
   title: text(500).min(1).describe('What needs doing'),
   notes: text(5000).optional().describe('Description'),
@@ -131,12 +146,15 @@ const tools = [
     },
   },
   {
-    name: 'create_list', kind: 'write', entity: 'list', action: 'create', title: 'Create a list',
-    description: 'Create a personal list (a group of the person\'s own to-dos).',
+    name: 'create_list', kind: 'write', entity: 'list', action: 'create', title: 'Create a list', annotations: { idempotentHint: true },
+    description: 'Create a personal list (a group of the person\'s own to-dos) and return its id. When the person already has a list with this name (capitals do not matter) that list is returned instead and nothing is created: the answer says existed: true.',
     inputSchema: { name: text(120).min(1), color: z.enum(COLORS).optional(), emoji: text(16).optional().describe('An icon key') },
     async run(ctx, a) {
-      const { list } = okBody(await ctx.d.createList(ctx.actor, present({ name: a.name, color: a.color, emoji: a.emoji })));
-      return { data: { created: list }, audit: { entityId: list.id, before: null, after: list } };
+      const { list, existed } = okBody(await ctx.d.ensureList(ctx.actor, present({ name: a.name, color: a.color, emoji: a.emoji })));
+      const view = { id: list.id, name: list.name, color: list.color, emoji: list.emoji ?? null };
+      return existed
+        ? { data: { list: view, existed: true, message: 'You already had a list with this name, so nothing was created.' }, audit: { entityId: list.id, noop: true } }
+        : { data: { list: view, existed: false }, audit: { entityId: list.id, before: null, after: list } };
     },
   },
   {
@@ -237,6 +255,18 @@ const tools = [
       const { todo } = okBody(await ctx.d.resolveBlocker(ctx.actor, a.blocker_id, present({ note: a.note })));
       return { data: { blocker_id: a.blocker_id, ...statusOf(todo) }, audit: { entityId: a.blocker_id, before, after: await read() } };
     },
+  },
+  {
+    name: 'move_todo_to_list', kind: 'write', entity: 'todo', action: 'update', title: 'Move a to-do to a list', annotations: { idempotentHint: true },
+    description: 'Put one personal to-do into one of the person\'s own lists. It changes only which list the to-do is in (its sub-tasks go with it); title, status, dates, comments and assignee are not touched. It leaves the section it was in unless it is already in that list. Business tasks and sub-tasks cannot be moved this way.',
+    inputSchema: { todo_id: id('The to-do number'), list_id: id('One of the person\'s own lists (list_lists)') },
+    run: (ctx, a) => moveToList(ctx, [a.todo_id], a.list_id),
+  },
+  {
+    name: 'move_todos_to_list', kind: 'write', entity: 'todo', action: 'update', title: 'Move several to-dos to a list', annotations: { idempotentHint: true },
+    description: 'Same as move_todo_to_list for up to 60 to-dos at once, all or none: if one cannot be moved, nothing is moved and the answer says why for each one. Before moving many to-dos, say what you will move and where.',
+    inputSchema: { todo_ids: z.array(id('A to-do number')).min(1).max(60), list_id: id('One of the person\'s own lists (list_lists)') },
+    run: (ctx, a) => moveToList(ctx, a.todo_ids, a.list_id),
   },
   {
     name: 'update_list', kind: 'write', entity: 'list', action: 'update', title: 'Edit a list', annotations: { idempotentHint: true },
