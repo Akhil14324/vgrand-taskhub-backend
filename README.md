@@ -196,9 +196,20 @@ A to-do that mentions `@claude` (title, notes or a comment) gets a "Run with Cla
 
 `GET /todo/:id` (mention, permissions, last 5 runs) · `POST /todo/:id/run` `{ repo: 'mobile'|'backend' }` dispatches the `claude-task.yml` workflow of that repo through the GitHub API · `POST /runs/:id/approve` squash-merges the pull request into main · `POST /runs/:id/reject` closes it and deletes the branch · `POST /callback` is called by the workflow, no login, the raw body is signed (`X-Claude-Signature: sha256=<hmac>`, key `CLAUDE_WEBHOOK_SECRET`, `ts` within 10 minutes). Statuses: `queued` → `running` → `pr_ready` → `merged` / `rejected`, or `failed` / `no_changes` (a run with no answer for 60 minutes is shown as failed). Table `claude_runs` (migration 040). Env: `CLAUDE_WEBHOOK_SECRET`, `CLAUDE_ALLOWED_USERNAMES`, `CLAUDE_REPOS` (one `key=owner/repo` per project), a GitHub token per repo owner (`CLAUDE_GITHUB_TOKEN_<OWNER>`, else `CLAUDE_GITHUB_TOKEN`), optional `CLAUDE_BASE_BRANCH` (default: each repo's own default branch) and `CLAUDE_CALLBACK_URL` (see `.env.example`). The workflow (`.github/workflows/claude-task.yml`, the same file in both repos) needs the repo secrets `CLAUDE_CODE_OAUTH_TOKEN` (from `claude setup-token`, uses the Claude subscription) and `CLAUDE_WEBHOOK_SECRET`, and Settings > Actions > "Allow GitHub Actions to create and approve pull requests".
 
+### Task pool and scheduled tasks (`/api/pool`, migration 079)
+
+Super admin only (`actor.global === 0`; no permission switch). Tables `pool_settings` (one row: `enabled`, `mode` = `review` | `auto`), `pool_people` (who is kept topped up: `target_open` default 7, `skills`, `notes`), `pool_tasks` (the backlog; status `waiting` → `proposed` → `claimed` → `assigned`, or `cancelled`) and `scheduled_tasks` (`scheduled` → `releasing` → `released` | `failed` | `cancelled`). Code: `utils/taskPool.js` (pure matching + tests), `services/taskPool.js` (database side), `routes/taskPool.js`, `jobs/taskPool.js` (release every minute, fill every 10 minutes; every item is claimed with a conditional update so several servers are safe).
+
+`GET /` everything for the screen (settings, people with open counts, backlog, scheduled, 60-day record) · `PUT /settings { enabled, mode }` · `PUT|DELETE /people/:userId` · `POST /run { dry_run }` · `POST /tasks`, `PUT|DELETE /tasks/:id`, `POST /tasks/:id/approve|reject|assign { user_id }` · `POST /scheduled`, `PUT|DELETE /scheduled/:id`, `POST /scheduled/:id/release`.
+
+A person is "below target" when their open top-level accepted tasks (not in their Dump) plus tasks proposed to them are fewer than `target_open`. GPT (`OPENAI_API_KEY`) picks from the backlog only; its answer is checked (known ids, slots, max 2 large tasks per person, business members only) and falls back to rules (`matchByRules`) when GPT is off or fails. Tasks are created through `createTodoCore` as the backlog item's author.
+
 ### Notifications (`/api/notifications`)
 
 `GET /` · `GET /unread-count` · `PUT /:id/read` · `PUT /read-all` · `DELETE /read` · `POST /push-token` `{ token, platform, provider: fcm|expo }` · `DELETE /push-token` · `GET /push-status` · `POST /test`.
+
+### Google Meet (`/api/google`, `/api/meetings`, migration 083)
+Meetings are made with one company Google Workspace account (setup: [docs/google-meet-setup.md](docs/google-meet-setup.md)). `GET /api/google/status`; administrators (`manage_meetings`) `POST /api/google/connect` (returns the Google address), `DELETE /api/google/connection`; Google returns to `GET /api/google/oauth/callback`. `GET /api/meetings?task_id=|project_id=|when=upcoming|past`, `GET /api/meetings/people`, `GET /api/meetings/:id?refresh=1`, `POST /api/meetings` `{ task_id | project_id, title?, description?, starts_at?, minutes?, participant_ids?, participant_emails?, request_key? }`, `PUT /api/meetings/:id`, `POST /api/meetings/:id/cancel`. Scheduling needs work rights on the task or project (board); the creator, whoever may edit the task or manage the board, and administrators change or cancel. The refresh token is stored encrypted (`GOOGLE_TOKEN_KEY`) and never sent to the app.
 
 ## Migrations
 
@@ -206,8 +217,26 @@ SQL files in `src/migrations/` run in filename order and are tracked in the `mig
 
 ## AI agents (MCP)
 
-AI agents (Claude and other MCP clients) can read a person's to-dos at `<backend>/mcp`. Read only: the tools are
-`list_my_todos`, `get_todo` and `search_todos`, with the same visibility rules as the app.
+AI agents (Claude and other MCP clients) can work with a person's TaskHub at `<backend>/mcp`. They always run **as that
+person**, through the same service functions and permission checks as the web app (`src/services/todoWrites.js`,
+`listWrites.js`, `todoTimelineWrites.js`, `recycle.js`: the web routes call them too).
+
+- **Reading** (every connection): `list_my_todos`, `list_todos` (filters, cursor paging; "visible" is everything the person
+  may see, the whole app only with the `view_all_todos` permission), `get_todo`, `search_todos`, `list_comments`,
+  `list_attachments`, `list_blockers`, `list_lists`, `list_sections`, `list_labels`, `list_businesses`, `get_business`,
+  `list_users`, `get_user`, `get_team_monitor`, `get_person_monitor`, `list_recycle_bin`.
+- **Writing** (only when `MCP_WRITES_ENABLED=true` **and** the person ticked "Also let it create, change and delete" on the
+  sign-in page, scope `todos:write`; otherwise these tools are not registered at all): `create_todo`, `create_subtask`,
+  `add_comment`, `add_attachment_by_url` (https only), `add_blocker`, `create_list`, `create_section`, `update_todo`,
+  `set_todo_status`, `set_todo_done`, `assign_todo`, `reorder_todos`, `resolve_blocker`, `update_list`, `update_section`,
+  `rename_label`, `delete_todo`, `delete_comment`, `delete_attachment`, `delete_list`, `delete_section`, `delete_label`,
+  `restore_todo`, plus `list_my_mcp_actions`.
+- **Deleting:** a deleted to-do sits in the recycle bin for 90 days (`delete_todo` says so and gives the entry id for
+  `restore_todo`). Comments, attachments, lists, sections and labels are archived in `deleted_rows` too but have no restore tool.
+- **Audit:** every create, update, delete and restore writes one row to `mcp_audit_log` (user, connection, tool, entity,
+  entity id, before / after JSON, `via = 'mcp'`) in the same transaction as the change. The table is append-only.
+- **Limits:** 60 write calls per person per 15 minutes (in memory, per server process), on top of the 300 requests per
+  15 minutes for everything.
 
 Switch it on with these host variables, then redeploy:
 
@@ -217,6 +246,7 @@ Switch it on with these host variables, then redeploy:
 | `MCP_ENABLED` | `true` |
 | `MCP_ALLOWED_USERNAMES` | pilot usernames, comma separated, or `*` |
 | `MCP_PUBLIC_URL` | the public https address, if Railway's own domain is not the one to use |
+| `MCP_WRITES_ENABLED` | `true` to offer the write tools (default off). Migration 078 adds `agent_grants.scope` and `mcp_audit_log`; connections made before it stay read-only |
 
 A person adds `<backend>/mcp` as a connector in their AI app, signs in on the TaskHub page and presses Allow.
 Agent tokens work only on `/mcp` (access 1 hour, refresh 30 days, stored hashed). `GET /api/agents` lists a

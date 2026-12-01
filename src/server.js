@@ -52,6 +52,8 @@ const { scheduleChatRetention } = require('./jobs/chatRetention');
 const { scheduleChasing } = require('./jobs/chasing');
 const { scheduleWorkflows } = require('./jobs/workflows');
 const { scheduleRisk } = require('./jobs/risk');
+const { scheduleTaskPool } = require('./jobs/taskPool');
+const taskPoolRoutes = require('./routes/taskPool');
 const { scheduleProcessAlerts } = require('./jobs/processAlerts');
 const { scheduleDailyBrief } = require('./jobs/dailyBrief');
 const { scheduleErpApprovals } = require('./jobs/erpApprovals');
@@ -219,6 +221,7 @@ app.use('/api/meeting-notes', rateLimit({ windowMs: 15 * 60 * 1000, max: 400, st
 app.use('/api/ai', rateLimit({ windowMs: 15 * 60 * 1000, max: 150, standardHeaders: true, legacyHeaders: false, message: { error: 'Too many AI requests. Try again in a few minutes.' } }), aiRoutes);
 app.use('/api/plan', planRoutes);
 app.use('/api/workflows', workflowRoutes);
+app.use('/api/pool', taskPoolRoutes);
 app.use('/api/assistant', rateLimit({ windowMs: 15 * 60 * 1000, max: 120, standardHeaders: true, legacyHeaders: false, message: { error: 'Too many requests to the assistant. Try again in a few minutes.' } }), assistantRoutes);
 app.use('/api/reports', reportRoutes);
 app.use('/api/departments/analyze', rateLimit({ windowMs: 15 * 60 * 1000, max: 60, standardHeaders: true, legacyHeaders: false, message: { error: 'Too many analysis requests. Try again in a few minutes.' } }));
@@ -249,6 +252,8 @@ app.use('/api/approvals', approvalRoutes);
 app.use('/api/reviews', reviewRoutes);
 app.use('/api/access', accessRoutes);
 app.use('/api/erp', erpRoutes);
+app.use('/api/google', require('./routes/google'));
+app.use('/api/meetings', require('./routes/meetings'));
 
 app.use((req, res) => {
   res.status(404).json({ error: 'Route not found' });
@@ -305,6 +310,7 @@ if (require.main === module) {
       scheduleChasing();
       scheduleWorkflows();
       scheduleRisk();
+      scheduleTaskPool();
       scheduleProcessAlerts();
       scheduleDailyBrief();
       scheduleErpApprovals();

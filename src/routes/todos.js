@@ -23,74 +23,26 @@ const {
   logEvent, setStatus, resolveOpenBlockers, assignTodo, releaseDependents,
 } = require('../services/todoTimeline');
 
+const { announce, announceTo } = require('../services/realtime');
+const {
+  LIST_COLORS, parseLabels, ownsList, resolvePlacement, sectionSlot, changeableSection, businessAudience,
+  createList, updateList, deleteList, createSection, createBusinessSection, updateSection, deleteSection,
+  renameLabel, deleteLabel,
+} = require('../services/listWrites');
+const {
+  deleteTodo, addComment, deleteComment, toggleTodo, updateTodo, reorderTodos, finishTodo, ensureMember, addMentionedMembers, COMMENT_SELECT,
+} = require('../services/todoWrites');
+
+const {
+  RECURRENCES, parsePriority, parseDate, parseTime, parseDuration, parseReminder, parseOffsets,
+} = require('../services/todoInput');
+
 const departments = require('../services/departments');
-const { completionProblem } = require('../services/reviewRule');
 
 const router = express.Router();
 
-const LIST_COLORS = ['indigo', 'red', 'orange', 'amber', 'green', 'teal', 'blue', 'purple', 'pink', 'gray'];
-const RECURRENCES = ['daily', 'weekdays', 'weekly', 'monthly'];
-// Minutes before the due time at which an extra reminder may fire.
-const REMINDER_OFFSETS = [5, 10, 15, 30, 60, 120, 1440, 2880];
 const FILTER_DUE = ['any', 'overdue', 'today', 'week', 'nodate'];
 const FILTER_ASSIGNED = ['any', 'mine', 'others', 'shared'];
-
-function parsePriority(value, fallback = 4) {
-  const n = parseInt(value, 10);
-  return n >= 1 && n <= 4 ? n : fallback;
-}
-
-function parseDate(value) {
-  if (!value) return null;
-  const s = String(value).slice(0, 10);
-  return /^\d{4}-\d{2}-\d{2}$/.test(s) ? s : null;
-}
-
-function parseTime(value) {
-  if (!value) return null;
-  const m = String(value).match(/^(\d{1,2}):(\d{2})/);
-  if (!m) return null;
-  const h = Number(m[1]);
-  const min = Number(m[2]);
-  if (h > 23 || min > 59) return null;
-  return `${String(h).padStart(2, '0')}:${String(min).padStart(2, '0')}`;
-}
-
-/** Labels are lower-case words (letters, digits, - and _), at most 10 per to-do. */
-function parseLabels(value) {
-  if (!Array.isArray(value)) return [];
-  const out = [];
-  for (const raw of value) {
-    const label = String(raw || '').toLowerCase().replace(/^[#+@]+/, '').replace(/[^a-z0-9_-]/g, '').slice(0, 30);
-    if (label && !out.includes(label)) out.push(label);
-    if (out.length >= 10) break;
-  }
-  return out;
-}
-
-function parseDuration(value) {
-  if (value === null || value === '' || value === undefined) return null;
-  const n = parseInt(value, 10);
-  return n >= 1 && n <= 14400 ? n : null;
-}
-
-const REMIND_REPEATS = ['daily', 'weekly', 'monthly'];
-
-/** The stand-alone reminder: a date, a time, and an optional repeat. Needs both date and time to count. */
-function parseReminder(body, current = {}) {
-  const date = body.remind_date !== undefined ? parseDate(body.remind_date) : (current.remind_date || null);
-  const time = body.remind_time !== undefined ? parseTime(body.remind_time) : (current.remind_time || null);
-  const repeat = body.remind_repeat !== undefined
-    ? (REMIND_REPEATS.includes(body.remind_repeat) ? body.remind_repeat : null)
-    : (current.remind_repeat || null);
-  if (!date || !time) return { date: null, time: null, repeat: null };
-  return { date, time, repeat };
-}
-
-function parseOffsets(value) {
-  if (!Array.isArray(value)) return [];
-  return [...new Set(value.map(Number).filter((n) => REMINDER_OFFSETS.includes(n)))].sort((a, b) => a - b);
-}
 
 /** Saved filters are evaluated on the client; only known keys and values are stored. */
 function parseFilterConfig(raw) {
@@ -124,60 +76,6 @@ async function visibleTodo(req, res, actor) {
   return todo;
 }
 
-async function ownsList(listId, userId) {
-  if (!listId) return true;
-  const result = await db.query('SELECT 1 FROM todo_lists WHERE id = $1 AND owner_id = $2', [listId, userId]);
-  return result.rows.length > 0;
-}
-
-/**
- * Where a to-do sits in *my* lists. A section implies its list. Returns { listId, sectionId }
- * or { error } when the list/section is not mine.
- */
-async function resolvePlacement(userId, listId, sectionId) {
-  if (sectionId) {
-    const result = await db.query(
-      'SELECT s.id, s.list_id FROM todo_sections s WHERE s.id = $1 AND s.owner_id = $2',
-      [sectionId, userId]
-    );
-    if (!result.rows.length) return { error: 'Section not found' };
-    return { listId: result.rows[0].list_id, sectionId };
-  }
-  if (!(await ownsList(listId, userId))) return { error: 'List not found' };
-  return { listId: listId || null, sectionId: null };
-}
-
-/** Put someone on a to-do (and optionally everything below it) without touching their list placement. */
-async function ensureMember(todoId, userId, addedBy, { withDescendants = false } = {}) {
-  const ids = [todoId, ...(withDescendants ? await descendantIds(todoId) : [])];
-  await db.query(
-    `INSERT INTO todo_members (todo_id, user_id, list_id, added_by)
-     SELECT d, $2::int, NULL::int, $3::int FROM unnest($1::int[]) AS d ON CONFLICT DO NOTHING`,
-    [ids, userId, addedBy]
-  );
-}
-
-/** Add @mentioned people to a to-do (and everything below it) and tell them about it. Returns added user ids. */
-async function addMentionedMembers(todo, text, explicitIds, actor, { quietFor = null } = {}) {
-  const mentioned = await resolveMentions(text, explicitIds);
-  const existing = new Set(await memberIds(todo.id));
-  const added = mentioned.filter((m) => !existing.has(m.id) && m.id !== actor.id);
-  const subject = (await db.query('SELECT assignee_id FROM todos WHERE id = $1', [todo.id])).rows[0]?.assignee_id;
-  for (const m of added) {
-    await ensureMember(todo.id, m.id, actor.id, { withDescendants: true });
-    await logEvent({ todoId: todo.id, userId: actor.id, subjectId: subject, kind: 'shared', to: m.name, meta: { user_id: m.id } });
-  }
-  if (added.length) {
-    await notify(added.map((m) => m.id).filter((id) => id !== quietFor), {
-      type: 'todo_shared',
-      title: `${actor.name} added a to-do for you`,
-      body: todo.title,
-      data: { todoId: todo.id },
-    });
-  }
-  return added.map((m) => m.id);
-}
-
 /** Everyone on the parent also sits on its new sub-task; my own copy keeps the parent's placement. */
 async function attachSubtaskMembers(subtaskId, parent, userId) {
   await db.query(
@@ -187,15 +85,6 @@ async function attachSubtaskMembers(subtaskId, parent, userId) {
      ON CONFLICT DO NOTHING`,
     [subtaskId, parent.id, userId, parent.list_id, parent.section_id]
   );
-}
-
-/** Tell everyone who can see the to-do that it changed. */
-async function announce(todoId, action = 'updated') {
-  emitToUsers(await audienceIds(todoId), 'todo:changed', { todoId: Number(todoId), action });
-}
-
-function announceTo(userIds, todoId, action = 'updated') {
-  emitToUsers(userIds, 'todo:changed', { todoId: Number(todoId), action });
 }
 
 // GET /api/todos — my lists, every to-do on them, and the business to-dos I can see
@@ -391,15 +280,8 @@ router.post('/board-order', authenticate, async (req, res, next) => {
 // POST /api/todos/reorder — { ids: [...] } puts these to-dos in that order in *my* lists
 router.post('/reorder', authenticate, async (req, res, next) => {
   try {
-    const ids = [...new Set((Array.isArray(req.body.ids) ? req.body.ids : []).map(Number).filter(Boolean))].slice(0, 500);
-    if (!ids.length) return res.json({ reordered: 0 });
-    await db.query(
-      `UPDATE todo_members tm SET sort_order = o.ord::int
-       FROM unnest($2::int[]) WITH ORDINALITY AS o(id, ord)
-       WHERE tm.todo_id = o.id AND tm.user_id = $1`,
-      [req.user.id, ids]
-    );
-    res.json({ reordered: ids.length });
+    const out = await reorderTodos({ id: req.user.id }, req.body);
+    res.status(out.status).json(out.body);
   } catch (err) {
     next(err);
   }
@@ -770,379 +652,30 @@ router.get('/:id(\\d+)', authenticate, async (req, res, next) => {
   }
 });
 
-// PUT /api/todos/:id — edit; list_id / section_id only move it in *my* lists (personal to-dos)
+// PUT /api/todos/:id — edit; list_id / section_id only move it in *my* lists (personal to-dos).
+// The logic is updateTodo in services/todoWrites.js.
 router.put('/:id(\\d+)', authenticate, async (req, res, next) => {
   try {
     const actor = await actorOf(req, res);
     if (!actor) return;
     const existing = await visibleTodo(req, res, actor);
     if (!existing) return;
-    if (!existing.permissions.can_edit) {
-      return res.status(403).json({ error: 'Only the person who set this, or someone senior to them, can edit it' });
-    }
-
-    const title = req.body.title !== undefined ? sanitizeText(req.body.title, 500) : existing.title;
-    if (!title) return res.status(400).json({ error: 'Title cannot be empty' });
-    const notes = req.body.notes !== undefined ? sanitizeText(req.body.notes, 5000) : existing.notes;
-    const dueDate = req.body.due_date !== undefined ? parseDate(req.body.due_date) : existing.due_date;
-    const dueTime = req.body.due_time !== undefined ? parseTime(req.body.due_time) : existing.due_time;
-    const priority = req.body.priority !== undefined ? parsePriority(req.body.priority, existing.priority) : existing.priority;
-    const recurrence = req.body.recurrence !== undefined
-      ? (RECURRENCES.includes(req.body.recurrence) ? req.body.recurrence : null)
-      : existing.recurrence;
-    const labels = req.body.labels !== undefined ? parseLabels(req.body.labels) : existing.labels;
-    const deadline = req.body.deadline_date !== undefined ? parseDate(req.body.deadline_date) : existing.deadline_date;
-    const deadlineTime = !deadline ? null : req.body.deadline_time !== undefined ? parseTime(req.body.deadline_time) : (existing.deadline_time || null);
-    const startDate = req.body.start_date !== undefined ? parseDate(req.body.start_date) : (existing.start_date || null);
-    const duration = req.body.duration_minutes !== undefined ? parseDuration(req.body.duration_minutes) : existing.duration_minutes;
-    const offsets = dueTime
-      ? (req.body.reminder_offsets !== undefined ? parseOffsets(req.body.reminder_offsets) : existing.reminder_offsets)
-      : [];
-    const requiresApproval = existing.business_id && !existing.parent_id && req.body.requires_approval !== undefined
-      ? !!req.body.requires_approval
-      : existing.requires_approval;
-    let businessSectionId = existing.business_section_id || null;
-    if (existing.business_id && req.body.business_section_id !== undefined) {
-      const wanted = parseInt(req.body.business_section_id, 10) || null;
-      if (wanted !== businessSectionId) {
-        if (!(existing.permissions.can_edit || existing.permissions.can_assign)) return res.status(403).json({ error: 'You cannot move this one' });
-        if (wanted) {
-          const ok = await db.query('SELECT 1 FROM todo_sections WHERE id = $1 AND business_id = $2', [wanted, existing.business_id]);
-          if (!ok.rows.length) return res.status(404).json({ error: 'Section not found' });
-        }
-        businessSectionId = wanted;
-      }
-    }
-    const remind = parseReminder(req.body, existing);
-    const remindChanged = remind.date !== (existing.remind_date || null) || remind.time !== (existing.remind_time || null)
-      || remind.repeat !== (existing.remind_repeat || null);
-    const scheduleChanged = dueDate !== existing.due_date || dueTime !== existing.due_time;
-    const offsetsChanged = JSON.stringify(offsets) !== JSON.stringify(existing.reminder_offsets);
-
-    // Validate placement / nesting / assignment before touching anything.
-    const touchesPlacement = !existing.business_id && (req.body.list_id !== undefined || req.body.section_id !== undefined);
-    let place = null;
-    if (touchesPlacement) {
-      const listId = req.body.list_id !== undefined ? (parseInt(req.body.list_id, 10) || null) : existing.list_id;
-      const sectionId = req.body.section_id !== undefined
-        ? (parseInt(req.body.section_id, 10) || null)
-        : (listId === existing.list_id ? existing.section_id : null);
-      place = await resolvePlacement(actor.id, listId, sectionId);
-      if (place.error) return res.status(404).json({ error: place.error });
-    }
-
-    let newParent;
-    if (req.body.parent_id !== undefined) {
-      newParent = parseInt(req.body.parent_id, 10) || null;
-      if (newParent) {
-        if (newParent === existing.id) return res.status(400).json({ error: 'A to-do cannot be its own sub-task' });
-        const parent = await getTodoFor(newParent, actor.id, actor);
-        if (!parent) return res.status(404).json({ error: 'To-do not found' });
-        if (!parent.permissions.can_add_subtask) return res.status(403).json({ error: 'You cannot add to that to-do' });
-        if ((parent.business_id || null) !== (existing.business_id || null)) {
-          return res.status(400).json({ error: 'A to-do cannot move between personal and business' });
-        }
-        if ((await descendantIds(existing.id)).includes(parent.id)) {
-          return res.status(400).json({ error: 'A to-do cannot go inside its own sub-tasks' });
-        }
-        if ((await depthOf(parent.id)) + 1 + (await heightOf(existing.id)) > MAX_DEPTH) {
-          return res.status(400).json({ error: `Sub-tasks can go ${MAX_DEPTH} levels deep` });
-        }
-        if (!existing.business_id) place = { listId: parent.list_id, sectionId: parent.section_id };
-      }
-    }
-
-    let newAssignee = null;
-    if (req.body.assigned_user_id !== undefined && existing.business_id) {
-      newAssignee = parseInt(req.body.assigned_user_id, 10) || null;
-      if (newAssignee !== existing.assignee_id) {
-        if (!existing.permissions.can_assign) return res.status(403).json({ error: 'You cannot give this to someone else' });
-        // Dropping my own name would turn work I was given into work anyone can tick.
-        if (!newAssignee && existing.needs_review && existing.assignee_id === actor.id) {
-          return res.status(403).json({ error: 'This task was given to you. Submit it for review, decline it or hand it to someone else.', code: 'review_required' });
-        }
-        if (newAssignee && !(await isAssignable(newAssignee, existing.business_id))) {
-          return res.status(400).json({ error: 'That person is not part of this business' });
-        }
-      }
-    }
-
-    await db.query(
-      `UPDATE todos SET title = $1, notes = $2, due_date = $3, due_time = $4, priority = $5, recurrence = $6,
-         labels = $7, deadline_date = $8, duration_minutes = $9, reminder_offsets = $10, requires_approval = $14,
-         reminded_at = CASE WHEN $11::boolean THEN NULL ELSE reminded_at END,
-         last_overdue_notification_at = CASE WHEN $11::boolean THEN NULL ELSE last_overdue_notification_at END,
-         reminders_sent = CASE WHEN $11::boolean OR $12::boolean THEN '{}'::int[] ELSE reminders_sent END,
-         remind_date = $15, remind_time = $16, remind_repeat = $17,
-         remind_sent_at = CASE WHEN $18::boolean THEN NULL ELSE remind_sent_at END,
-         business_section_id = $19, start_date = $20, deadline_time = $21
-       WHERE id = $13`,
-      [title, notes || '', dueDate, dueTime, priority, recurrence, labels, deadline, duration, offsets,
-        scheduleChanged, offsetsChanged, existing.id, requiresApproval,
-        remind.date, remind.time, remind.repeat, remindChanged, businessSectionId, startDate, deadlineTime]
-    );
-    // The tasks that wait for this one move with it.
-    if (dueDate !== existing.due_date) await followDueChange(existing, existing.due_date, dueDate, actor.id);
-    if (startDate !== (existing.start_date || null)) {
-      await logEvent({ todoId: existing.id, userId: actor.id, subjectId: existing.assignee_id, kind: 'start_changed', from: existing.start_date || null, to: startDate });
-    }
-    if (newParent !== undefined) {
-      await db.query('UPDATE todos SET parent_id = $1 WHERE id = $2', [newParent, existing.id]);
-    }
-
-    // Timeline: schedule and priority changes are what a manager asks about ("why was this moved?").
-    const when = (d, t) => (d ? `${d}${t ? ` ${t}` : ''}` : null);
-    const evt = { todoId: existing.id, userId: actor.id, subjectId: existing.assignee_id };
-    if (scheduleChanged) {
-      await logEvent({ ...evt, kind: 'due_changed', from: when(existing.due_date, existing.due_time), to: when(dueDate, dueTime) });
-    }
-    if (deadline !== existing.deadline_date) {
-      await logEvent({ ...evt, kind: 'deadline_changed', from: existing.deadline_date, to: deadline });
-    }
-    if (priority !== existing.priority) {
-      await logEvent({ ...evt, kind: 'priority_changed', from: `P${existing.priority}`, to: `P${priority}` });
-    }
-    if (title !== existing.title || (notes || '') !== (existing.notes || '')) {
-      await logEvent({ ...evt, kind: 'edited', note: title !== existing.title ? 'Title changed' : 'Description changed' });
-    }
-
-    if (place) {
-      await db.query(
-        'UPDATE todo_members SET list_id = $1, section_id = $2 WHERE todo_id = $3 AND user_id = $4',
-        [place.listId, place.sectionId, existing.id, actor.id]
-      );
-      // Sub-tasks, however deep, stay with their parent in my lists.
-      await db.query(
-        'UPDATE todo_members SET list_id = $1, section_id = $2 WHERE user_id = $3 AND todo_id = ANY($4::int[])',
-        [place.listId, place.sectionId, actor.id, await descendantIds(existing.id)]
-      );
-    }
-
-    if (existing.business_id && req.body.assigned_user_id !== undefined && newAssignee !== existing.assignee_id) {
-      if (newAssignee) await assignTodo({ id: existing.id, title }, newAssignee, actor);
-      else {
-        await db.query('UPDATE todos SET assignee_id = NULL, assigned_at = NULL, started_at = NULL WHERE id = $1', [existing.id]);
-        await logEvent({ ...evt, kind: 'assigned', from: existing.assignee_name, to: null, note: 'Open to the business' });
-      }
-    }
-
-    await addMentionedMembers({ id: existing.id, title }, `${title} ${notes || ''}`, req.body.mention_ids, actor);
-
-    await announce(existing.id);
-    res.json({ todo: await getTodoFor(existing.id, actor.id, actor) });
+    const out = await updateTodo(actor, existing, req.body);
+    res.status(out.status).json(out.body);
   } catch (err) {
     next(err);
   }
 });
 
-/**
- * Mark a to-do finished (or, when it repeats, roll it to its next date and start every clock again).
- * Everything below it is finished too. Returns the next due date for a repeating to-do, else null.
- */
-async function finishTodo(existing, actor, { doneBy = actor.id, reviewed = false } = {}) {
-  // The last gate: however finishing was asked for, a task that needs review is only finished by its approval.
-  const refused = await completionProblem(existing.id, actor.id, { reviewed });
-  if (refused) throw Object.assign(new Error(refused.error), { statusCode: refused.status });
-  const evt = { todoId: existing.id, userId: actor.id, subjectId: existing.assignee_id };
-  const below = await descendantIds(existing.id);
-  const snapshot = completionSnapshot(existing);
-
-  if (existing.recurrence) {
-    const rolledTo = nextOccurrence(existing.due_date || todayInAppZone(), existing.recurrence, todayInAppZone());
-    await db.query(
-      `UPDATE todos SET due_date = $1, reminded_at = NULL, reminders_sent = '{}', done_at = NOW(), done_by = $2,
-         submitted_by = NULL, submitted_at = NULL, approved_by = NULL, approved_at = NULL
-       WHERE id = $3`,
-      [rolledTo, doneBy, existing.id]
-    );
-    await resolveOpenBlockers(existing.id, actor.id, 'Completed');
-    // A new round starts: sub-tasks are unticked again and every clock restarts.
-    await db.query(
-      `UPDATE todos SET status = 'todo', status_since = NOW(), status_seconds = '{}'::jsonb, started_at = NULL, assigned_at = NOW()
-       WHERE id = $1`,
-      [existing.id]
-    );
-    await db.query(
-      `UPDATE todos SET is_done = FALSE, done_at = NULL, done_by = NULL, status = 'todo', status_since = NOW(),
-              status_seconds = '{}'::jsonb, started_at = NULL
-       WHERE id = ANY($1::int[])`,
-      [below]
-    );
-    await logEvent({ ...evt, kind: 'completed', meta: { ...snapshot, recurring: true, next_due: rolledTo } });
-    return rolledTo;
-  }
-
-  await db.query('UPDATE todos SET is_done = TRUE, done_at = NOW(), done_by = $1 WHERE id = $2', [doneBy, existing.id]);
-  await setStatus(existing.id, 'done');
-  await resolveOpenBlockers(existing.id, actor.id, 'Completed');
-  await db.query(
-    `UPDATE todos SET is_done = TRUE, done_at = NOW(), done_by = $1, status = 'done', status_since = NOW()
-     WHERE id = ANY($2::int[]) AND is_done = FALSE`,
-    [doneBy, below]
-  );
-  await clearWarnings(existing.id);
-  await logEvent({ ...evt, kind: 'completed', meta: snapshot });
-  await releaseDependents(existing.id, actor);
-  return null;
-}
-
-/**
- * A finished step (a direct sub-task of a top-level to-do) waits for the person who set the work to decide:
- * go on, redo, stop, hand over or raise a roadblock (POST /:id/step-review in todoTimeline.js).
- */
-async function requestStepReview(step, actor) {
-  if (!step.parent_id) return;
-  const parent = (await db.query('SELECT id, title, parent_id, created_by FROM todos WHERE id = $1', [step.parent_id])).rows[0];
-  if (!parent || parent.parent_id) return;
-  await db.query("UPDATE todos SET step_state = 'awaiting_review', step_since = NOW(), step_chased_at = NULL WHERE id = $1", [step.id]);
-  await logEvent({ todoId: step.id, userId: actor.id, subjectId: step.assignee_id, kind: 'step_done', note: 'Waiting for a decision' });
-  if (parent.created_by && parent.created_by !== actor.id) {
-    await notify([parent.created_by], {
-      type: 'step_review',
-      title: `${actor.name} finished a step`,
-      body: `${step.title} (${parent.title}): go on, redo or stop?`,
-      data: { todoId: parent.id, stepId: step.id, quickUrl: stepGoUrl(step.id, parent.created_by) },
-    });
-  }
-}
-
-/** Reopen a finished to-do; a finished parent (at any level above) is reopened with it. */
-async function reopenTodo(existing, actor) {
-  const target = existing.started_at ? 'in_progress' : 'todo';
-  await db.query(
-    `UPDATE todos SET is_done = FALSE, done_at = NULL, done_by = NULL, approved_by = NULL, approved_at = NULL,
-            submitted_by = NULL, submitted_at = NULL, step_state = NULL WHERE id = $1`,
-    [existing.id]
-  );
-  await setStatus(existing.id, target);
-  await logEvent({ todoId: existing.id, userId: actor.id, subjectId: existing.assignee_id, kind: 'reopened', to: target });
-
-  let parentId = existing.parent_id;
-  while (parentId) {
-    const parent = (await db.query(
-      'SELECT id, parent_id, assignee_id, started_at, is_done FROM todos WHERE id = $1', [parentId]
-    )).rows[0];
-    if (!parent || !parent.is_done) break;
-    await db.query(
-      'UPDATE todos SET is_done = FALSE, done_at = NULL, done_by = NULL, approved_by = NULL, approved_at = NULL WHERE id = $1',
-      [parent.id]
-    );
-    const parentTarget = parent.started_at ? 'in_progress' : 'todo';
-    await setStatus(parent.id, parentTarget);
-    await logEvent({
-      todoId: parent.id, userId: actor.id, subjectId: parent.assignee_id, kind: 'reopened', to: parentTarget,
-      note: 'A sub-task was reopened',
-    });
-    parentId = parent.parent_id;
-  }
-}
-
-/** Hand finished work to a reviewer instead of closing it. */
-async function submitForReview(existing, actor) {
-  await db.query(
-    `UPDATE todos SET submitted_by = $1, submitted_at = NOW(), approved_by = NULL, approved_at = NULL WHERE id = $2`,
-    [actor.id, existing.id]
-  );
-  await resolveOpenBlockers(existing.id, actor.id, 'Sent for review');
-  const moved = await setStatus(existing.id, 'in_review');
-  await logEvent({
-    todoId: existing.id, userId: actor.id, subjectId: existing.assignee_id, kind: 'submitted',
-    from: moved.from, to: 'in_review',
-  });
-  await notify(await reviewersFor(existing, actor), {
-    type: 'approval_request',
-    title: `${actor.name} finished a task and needs your review`,
-    body: existing.title,
-    data: { todoId: existing.id },
-  }, { exclude: [actor.id] });
-}
-
-// POST /api/todos/:id/toggle — tick / untick. Recurring to-dos roll forward; business work that needs
-// review goes "in review" instead of closing. Ticking a parent ticks everything below it; reopening a
-// sub-task reopens its finished parents.
+// POST /api/todos/:id/toggle — tick / untick (see toggleTodo in services/todoWrites.js)
 router.post('/:id(\\d+)/toggle', authenticate, async (req, res, next) => {
   try {
     const actor = await actorOf(req, res);
     if (!actor) return;
     const existing = await visibleTodo(req, res, actor);
     if (!existing) return;
-    if (!existing.permissions.can_change_status) {
-      return res.status(403).json({ error: 'You cannot update this one' });
-    }
-    if (existing.review_state !== 'accepted') {
-      return res.status(400).json({ error: 'This is still waiting for review' });
-    }
-    // Required board columns (F-MORE-04): an item is not finished while one of them is still empty.
-    if (!existing.is_done && existing.status !== 'in_review' && existing.board_id) {
-      const empty = (await db.query(
-        `SELECT c.title FROM board_columns c
-         WHERE c.board_id = $1 AND c.archived_at IS NULL AND c.system_key IS NULL AND (c.settings->>'required')::boolean
-           AND NOT EXISTS (SELECT 1 FROM item_values v WHERE v.column_id = c.id AND v.todo_id = $2)
-         ORDER BY c.sort_order`,
-        [existing.board_id, existing.id]
-      )).rows.map((r) => r.title);
-      if (empty.length) return res.status(400).json({ error: `Fill ${empty.join(', ')} before marking it done` });
-    }
-
-    // Ticking never completes a task that needs review, and does not send it for review either (that includes
-    // choosing a reviewer: POST /api/reviews).
-    if (!existing.is_done && existing.status !== 'in_review') {
-      const refused = await completionProblem(existing.id, actor.id);
-      // Work that goes to the older approval flow below is not completed here, so open steps do not stop it.
-      const toApproval = existing.business_id && existing.requires_approval && !existing.permissions.can_edit && !isLeader(actor);
-      if (refused && (refused.code === 'review_required' || !toApproval)) {
-        return res.status(refused.status).json({ error: refused.error, code: refused.code });
-      }
-    }
-
-    let rolledTo = null;
-    if (existing.is_done) {
-      await reopenTodo(existing, actor);
-    } else if (existing.status === 'in_review') {
-      if (existing.needs_review && existing.submitted_by && existing.submitted_by !== actor.id) {
-        return res.status(403).json({ error: 'Approve or reject it on the Review page. Only the person who submitted it can take it back.', code: 'review_required' });
-      }
-      // Pull finished work back out of review (the person who sent it, or the reviewer).
-      if (existing.submitted_by !== actor.id && !existing.permissions.can_approve) {
-        return res.status(403).json({ error: 'Only the person who sent it, or a reviewer, can take it back' });
-      }
-      const target = existing.started_at ? 'in_progress' : 'todo';
-      await db.query('UPDATE todos SET submitted_by = NULL, submitted_at = NULL WHERE id = $1', [existing.id]);
-      await setStatus(existing.id, target);
-      await logEvent({
-        todoId: existing.id, userId: actor.id, subjectId: existing.assignee_id, kind: 'reopened', to: target,
-        note: 'Taken back from review',
-      });
-    } else if (existing.business_id && existing.requires_approval && !existing.permissions.can_edit && !isLeader(actor)) {
-      await submitForReview(existing, actor);
-    } else {
-      rolledTo = await finishTodo(existing, actor);
-      if (existing.business_id) await ensureMember(existing.id, actor.id, actor.id);
-      if (!rolledTo) await requestStepReview(existing, actor);
-    }
-
-    const finished = !existing.is_done && existing.status !== 'in_review';
-    if (finished && !(existing.business_id && existing.requires_approval && !existing.permissions.can_edit)) {
-      const people = [...new Set([...(await memberIds(existing.id)), existing.created_by, existing.assignee_id].filter(Boolean))];
-      if (existing.business_id) {
-        await notify(people, {
-          type: 'task_completed',
-          title: `${actor.name} completed a task`,
-          body: existing.title,
-          data: { todoId: existing.id },
-        }, { exclude: [actor.id] });
-      } else if (people.length > 1) {
-        await notify(people, {
-          type: 'todo_done',
-          title: `${actor.name} ticked off a shared to-do`,
-          body: existing.title,
-          data: { todoId: existing.id },
-        }, { exclude: [actor.id] });
-      }
-    }
-
-    await announce(existing.id);
-    res.json({ todo: await getTodoFor(existing.id, actor.id, actor), rolled_to: rolledTo });
+    const out = await toggleTodo(actor, existing);
+    res.status(out.status).json(out.body);
   } catch (err) {
     next(err);
   }
@@ -1500,53 +1033,8 @@ router.delete('/:id(\\d+)', authenticate, async (req, res, next) => {
     if (!actor) return;
     const existing = await visibleTodo(req, res, actor);
     if (!existing) return;
-    const audience = await audienceIds(existing.id);
-    const evtMeta = {
-      title: existing.title, status: existing.status, was_done: existing.is_done,
-      created_at: existing.created_at, due_date: existing.due_date, business_id: existing.business_id,
-    };
-
-    if (existing.business_id) {
-      if (!existing.permissions.can_delete) {
-        return res.status(403).json({
-          error: 'Only the person who set this, or someone senior, can delete it. You can ask for it to be deleted instead.',
-          can_request: existing.permissions.can_request_delete,
-        });
-      }
-      // The log outlives the to-do: deleting does not erase the record of it.
-      await logEvent({ todoId: null, userId: actor.id, subjectId: existing.assignee_id, kind: 'deleted', meta: evtMeta });
-      await clearWarnings(existing.id);
-      await db.query('DELETE FROM todos WHERE id = $1', [existing.id]);
-      await notify([existing.assignee_id, existing.created_by], {
-        type: 'task_deleted',
-        title: `${actor.name} deleted a task`,
-        body: existing.title,
-        data: {},
-      }, { exclude: [actor.id] });
-      announceTo(audience, existing.id, 'deleted');
-      return res.json({ deleted: true });
-    }
-
-    if (existing.created_by === actor.id) {
-      await logEvent({ todoId: null, userId: actor.id, subjectId: existing.assignee_id, kind: 'deleted', meta: evtMeta });
-      await db.query('DELETE FROM todos WHERE id = $1', [existing.id]);
-      announceTo(audience, existing.id, 'deleted');
-      return res.json({ deleted: true });
-    }
-    await logEvent({
-      todoId: existing.id, userId: actor.id, subjectId: existing.assignee_id, kind: 'left',
-      meta: { title: existing.title },
-    });
-    await db.query(
-      'DELETE FROM todo_members WHERE user_id = $2 AND todo_id = ANY($1::int[])',
-      [[existing.id, ...(await descendantIds(existing.id))], actor.id]
-    );
-    // Someone who walks away from a to-do cannot stay accountable for it: it goes back to its creator.
-    if (existing.assignee_id === actor.id) {
-      await assignTodo({ id: existing.id, title: existing.title }, existing.created_by, actor);
-    }
-    announceTo(audience, existing.id);
-    res.json({ left: true });
+    const out = await deleteTodo(actor, existing);
+    res.status(out.status).json(out.body);
   } catch (err) {
     next(err);
   }
@@ -1584,15 +1072,6 @@ router.delete('/:id(\\d+)/members/:userId', authenticate, async (req, res, next)
 // Comments (a conversation about the work; the description lives in `notes`)
 // ---------------------------------------------------------------------------
 // $2 is the viewer: "mine" on a reaction says whether they have used it.
-const COMMENT_SELECT = `
-  SELECT c.id, c.todo_id, c.user_id, c.body, c.kind, c.parent_id, c.created_at,
-         u.name AS user_name, u.username AS user_username, u.profile_picture AS user_picture,
-         COALESCE((SELECT json_agg(json_build_object('kind', r.kind, 'count', r.n, 'mine', r.mine) ORDER BY r.first)
-                   FROM (SELECT kind, COUNT(*)::int AS n, BOOL_OR(user_id = $2) AS mine, MIN(created_at) AS first
-                         FROM todo_comment_reactions WHERE comment_id = c.id GROUP BY kind) r), '[]'::json) AS reactions,
-         COALESCE((SELECT json_agg(json_build_object('id', a.id, 'url', a.url, 'filename', a.filename, 'mime', a.mime, 'size', a.size_bytes) ORDER BY a.id)
-                   FROM todo_attachments a WHERE a.comment_id = c.id), '[]'::json) AS attachments
-  FROM todo_comments c LEFT JOIN users u ON u.id = c.user_id`;
 
 router.get('/:id(\\d+)/comments', authenticate, async (req, res, next) => {
   try {
@@ -1615,66 +1094,8 @@ router.post('/:id(\\d+)/comments', authenticate, async (req, res, next) => {
     if (!actor) return;
     const existing = await visibleTodo(req, res, actor);
     if (!existing) return;
-    const body = sanitizeText(req.body.body, 3000) || '';
-    const attachmentIds = (Array.isArray(req.body.attachment_ids) ? req.body.attachment_ids : []).map(Number).filter(Number.isInteger).slice(0, 10);
-    if (!body && !attachmentIds.length) return res.status(400).json({ error: 'Write a comment first' });
-
-    let parent = null;
-    if (req.body.parent_id) {
-      const p = await db.query('SELECT id, user_id, parent_id FROM todo_comments WHERE id = $1 AND todo_id = $2', [Number(req.body.parent_id), existing.id]);
-      if (!p.rows.length) return res.status(400).json({ error: 'The comment you are replying to is gone' });
-      parent = { id: p.rows[0].parent_id || p.rows[0].id, author: p.rows[0].user_id };
-    }
-
-    const inserted = await db.query(
-      'INSERT INTO todo_comments (todo_id, user_id, body, parent_id) VALUES ($1, $2, $3, $4) RETURNING id',
-      [existing.id, actor.id, body, parent?.id || null]
-    );
-    if (attachmentIds.length) {
-      await db.query(
-        'UPDATE todo_attachments SET comment_id = $1, draft = FALSE WHERE id = ANY($2::int[]) AND todo_id = $3 AND user_id = $4 AND comment_id IS NULL',
-        [inserted.rows[0].id, attachmentIds, existing.id, actor.id]
-      );
-    }
-    const mentioned = await addMentionedMembers({ id: existing.id, title: existing.title }, body, req.body.mention_ids, actor);
-    // Everyone named with @ hears about it, even if they were already on the to-do.
-    const named = (await resolveMentions(body, req.body.mention_ids)).map((m) => m.id).filter((id) => id !== actor.id);
-    const stillToTell = named.filter((id) => !mentioned.includes(id));
-    if (stillToTell.length) {
-      await notify(stillToTell, {
-        type: 'todo_mention',
-        title: `${actor.name} mentioned you`,
-        body: `${existing.title}: ${body.slice(0, 120)}`,
-        data: { todoId: existing.id },
-      });
-    }
-    // The person being replied to is told too, unless a mention already did.
-    const replyTo = parent && parent.author && parent.author !== actor.id && !named.includes(parent.author) ? parent.author : null;
-    if (replyTo) {
-      await notify([replyTo], {
-        type: 'todo_reply',
-        title: `${actor.name} replied to you`,
-        body: `${existing.title}: ${body.slice(0, 120)}`,
-        data: { todoId: existing.id },
-      });
-    }
-
-    const members = await memberIds(existing.id);
-    // People who asked a question (e.g. a manager monitoring) hear about the answer too.
-    const askers = (await db.query(
-      `SELECT DISTINCT user_id FROM todo_comments WHERE todo_id = $1 AND kind = 'question' AND user_id IS NOT NULL`,
-      [existing.id]
-    )).rows.map((r) => r.user_id);
-    await notify([...members, ...askers, existing.created_by, existing.assignee_id].filter(Boolean), {
-      type: 'todo_comment',
-      title: `${actor.name} commented`,
-      body: `${existing.title}: ${body.slice(0, 120)}`,
-      data: { todoId: existing.id },
-    }, { exclude: [actor.id, ...mentioned, ...named, ...(replyTo ? [replyTo] : [])] });
-    await announce(existing.id, 'commented');
-
-    const comment = await db.query(`${COMMENT_SELECT} WHERE c.id = $1`, [inserted.rows[0].id, actor.id]);
-    res.status(201).json({ comment: comment.rows[0] });
+    const out = await addComment(actor, existing, req.body);
+    res.status(out.status).json(out.body);
   } catch (err) {
     next(err);
   }
@@ -1685,16 +1106,8 @@ router.delete('/comments/:commentId(\\d+)', authenticate, async (req, res, next)
   try {
     const actor = await actorOf(req, res);
     if (!actor) return;
-    const found = await db.query('SELECT id, user_id, todo_id FROM todo_comments WHERE id = $1', [req.params.commentId]);
-    const row = found.rows[0];
-    const todo = row ? await getTodoFor(row.todo_id, actor.id, actor) : null;
-    if (!row || !todo) return res.status(404).json({ error: 'Comment not found' });
-    if (row.user_id !== actor.id && todo.created_by !== actor.id && !todo.permissions.can_edit) {
-      return res.status(403).json({ error: 'You can only delete your own comments' });
-    }
-    await db.query('DELETE FROM todo_comments WHERE id = $1', [row.id]);
-    await announce(row.todo_id, 'commented');
-    res.json({ deleted: true });
+    const out = await deleteComment(actor, req.params.commentId);
+    res.status(out.status).json(out.body);
   } catch (err) {
     next(err);
   }
@@ -1705,16 +1118,8 @@ router.delete('/comments/:commentId(\\d+)', authenticate, async (req, res, next)
 // ---------------------------------------------------------------------------
 router.post('/lists', authenticate, async (req, res, next) => {
   try {
-    const name = sanitizeText(req.body.name, 120);
-    if (!name) return res.status(400).json({ error: 'List name is required' });
-    const color = LIST_COLORS.includes(req.body.color) ? req.body.color : 'indigo';
-    const emoji = sanitizeText(req.body.emoji, 16) || null;
-    const order = await db.query('SELECT COALESCE(MAX(sort_order), 0) + 1 AS next FROM todo_lists WHERE owner_id = $1', [req.user.id]);
-    const result = await db.query(
-      `INSERT INTO todo_lists (owner_id, name, color, emoji, sort_order) VALUES ($1, $2, $3, $4, $5) RETURNING *`,
-      [req.user.id, name, color, emoji, order.rows[0].next]
-    );
-    res.status(201).json({ list: result.rows[0] });
+    const out = await createList({ id: req.user.id }, req.body);
+    res.status(out.status).json(out.body);
   } catch (err) {
     next(err);
   }
@@ -1722,16 +1127,8 @@ router.post('/lists', authenticate, async (req, res, next) => {
 
 router.put('/lists/:id', authenticate, async (req, res, next) => {
   try {
-    const name = sanitizeText(req.body.name, 120);
-    if (!name) return res.status(400).json({ error: 'List name is required' });
-    const color = LIST_COLORS.includes(req.body.color) ? req.body.color : 'indigo';
-    const emoji = sanitizeText(req.body.emoji, 16) || null;
-    const result = await db.query(
-      `UPDATE todo_lists SET name = $1, color = $2, emoji = $3 WHERE id = $4 AND owner_id = $5 RETURNING *`,
-      [name, color, emoji, req.params.id, req.user.id]
-    );
-    if (!result.rows.length) return res.status(404).json({ error: 'List not found' });
-    res.json({ list: result.rows[0] });
+    const out = await updateList({ id: req.user.id }, req.params.id, req.body);
+    res.status(out.status).json(out.body);
   } catch (err) {
     next(err);
   }
@@ -1740,9 +1137,8 @@ router.put('/lists/:id', authenticate, async (req, res, next) => {
 // DELETE /api/todos/lists/:id — its to-dos move back to the Inbox
 router.delete('/lists/:id', authenticate, async (req, res, next) => {
   try {
-    const result = await db.query('DELETE FROM todo_lists WHERE id = $1 AND owner_id = $2 RETURNING id', [req.params.id, req.user.id]);
-    if (!result.rows.length) return res.status(404).json({ error: 'List not found' });
-    res.json({ deleted: true });
+    const out = await deleteList({ id: req.user.id }, req.params.id);
+    res.status(out.status).json(out.body);
   } catch (err) {
     next(err);
   }
@@ -1751,101 +1147,35 @@ router.delete('/lists/:id', authenticate, async (req, res, next) => {
 // ---------------------------------------------------------------------------
 // Sections (inside one of my lists)
 // ---------------------------------------------------------------------------
-/**
- * Make room for a new section: `position` is the zero-based place it should take among the owner's
- * sections of the same board (a list's, or the Inbox's). Returns the sort_order to give it.
- */
-async function sectionSlot(userId, listId, position, businessId = null) {
-  const rows = (businessId
-    ? await db.query('SELECT id FROM todo_sections WHERE business_id = $1 ORDER BY sort_order, id', [businessId])
-    : await db.query(
-      'SELECT id FROM todo_sections WHERE owner_id = $1 AND business_id IS NULL AND list_id IS NOT DISTINCT FROM $2::int ORDER BY sort_order, id',
-      [userId, listId]
-    )).rows;
-  const at = Number.isInteger(position) ? Math.max(0, Math.min(position, rows.length)) : rows.length;
-  // Renumber everything after the gap so the new section fits exactly there.
-  if (at < rows.length) {
-    await db.query(
-      `UPDATE todo_sections s SET sort_order = o.ord::int + 1
-       FROM unnest($1::int[]) WITH ORDINALITY AS o(id, ord)
-       WHERE s.id = o.id AND o.ord > $2`,
-      [rows.map((r) => r.id), at]
-    );
-  }
-  return at + 1;
-}
 
-async function createSection(req, res, next, listId) {
+async function createSectionRoute(req, res, next, listId) {
   try {
-    const name = sanitizeText(req.body.name, 120);
-    if (!name) return res.status(400).json({ error: 'Section name is required' });
-    if (listId && !(await ownsList(listId, req.user.id))) return res.status(404).json({ error: 'List not found' });
-    const position = req.body.position === undefined || req.body.position === null ? null : parseInt(req.body.position, 10);
-    const slot = await sectionSlot(req.user.id, listId, Number.isNaN(position) ? null : position);
-    const result = await db.query(
-      'INSERT INTO todo_sections (list_id, owner_id, name, description, sort_order) VALUES ($1, $2, $3, $4, $5) RETURNING *',
-      [listId, req.user.id, name, sanitizeText(req.body.description, 1000) || '', slot]
-    );
-    res.status(201).json({ section: result.rows[0] });
+    const out = await createSection({ id: req.user.id }, listId, req.body);
+    res.status(out.status).json(out.body);
   } catch (err) {
     next(err);
   }
 }
 
 // POST /api/todos/lists/:id/sections — { name, description?, position? }
-router.post('/lists/:id/sections', authenticate, (req, res, next) => createSection(req, res, next, parseInt(req.params.id, 10)));
+router.post('/lists/:id/sections', authenticate, (req, res, next) => createSectionRoute(req, res, next, parseInt(req.params.id, 10)));
 
 // POST /api/todos/sections — a section of the Inbox (no list)
-router.post('/sections', authenticate, (req, res, next) => createSection(req, res, next, null));
+router.post('/sections', authenticate, (req, res, next) => createSectionRoute(req, res, next, null));
 
-/**
- * A section the caller may change: one of their own, or a section of a business they manage.
- * Returns the row, or null.
- */
-async function changeableSection(id, actor) {
-  const found = await db.query('SELECT * FROM todo_sections WHERE id = $1', [id]);
-  const section = found.rows[0];
-  if (!section) return null;
-  if (section.business_id) return isLeader(actor) || managesBusiness(actor, section.business_id) ? section : null;
-  return section.owner_id === actor.id ? section : null;
-}
 
 // POST /api/todos/businesses/:id/sections — { name, description?, position? } a section of a business (managers only)
 router.post('/businesses/:id(\\d+)/sections', authenticate, async (req, res, next) => {
   try {
     const actor = await actorOf(req, res);
     if (!actor) return;
-    const businessId = parseInt(req.params.id, 10);
-    if (!(isLeader(actor) || managesBusiness(actor, businessId))) {
-      return res.status(403).json({ error: 'Only the people who manage this business can add sections' });
-    }
-    const name = sanitizeText(req.body.name, 120);
-    if (!name) return res.status(400).json({ error: 'Section name is required' });
-    const biz = await db.query('SELECT id FROM businesses WHERE id = $1', [businessId]);
-    if (!biz.rows.length) return res.status(404).json({ error: 'Business not found' });
-    const position = req.body.position === undefined || req.body.position === null ? null : parseInt(req.body.position, 10);
-    const slot = await sectionSlot(actor.id, null, Number.isNaN(position) ? null : position, businessId);
-    const result = await db.query(
-      'INSERT INTO todo_sections (list_id, owner_id, business_id, name, description, sort_order) VALUES (NULL, $1, $2, $3, $4, $5) RETURNING *',
-      [actor.id, businessId, name, sanitizeText(req.body.description, 1000) || '', slot]
-    );
-    emitToUsers(await businessAudience(businessId), 'todo:changed', { todoId: 0, action: 'section' });
-    res.status(201).json({ section: result.rows[0] });
+    const out = await createBusinessSection(actor, parseInt(req.params.id, 10), req.body);
+    res.status(out.status).json(out.body);
   } catch (err) {
     next(err);
   }
 });
 
-/** Everyone who should hear that a business changed shape: its members and leadership. */
-async function businessAudience(businessId) {
-  const result = await db.query(
-    `SELECT user_id FROM user_businesses WHERE business_id = $1
-     UNION
-     SELECT id FROM users WHERE status != 'inactive' AND (org_level IS NOT NULL OR role IN ('admin', 'super_admin'))`,
-    [businessId]
-  );
-  return result.rows.map((r) => r.user_id);
-}
 
 // PUT /api/todos/sections/order — { ids } sections of one board (a list's, the Inbox's, or one business's) in their
 // new order. Ids the caller may not change are ignored.
@@ -1885,18 +1215,8 @@ router.put('/sections/:id(\\d+)', authenticate, async (req, res, next) => {
   try {
     const actor = await actorOf(req, res);
     if (!actor) return;
-    const row = await changeableSection(req.params.id, actor);
-    if (!row) return res.status(404).json({ error: 'Section not found' });
-    const name = req.body.name !== undefined ? sanitizeText(req.body.name, 120) : row.name;
-    if (!name) return res.status(400).json({ error: 'Section name is required' });
-    const description = req.body.description !== undefined ? (sanitizeText(req.body.description, 1000) || '') : row.description;
-    const archived = req.body.archived !== undefined ? !!req.body.archived : row.archived;
-    const result = await db.query(
-      'UPDATE todo_sections SET name = $1, description = $2, archived = $3 WHERE id = $4 RETURNING *',
-      [name, description, archived, row.id]
-    );
-    if (row.business_id) emitToUsers(await businessAudience(row.business_id), 'todo:changed', { todoId: 0, action: 'section' });
-    res.json({ section: result.rows[0] });
+    const out = await updateSection(actor, req.params.id, req.body);
+    res.status(out.status).json(out.body);
   } catch (err) {
     next(err);
   }
@@ -1951,11 +1271,8 @@ router.delete('/sections/:id(\\d+)', authenticate, async (req, res, next) => {
   try {
     const actor = await actorOf(req, res);
     if (!actor) return;
-    const row = await changeableSection(req.params.id, actor);
-    if (!row) return res.status(404).json({ error: 'Section not found' });
-    await db.query('DELETE FROM todo_sections WHERE id = $1', [row.id]);
-    if (row.business_id) emitToUsers(await businessAudience(row.business_id), 'todo:changed', { todoId: 0, action: 'section' });
-    res.json({ deleted: true });
+    const out = await deleteSection(actor, req.params.id);
+    res.status(out.status).json(out.body);
   } catch (err) {
     next(err);
   }
@@ -2045,22 +1362,8 @@ router.put('/favorites', authenticate, async (req, res, next) => {
 // PUT /api/todos/labels/:name — { name } rename a label on every to-do I am on (a new name that exists merges)
 router.put('/labels/:name', authenticate, async (req, res, next) => {
   try {
-    const from = parseLabels([req.params.name])[0];
-    const to = parseLabels([req.body.name])[0];
-    if (!from || !to) return res.status(400).json({ error: 'A label name is required' });
-    await db.query(
-      `UPDATE todos t
-       SET labels = (SELECT COALESCE(array_agg(DISTINCT CASE WHEN l = $2 THEN $3 ELSE l END), '{}') FROM unnest(t.labels) AS l)
-       WHERE $2 = ANY(t.labels)
-         AND EXISTS (SELECT 1 FROM todo_members m WHERE m.todo_id = t.id AND m.user_id = $1)`,
-      [req.user.id, from, to]
-    );
-    await db.query(
-      "UPDATE todo_favorites SET ref = $3 WHERE owner_id = $1 AND kind = 'label' AND ref = $2",
-      [req.user.id, from, to]
-    );
-    announceTo([req.user.id], 0, 'updated');
-    res.json({ ok: true });
+    const out = await renameLabel({ id: req.user.id }, req.params.name, req.body);
+    res.status(out.status).json(out.body);
   } catch (err) {
     next(err);
   }
@@ -2069,17 +1372,8 @@ router.put('/labels/:name', authenticate, async (req, res, next) => {
 // DELETE /api/todos/labels/:name — take the label off every to-do I am on
 router.delete('/labels/:name', authenticate, async (req, res, next) => {
   try {
-    const name = parseLabels([req.params.name])[0];
-    if (!name) return res.status(400).json({ error: 'A label name is required' });
-    await db.query(
-      `UPDATE todos t SET labels = array_remove(t.labels, $2)
-       WHERE $2 = ANY(t.labels)
-         AND EXISTS (SELECT 1 FROM todo_members m WHERE m.todo_id = t.id AND m.user_id = $1)`,
-      [req.user.id, name]
-    );
-    await db.query("DELETE FROM todo_favorites WHERE owner_id = $1 AND kind = 'label' AND ref = $2", [req.user.id, name]);
-    announceTo([req.user.id], 0, 'updated');
-    res.json({ deleted: true });
+    const out = await deleteLabel({ id: req.user.id }, req.params.name);
+    res.status(out.status).json(out.body);
   } catch (err) {
     next(err);
   }

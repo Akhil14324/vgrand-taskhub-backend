@@ -40,19 +40,19 @@ async function checkPassword(config, username, password) {
   return { user: found };
 }
 
-async function createCode({ clientId, userId, redirectUri, challenge }) {
+async function createCode({ clientId, userId, redirectUri, challenge, scope = 'todos:read' }) {
   const code = newSecret('code');
   await db.query('DELETE FROM agent_codes WHERE expires_at < NOW()');
   await db.query(
-    `INSERT INTO agent_codes (code_hash, client_id, user_id, redirect_uri, code_challenge, expires_at)
-     VALUES ($1, $2, $3, $4, $5, NOW() + INTERVAL '60 seconds')`,
-    [sha256(code), clientId, userId, redirectUri, challenge]
+    `INSERT INTO agent_codes (code_hash, client_id, user_id, redirect_uri, code_challenge, scope, expires_at)
+     VALUES ($1, $2, $3, $4, $5, $6, NOW() + INTERVAL '60 seconds')`,
+    [sha256(code), clientId, userId, redirectUri, challenge, scope]
   );
   return code;
 }
 
 const pair = () => ({ access: newSecret('tha'), refresh: newSecret('thr') });
-const answer = ({ access, refresh }) => ({ access_token: access, token_type: 'Bearer', expires_in: ACCESS_SECONDS, refresh_token: refresh, scope: 'todos:read' });
+const answer = ({ access, refresh }, scope) => ({ access_token: access, token_type: 'Bearer', expires_in: ACCESS_SECONDS, refresh_token: refresh, scope });
 
 /** Swap a code for tokens. The code is deleted on first use, right or wrong. Null when anything does not match. */
 async function exchangeCode({ code, clientId, redirectUri, verifier }) {
@@ -63,11 +63,11 @@ async function exchangeCode({ code, clientId, redirectUri, verifier }) {
   if (!row || !row.alive || row.client_id !== clientId || row.redirect_uri !== redirectUri || !verifierMatches(verifier, row.code_challenge)) return null;
   const t = pair();
   await db.query(
-    `INSERT INTO agent_grants (user_id, client_id, access_hash, access_expires_at, refresh_hash, refresh_expires_at)
-     VALUES ($1, $2, $3, NOW() + make_interval(secs => $4), $5, NOW() + make_interval(days => $6))`,
-    [row.user_id, clientId, sha256(t.access), ACCESS_SECONDS, sha256(t.refresh), REFRESH_DAYS]
+    `INSERT INTO agent_grants (user_id, client_id, access_hash, access_expires_at, refresh_hash, refresh_expires_at, scope)
+     VALUES ($1, $2, $3, NOW() + make_interval(secs => $4), $5, NOW() + make_interval(days => $6), $7)`,
+    [row.user_id, clientId, sha256(t.access), ACCESS_SECONDS, sha256(t.refresh), REFRESH_DAYS, row.scope]
   );
-  return answer(t);
+  return answer(t, row.scope);
 }
 
 /** A refresh token works once. Showing a used one again means it leaked, so the connection is removed. */
@@ -78,10 +78,10 @@ async function refreshTokens({ refreshToken, clientId }) {
   const done = await db.query(
     `UPDATE agent_grants SET access_hash = $3, access_expires_at = NOW() + make_interval(secs => $4),
             refresh_hash = $5, previous_refresh_hash = $1, refresh_expires_at = NOW() + make_interval(days => $6)
-     WHERE refresh_hash = $1 AND client_id = $2 AND refresh_expires_at > NOW() RETURNING id`,
+     WHERE refresh_hash = $1 AND client_id = $2 AND refresh_expires_at > NOW() RETURNING id, scope`,
     [old, clientId, sha256(t.access), ACCESS_SECONDS, sha256(t.refresh), REFRESH_DAYS]
   );
-  if (done.rows.length) return answer(t);
+  if (done.rows.length) return answer(t, done.rows[0].scope);
   await db.query('DELETE FROM agent_grants WHERE previous_refresh_hash = $1', [old]);
   return null;
 }
@@ -89,7 +89,8 @@ async function refreshTokens({ refreshToken, clientId }) {
 /** Who an access token speaks for, or null. */
 async function userForAccessToken(config, token) {
   const row = (await db.query(
-    `SELECT g.id AS grant_id, u.id, u.name, u.username FROM agent_grants g JOIN users u ON u.id = g.user_id
+    `SELECT g.id AS grant_id, g.scope, c.name AS client_name, u.id, u.name, u.username
+     FROM agent_grants g JOIN users u ON u.id = g.user_id JOIN agent_clients c ON c.id = g.client_id
      WHERE g.access_hash = $1 AND g.access_expires_at > NOW() AND u.status <> 'inactive' AND u.must_change_password IS NOT TRUE`,
     [sha256(token)]
   )).rows[0];
