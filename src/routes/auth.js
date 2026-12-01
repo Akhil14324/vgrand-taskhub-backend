@@ -22,6 +22,7 @@ const {
 const { actorCanMonitor } = require('../services/monitor');
 
 const { PERMISSIONS } = require('../utils/permissions');
+const { authOptions } = require('../utils/authOptions');
 const router = express.Router();
 
 /** The signed-in user's profile plus their place in the hierarchy. */
@@ -61,9 +62,15 @@ async function sessionUser(userId) {
   return user;
 }
 
-// POST /api/auth/signup
+// GET /api/auth/options — what the sign-in page may offer (see utils/authOptions).
+router.get('/options', (req, res) => res.json(authOptions()));
+
+// POST /api/auth/signup — off unless OPEN_SIGNUP=true.
 router.post('/signup', async (req, res, next) => {
   try {
+    if (!authOptions().signup) {
+      return res.status(403).json({ error: 'Sign up is turned off. Ask an administrator to add you.' });
+    }
     const name = sanitizeText(req.body.name, 100);
     const { password } = req.body;
     if (!name || !password) {
@@ -185,9 +192,9 @@ router.delete('/me', authenticate, async (req, res, next) => {
   }
 });
 
-// POST /api/auth/forgot-password — TEMPORARY: sets a new password for a username with no proof of
-// identity (no old password, no email code), by the owner's choice until a real flow replaces it.
-// Switch it off by setting OPEN_PASSWORD_RESET=false on the host. Limited to 5 tries per 15 minutes per IP.
+// POST /api/auth/forgot-password — sets a new password for a username with no proof of identity (no old
+// password, no email code). Off unless OPEN_PASSWORD_RESET=true, until a flow that verifies the person replaces it.
+// Limited to 5 tries per 15 minutes per IP.
 const forgotLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
   max: 5,
@@ -198,7 +205,7 @@ const forgotLimiter = rateLimit({
 
 router.post('/forgot-password', forgotLimiter, async (req, res, next) => {
   try {
-    if (String(process.env.OPEN_PASSWORD_RESET || '').toLowerCase() === 'false') {
+    if (!authOptions().password_reset) {
       return res.status(404).json({ error: 'Password reset is turned off. Ask an administrator.' });
     }
     const username = sanitizeText(req.body.username, 255);
