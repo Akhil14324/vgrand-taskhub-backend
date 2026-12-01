@@ -176,6 +176,9 @@ router.post('/todos/:id/questions', authenticate, requireMonitor, async (req, re
 // A person's whole board (read-only), and the few things a manager may change on it
 // ---------------------------------------------------------------------------
 
+// Column kinds the Team monitor does not draw: worked out elsewhere (formula, mirror, ...), or needing other tables (files, linked boards).
+const MONITOR_SKIPPED_KINDS = ['formula', 'mirror', 'board_relation', 'files', 'button', 'auto_number', 'creation_log', 'last_updated', 'entered_date', 'assigned_by', 'finished_date', 'priority', 'dependency', 'time_tracking', 'approval', 'sprint', 'item_type'];
+const SYNTHETIC_COLUMN_BASE = 1000000;
 const BOARD_COLUMNS = ['person', 'assigned_by', 'status', 'date', 'deadline', 'priority', 'labels', 'estimate', 'entered', 'finished'];
 // What the person sees of their own task stays theirs: for the manager every flag is off except commenting and adjusting.
 const WATCHER_PERMISSIONS = {
@@ -208,12 +211,56 @@ router.get('/people/:id(\\d+)/board', authenticate, requireMonitor, async (req, 
       return { ...t, business_section_id: t.parent_id ? null : (t.business_id || null), permissions: { ...WATCHER_PERMISSIONS } };
     });
 
+    // Built-in columns get ids far above any real column id, so the two never collide.
     const columns = BOARD_COLUMNS.map((key, i) => {
       const def = SYSTEM_COLUMNS[key];
-      const col = { id: i + 1, board_id: 0, kind: def.kind, title: def.title, system_key: key, width: def.width || 150, sort_order: i + 1, settings: def.settings || {}, archived_at: null };
+      const col = { id: SYNTHETIC_COLUMN_BASE + i + 1, board_id: 0, kind: def.kind, title: def.title, system_key: key, width: def.width || 150, sort_order: i + 1, settings: def.settings || {}, archived_at: null };
       if (def.kind === 'status') col.labels = DEFAULT_STATUS_LABELS.map((l, n) => ({ id: n + 1, column_id: col.id, ...l, sort_order: n + 1 }));
       return col;
     });
+
+    // Columns people added themselves (on a business board the person's work sits on, or on their own My to-dos board)
+    // show here too, with the values each task has in them. Columns worked out from other data (formulas, mirrors,
+    // linked boards) and files are left out, as are columns only the board's managers may see.
+    const boardIds = [...new Set(items.map((t) => t.board_id).filter(Boolean))];
+    const own = (await db.query(`SELECT id FROM boards WHERE kind = 'my_todos' AND owner_id = $1`, [personId])).rows.map((r) => r.id);
+    const customBoards = [...new Set([...boardIds, ...own])];
+    const values = {};
+    if (customBoards.length) {
+      const custom = (await db.query(
+        `SELECT c.*, b.name AS board_name FROM board_columns c JOIN boards b ON b.id = c.board_id
+         WHERE c.board_id = ANY($1::int[]) AND c.system_key IS NULL AND c.archived_at IS NULL
+           AND COALESCE(c.settings->>'view', '') <> 'managers' AND NOT (c.kind = ANY($2::text[]))
+         ORDER BY b.id, c.sort_order, c.id`,
+        [customBoards, MONITOR_SKIPPED_KINDS]
+      )).rows;
+      if (custom.length) {
+        const labels = (await db.query(
+          'SELECT * FROM status_labels WHERE column_id = ANY($1::int[]) AND archived_at IS NULL ORDER BY sort_order, id', [custom.map((c) => c.id)]
+        )).rows;
+        const titleCount = new Map();
+        for (const c of custom) titleCount.set(c.title.toLowerCase(), (titleCount.get(c.title.toLowerCase()) || 0) + 1);
+        for (const c of custom) {
+          columns.push({
+            ...c,
+            title: titleCount.get(c.title.toLowerCase()) > 1 ? `${c.title} (${c.board_name})` : c.title,
+            sort_order: columns.length + 1,
+            labels: labels.filter((l) => l.column_id === c.id),
+          });
+        }
+        const itemIds = items.map((t) => t.id);
+        if (itemIds.length) {
+          const v = await db.query(
+            'SELECT todo_id, column_id, value FROM item_values WHERE todo_id = ANY($1::int[]) AND column_id = ANY($2::int[])',
+            [itemIds, custom.map((c) => c.id)]
+          );
+          for (const row of v.rows) {
+            if (!values[row.todo_id]) values[row.todo_id] = {};
+            values[row.todo_id][row.column_id] = row.value;
+          }
+        }
+      }
+    }
     const views = [
       { id: 1, kind: 'table', name: 'Main table', settings: {}, owner_id: null, sort_order: 1 },
       { id: 2, kind: 'kanban', name: 'Kanban', settings: { group_by: 'status' }, owner_id: null, sort_order: 2 },
@@ -232,7 +279,7 @@ router.get('/people/:id(\\d+)/board', authenticate, requireMonitor, async (req, 
       groups,
       views,
       items,
-      values: {},
+      values,
       attachments: {},
       linked: {},
       mirrors: {},
