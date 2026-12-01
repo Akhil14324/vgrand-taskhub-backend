@@ -38,7 +38,7 @@ async function listRecycle(actor, d = real) {
 }
 
 // Tables restored with a to-do, in the order their references need (a to-do before what points at it).
-const WITH_TODO = ['todos', 'todo_members', 'todo_comments', 'todo_attachments', 'todo_blockers', 'item_values', 'todo_step_reviews', 'todo_meetings', 'time_logs', 'task_reviews'];
+const WITH_TODO = ['todos', 'todo_members', 'todo_comments', 'todo_attachments', 'todo_blockers', 'item_values', 'todo_step_reviews', 'todo_meetings', 'time_logs', 'task_reviews', 'review_comments'];
 
 /**
  * POST /api/work/recycle/:id/restore — bring one back with everything deleted with it.

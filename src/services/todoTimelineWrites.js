@@ -72,6 +72,12 @@ async function setTodoStatus(actor, todo, input, d = real) {
   if (todo.is_done) return { status: 400, body: { error: 'Reopen it first' } };
   if (todo.status === 'blocked') return { status: 400, body: { error: 'Clear the blockers first' } };
   if (todo.status === 'in_review' && !personal) return { status: 400, body: { error: 'It is waiting for review' } };
+  if (todo.needs_review && status === 'in_review' && todo.status !== 'in_review') {
+    return { status: 403, body: { error: 'Use Submit for Review so a reviewer receives it', code: 'review_required' } };
+  }
+  if (todo.needs_review && todo.status === 'in_review' && todo.submitted_by && todo.submitted_by !== actor.id) {
+    return { status: 403, body: { error: 'It is waiting for review. Only the person who submitted it can take it back.', code: 'review_required' } };
+  }
 
   const moved = await d.setStatus(todo.id, status);
   if (moved.changed) {

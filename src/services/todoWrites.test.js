@@ -230,6 +230,7 @@ function toggleFakes({ empty = [], members = [5], isLeader = false } = {}) {
   f.d.announce = rec('announce');
   f.d.getTodoFor = rec('getTodoFor', { id: 40, fresh: true });
   f.d.isLeader = () => isLeader;
+  f.d.completionProblem = async () => null; // nothing needs review unless a test says so
   return f;
 }
 const open = { ...base, review_state: 'accepted', permissions: { can_change_status: true } };
@@ -491,7 +492,10 @@ test('delete attachment: 404 when unknown or hidden, 403 for someone else\'s fil
   g.d.getTodoFor = async () => ({ created_by: 9, permissions: {} });
   assert.deepStrictEqual(await deleteAttachment(actor, 3, g.d), { status: 403, body: { error: 'You can only remove your own files' } });
   const h = fakes();
-  h.d.db.query = async (sql, p) => { h.calls.push(['query', sql, p]); return { rows: sql.startsWith('SELECT') ? [{ id: 3, todo_id: 40, user_id: 5 }] : [] }; };
+  h.d.db.query = async (sql, p) => {
+    h.calls.push(['query', sql, p]);
+    return { rows: sql.startsWith('SELECT') && !sql.includes('task_reviews') ? [{ id: 3, todo_id: 40, user_id: 5 }] : [] };
+  };
   h.d.getTodoFor = async () => ({ created_by: 9, permissions: {} });
   h.d.announce = async (...a) => { h.calls.push(['announce', ...a]); };
   assert.deepStrictEqual(await deleteAttachment(actor, 3, h.d), { status: 200, body: { deleted: true } });
@@ -585,4 +589,14 @@ test('moveTodosToList: a list that is not mine, a to-do that is not on my lists'
   const out = await moveTodosToList(mine, [40], 3, d);
   assert.strictEqual(out.body.results[0].error, 'This to-do is not on your lists');
   assert.deepStrictEqual(writes, []);
+
+test('toggle: work that needs review is not completed or sent by ticking, and only its sender takes it back', async () => {
+  const a = toggleFakes();
+  a.d.completionProblem = async () => ({ status: 403, code: 'review_required', error: 'Submit it' });
+  assert.deepStrictEqual(await toggleTodo(actor, { ...open, needs_review: true }, a.d), { status: 403, body: { error: 'Submit it', code: 'review_required' } });
+  assert.ok(!names(a.calls).includes('finishTodo') && !names(a.calls).includes('submitForReview'));
+  const b = toggleFakes();
+  const out = await toggleTodo(actor, { ...open, needs_review: true, status: 'in_review', submitted_by: actor.id + 1 }, b.d);
+  assert.strictEqual(out.status, 403);
+  assert.ok(!names(b.calls).includes('setStatus'));
 });

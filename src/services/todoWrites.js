@@ -24,6 +24,7 @@ const {
   logEvent, assignTodo, setStatus, resolveOpenBlockers, releaseDependents,
 } = require('./todoTimeline');
 const { announce, announceTo } = require('./realtime');
+const { completionProblem } = require('./reviewRule');
 
 /** Put someone on a to-do (and optionally everything below it) without touching their list placement. */
 async function ensureMember(todoId, userId, addedBy, { withDescendants = false } = {}) {
@@ -60,7 +61,7 @@ const real = {
   db, notify, audienceIds, descendantIds, clearWarnings, logEvent, assignTodo, announceTo, announce,
   memberIds, getTodoFor, resolveMentions, addMentionedMembers, ensureMember,
   depthOf, heightOf, isAssignable, resolvePlacement, followDueChange,
-  setStatus, isLeader, reopenTodo, submitForReview, finishTodo, requestStepReview,
+  setStatus, isLeader, reopenTodo, submitForReview, finishTodo, requestStepReview, completionProblem,
 };
 
 /**
@@ -125,7 +126,10 @@ async function deleteTodo(actor, existing, d = real) {
  * Mark a to-do finished (or, when it repeats, roll it to its next date and start every clock again).
  * Everything below it is finished too. Returns the next due date for a repeating to-do, else null.
  */
-async function finishTodo(existing, actor, { doneBy = actor.id } = {}) {
+async function finishTodo(existing, actor, { doneBy = actor.id, reviewed = false } = {}) {
+  // The last gate: however finishing was asked for, a task that needs review is only finished by its approval.
+  const refused = await completionProblem(existing.id, actor.id, { reviewed });
+  if (refused) throw Object.assign(new Error(refused.error), { statusCode: refused.status });
   const evt = { todoId: existing.id, userId: actor.id, subjectId: existing.assignee_id };
   const below = await descendantIds(existing.id);
   const snapshot = completionSnapshot(existing);
@@ -264,10 +268,24 @@ async function toggleTodo(actor, existing, d = real) {
     if (empty.length) return { status: 400, body: { error: `Fill ${empty.join(', ')} before marking it done` } };
   }
 
+  // Ticking never completes a task that needs review, and does not send it for review either (that includes
+  // choosing a reviewer: POST /api/reviews).
+  if (!existing.is_done && existing.status !== 'in_review') {
+    const refused = await d.completionProblem(existing.id, actor.id);
+    // Work that goes to the older approval flow below is not completed here, so open steps do not stop it.
+    const toApproval = existing.business_id && existing.requires_approval && !existing.permissions.can_edit && !d.isLeader(actor);
+    if (refused && (refused.code === 'review_required' || !toApproval)) {
+      return { status: refused.status, body: { error: refused.error, code: refused.code } };
+    }
+  }
+
   let rolledTo = null;
   if (existing.is_done) {
     await d.reopenTodo(existing, actor);
   } else if (existing.status === 'in_review') {
+    if (existing.needs_review && existing.submitted_by && existing.submitted_by !== actor.id) {
+      return { status: 403, body: { error: 'Approve or reject it on the Review page. Only the person who submitted it can take it back.', code: 'review_required' } };
+    }
     // Pull finished work back out of review (the person who sent it, or the reviewer).
     if (existing.submitted_by !== actor.id && !existing.permissions.can_approve) {
       return { status: 403, body: { error: 'Only the person who sent it, or a reviewer, can take it back' } };
@@ -396,6 +414,10 @@ async function updateTodo(actor, existing, input, d = real) {
     newAssignee = parseInt(input.assigned_user_id, 10) || null;
     if (newAssignee !== existing.assignee_id) {
       if (!existing.permissions.can_assign) return { status: 403, body: { error: 'You cannot give this to someone else' } };
+      // Dropping my own name would turn work I was given into work anyone can tick.
+      if (!newAssignee && existing.needs_review && existing.assignee_id === actor.id) {
+        return { status: 403, body: { error: 'This task was given to you. Submit it for review, decline it or hand it to someone else.', code: 'review_required' } };
+      }
       if (newAssignee && !(await d.isAssignable(newAssignee, existing.business_id))) {
         return { status: 400, body: { error: 'That person is not part of this business' } };
       }
@@ -544,6 +566,9 @@ async function deleteAttachment(actor, attachmentId, d = real) {
   if (row.user_id !== actor.id && todo.created_by !== actor.id && !todo.permissions.can_edit) {
     return { status: 403, body: { error: 'You can only remove your own files' } };
   }
+  // What was sent for review stays, so every earlier submission can still be seen as it was.
+  const sent = await d.db.query('SELECT 1 FROM task_reviews WHERE todo_id = $1 AND attachment_ids @> to_jsonb($2::int) LIMIT 1', [row.todo_id, row.id]);
+  if (sent.rows.length) return { status: 409, body: { error: 'This file was sent for review, so it stays in the review history' } };
   await d.db.query('DELETE FROM todo_attachments WHERE id = $1', [row.id]);
   await d.announce(row.todo_id, 'commented');
   return { status: 200, body: { deleted: true } };

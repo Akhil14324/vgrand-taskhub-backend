@@ -73,6 +73,7 @@ async function sendFcm(tokens, title, body, data) {
   // notification or hand it to the open app, so we never get duplicates.
   const payload = toStringMap({ ...data, title, body });
   const invalid = [];
+  let ok = true;
 
   for (let i = 0; i < tokens.length; i += FCM_BATCH) {
     const batch = tokens.slice(i, i + FCM_BATCH);
@@ -86,11 +87,15 @@ async function sendFcm(tokens, title, body, data) {
       response.responses.forEach((r, idx) => {
         if (!r.success && r.error && INVALID_FCM_CODES.has(r.error.code)) invalid.push(batch[idx]);
       });
+      const failed = response.responses.filter((r) => !r.success && !INVALID_FCM_CODES.has(r.error?.code));
+      if (failed.length && !response.responses.some((r) => r.success)) ok = false;
     } catch (err) {
+      ok = false;
       console.error('[push] FCM send failed:', err.message);
     }
   }
   if (invalid.length) await cleanupInvalidTokens(invalid);
+  return ok;
 }
 
 async function sendExpo(tokens, title, body, data) {
@@ -119,8 +124,10 @@ async function sendExpo(tokens, title, body, data) {
     });
     if (invalid.length) await cleanupInvalidTokens(invalid);
     if (result.errors?.length) console.error('[push] Expo errors:', JSON.stringify(result.errors));
+    return response.ok !== false && !result.errors?.length;
   } catch (err) {
     console.error('[push] Error sending Expo notifications:', err.message);
+    return false;
   }
 }
 
@@ -141,12 +148,14 @@ async function sendPushToUsers(userIds, title, body, data = {}) {
     );
     const fcmTokens = result.rows.filter((r) => r.provider === 'fcm').map((r) => r.token);
     const expoTokens = result.rows.filter((r) => r.provider !== 'fcm').map((r) => r.token);
-    await Promise.all([
+    const results = await Promise.all([
       sendFcm(fcmTokens, title, body, data),
       sendExpo(expoTokens, title, body, data),
     ]);
+    return !results.includes(false);
   } catch (err) {
     console.error('[push] Error sending to users:', err.message);
+    return false;
   }
 }
 
