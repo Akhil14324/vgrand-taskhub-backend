@@ -2,6 +2,7 @@ const db = require('../db');
 const { APP_TIMEZONE } = require('../utils/recurrence');
 const { loadActor } = require('../utils/org');
 const { decorateTodo, viewerParams, listOnlyParams } = require('./todoAccess');
+const { needsReviewSql } = require('./reviewRule');
 
 const TZ = String(APP_TIMEZONE).replace(/'/g, "''");
 
@@ -43,6 +44,13 @@ const TODO_SELECT = `
            LIMIT 1) AS pending_delete_request_id,
          (SELECT tr.reviewer_id FROM task_reviews tr
            WHERE tr.todo_id = t.id AND tr.status = 'pending' AND t.status = 'in_review' AND tr.submitted_at >= t.submitted_at) AS review_reviewer_id,
+         (SELECT pr.id FROM task_reviews pr WHERE pr.todo_id = t.id AND pr.status = 'pending' AND t.status = 'in_review') AS pending_review_id,
+         ${needsReviewSql('t')} AS needs_review,
+         (SELECT json_build_object('id', lr.id, 'status', lr.status, 'kind', lr.decision_kind, 'note', LEFT(lr.decision_note, 500),
+                   'by', COALESCE(lr.decided_by_name, lr.reviewer_name), 'at', lr.decided_at, 'new_due_date', lr.new_due_date,
+                   'reviewer_id', lr.reviewer_id)
+          FROM task_reviews lr WHERE lr.todo_id = t.id AND lr.status <> 'withdrawn' AND (lr.status <> 'pending' OR t.status = 'in_review')
+          ORDER BY lr.id DESC LIMIT 1) AS last_review,
          (SELECT COUNT(*)::int FROM todo_blockers bl WHERE bl.todo_id = t.id AND bl.resolved_at IS NULL) AS open_blocker_count,
          (SELECT json_agg(json_build_object('id', dp.id, 'title', dp.title, 'due_date', dp.due_date, 'is_done', dp.is_done) ORDER BY dp.id)
           FROM todo_dependencies td JOIN todos dp ON dp.id = td.depends_on_id WHERE td.todo_id = t.id) AS depends_on,

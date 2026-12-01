@@ -123,7 +123,7 @@ Statuses: `todo` · `in_progress` · `blocked` · `in_review` · `on_hold` · `d
 | GET | `/:id` | One to-do I can see, with its direct sub-tasks |
 | POST | `/` | Create `{ title, notes, due_date, due_time, priority, list_id, section_id, recurrence, labels, parent_id, business_id, assign_to, requires_approval, mention_ids }`. With `business_id`: set directly by someone who manages the business, otherwise stored as a *proposal* (`review_state = 'proposed'`) |
 | PUT | `/:id` | Edit (needs `can_edit`); `list_id`/`section_id` move it in *my* lists only; `assigned_user_id` reassigns a business task |
-| POST | `/:id/toggle` | Tick / untick. Recurring ones roll to the next date; business work that needs review goes `in_review` instead of closing |
+| POST | `/:id/toggle` | Tick / untick. Recurring ones roll to the next date; business work that needs review goes `in_review` instead of closing. A task somebody else assigned cannot be ticked (`403`, `code: review_required`): see Mandatory review |
 | POST | `/:id/status` | `todo` · `in_progress` · `on_hold` (done and in review go through toggle, blocked through blockers) |
 | POST | `/:id/review` | `{ decision: accept|reject, note }` decide on a proposed business task |
 | POST | `/:id/approve`, `/:id/reject` | Review finished work (`note`) |
@@ -144,6 +144,18 @@ Statuses: `todo` · `in_progress` · `blocked` · `in_review` · `on_hold` · `d
 | POST | `/sections` | `{ name }` a section of my Inbox (list sections use `/lists/:id/sections`) |
 
 The Team Monitor (`/api/monitor`) follows the hierarchy: leadership sees people strictly below them, business heads those below them in their business; nobody sees upward.
+
+### Mandatory review (`/api/reviews`, migrations 076 and 080)
+A task somebody else gave to its assignee (`needs_review`, defined once in `services/reviewRule.js`) is completed only by approving its review. Toggle, status, `/:id/approve`, imports, sub-task cascades and every internal caller of `finishTodo` are refused. To-dos people make for themselves tick off as before. Only the assignee submits (`POST /api/reviews` `{ todo_id, reviewer_id?, note?, attachment_ids? }`; the reviewer defaults to whoever assigned it). The chosen reviewer, a more senior business manager, or the task's department manager decides (`/:id/approve`, `/:id/rework`, `/:id/push`; see below). Nobody decides their own work. `task_reviews` keeps every round, who decided (`decided_by`) and the files sent. Tasks that were already `in_review` get a round on first use so they can still be decided.
+
+### Rework, push to tomorrow and review comments (migration 082)
+`/:id/rework` and `/:id/push` need a `note`. Both close the round as `changes_requested` (`decision_kind` `rework` or `push`) and put the task back to `todo`; push also sets the due date to tomorrow (`APP_TIMEZONE`), keeping `previous_due_date` and `new_due_date`. `/reject` and `/changes` from older apps act as rework. To-dos carry `last_review` and `rework_state` (`required`, `rescheduled`, then `working` once started). A task sent back needs an approval to be completed, even one its owner made. Comments: `POST /:id/comments` `{ body }`, `GET /task/:todoId` (current round and conversation); table `review_comments` is append-only, and a file sent for review cannot be removed. Each submission is a new round with its own notification and 5-hour cycle.
+
+### Review notifications and reminders (migration 081)
+Submitting a task tells its reviewers at once, then every 5 hours until it is approved, rejected or withdrawn (`jobs/reviewReminders.js` looks every minute; rules in `utils/reviewReminders.js`; sending in `services/reviewNotifications.js`). Recipients: the chosen reviewer and, for business tasks, the leads, managers and department managers who may decide it. State is in `task_reviews` (`notified_at`, `last_reminder_at`, `reminder_count`) and `review_notices` (unique per review, person and round), so restarts and several instances never lose or repeat one. Failed device pushes are retried up to 3 times within 30 minutes. After an outage one reminder goes out, then the 5-hour grid continues.
+
+### Business & departments (`/api/departments`, migration 079)
+Departments belong to a business (`departments`, with `department_members` for people and managers). `task_classifications` holds what a person confirmed and what the analysis suggests; **no task row is changed**. A business task's business stays `todos.business_id`; for a personal task the business is only a label, so visibility never changes. Endpoints and permissions are described at the top of `routes/departments.js` and `services/departments.js`. `POST /api/todos` also accepts `department_id` (and `class_business_id` for a personal task). `POST /analyze` suggests for unplaced tasks (OpenAI when `OPENAI_API_KEY` is set, else the rules in `utils/classify.js`); suggestions apply only after `POST /approve`. History entries use the event kind `classified`.
 
 ### Notes (`/api/notes`)
 A private notepad (migration 060): only the person who wrote a note sees it.

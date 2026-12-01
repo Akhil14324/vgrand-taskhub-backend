@@ -37,6 +37,8 @@ const {
   RECURRENCES, parsePriority, parseDate, parseTime, parseDuration, parseReminder, parseOffsets,
 } = require('../services/todoInput');
 
+const departments = require('../services/departments');
+
 const router = express.Router();
 
 const FILTER_DUE = ['any', 'overdue', 'today', 'week', 'nodate'];
@@ -352,6 +354,15 @@ async function createTodoCore(actor, body, { quiet = false } = {}) {
     return { status: 400, error: 'That person is not part of this business' };
   }
 
+  // Business & department classification (optional): checked before anything is written.
+  let placed = null;
+  if (body.department_id || body.class_business_id) {
+    placed = departments.checkPlacement(actor, { business_id: businessId }, await departments.allDepartments(), {
+      business_id: businessId ? null : body.class_business_id, department_id: body.department_id,
+    });
+    if (placed.error) return placed;
+  }
+
   let reviewState = 'accepted';
   if (parent) reviewState = parent.review_state;
   else if (businessId && !worksIn(actor, businessId)) reviewState = 'proposed';
@@ -463,6 +474,9 @@ async function createTodoCore(actor, body, { quiet = false } = {}) {
     todoId: todo.id, userId: actor.id, subjectId: assigneeId || actor.id, kind: 'created',
     meta: { title, parent_id: parent ? parent.id : null, business_id: businessId, review_state: reviewState },
   });
+  if (placed) {
+    await departments.save(actor, { id: todo.id, business_id: businessId, assignee_id: assigneeId }, { business_id: businessId, department_id: null }, placed);
+  }
 
   if (delegate) {
     const urgent = parsePriority(body.priority) === 1 ? 'Urgent: ' : '';
@@ -674,6 +688,7 @@ router.post('/:id(\\d+)/approve', authenticate, async (req, res, next) => {
     if (!actor) return;
     const existing = await visibleTodo(req, res, actor);
     if (!existing) return;
+    if (existing.needs_review) return res.status(403).json({ error: 'Approve or reject this task on the Review page', code: 'review_required' });
     if (!existing.permissions.can_approve) return res.status(403).json({ error: 'You cannot approve this' });
 
     const note = sanitizeText(req.body.note, 1000);
@@ -706,6 +721,7 @@ router.post('/:id(\\d+)/reject', authenticate, async (req, res, next) => {
     if (!actor) return;
     const existing = await visibleTodo(req, res, actor);
     if (!existing) return;
+    if (existing.needs_review) return res.status(403).json({ error: 'Approve or reject this task on the Review page', code: 'review_required' });
     if (!existing.permissions.can_approve) return res.status(403).json({ error: 'You cannot review this' });
 
     const note = sanitizeText(req.body.note, 1000);
