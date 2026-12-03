@@ -5,6 +5,8 @@ const { logEvent } = require('./todoTimeline');
 const { emitToUsers } = require('../utils/notify');
 const { chatJSON, configured } = require('../utils/openai');
 const rules = require('../utils/classify');
+const board = require('../utils/departmentBoard');
+const { todayInAppZone } = require('../utils/recurrence');
 
 /**
  * Departments and task classification (migration 079).
@@ -21,6 +23,8 @@ const AI_BATCH = 20;
 const ANALYZE_LIMIT = 100;
 
 const isAdmin = (actor) => !!actor && actor.can('manage_businesses');
+/** Administrators, and the people who manage a business, may change that business's departments and their people. */
+const mayManage = (actor, businessId) => isAdmin(actor) || (!!businessId && managesBusiness(actor, businessId));
 /** The businesses a personal task can be labelled with. */
 const mayLabel = (actor, businessId) => isAdmin(actor) || isLeader(actor) || actor.memberships.has(Number(businessId));
 
@@ -91,7 +95,7 @@ const visibleTasks = (actor, { where = 'TRUE', params = [] } = {}) => listTodos(
   tail: `ORDER BY t.is_done, t.due_date ASC NULLS LAST, t.priority, t.id DESC LIMIT ${TASK_LIMIT + 1}`,
 });
 
-function shapeTask(actor, todo, row, departments, managed, myDepartmentBusinesses) {
+function shapeTask(actor, todo, row, departments, managed, myDepartmentBusinesses, businessNames = new Map(), today = todayInAppZone()) {
   const at = rules.placement(todo, row, departments);
   const suggestion = rules.pendingSuggestion(todo, row, departments);
   return {
@@ -104,9 +108,17 @@ function shapeTask(actor, todo, row, departments, managed, myDepartmentBusinesse
     done_at: todo.done_at,
     assignee_id: todo.assignee_id,
     assignee_name: todo.assignee_name,
+    assignee_picture: todo.assignee_picture || null,
     personal: !todo.business_id,
     business_id: at.business_id,
+    business_name: businessNames.get(at.business_id) || null,
     department_id: at.department_id,
+    department_name: departments.get(at.department_id)?.name || null,
+    // The board: its column, whether it is late, and what review says about it.
+    stage: board.stageOf(todo),
+    overdue: board.isOverdue(todo, today),
+    needs_review: !!todo.needs_review,
+    review: board.reviewOf(todo),
     confirmed: at.confirmed,
     suggestion: suggestion && (todo.business_id || mayLabel(actor, suggestion.business_id)) ? suggestion : null,
     can_classify: mayClassify(actor, todo, managed, { from: at.department_id })
@@ -115,14 +127,24 @@ function shapeTask(actor, todo, row, departments, managed, myDepartmentBusinesse
   };
 }
 
-async function overview(actor) {
+/**
+ * The tasks the person may see, shaped for the department board and filtered by `filters` (see utils/departmentBoard).
+ * `counts` are for the department navigation: they follow every filter except the department itself.
+ */
+async function overview(actor, filters = {}) {
   await ensureDefaults();
-  const [found, departments, managed] = await Promise.all([visibleTasks(actor), allDepartments(), managedIds(actor.id)]);
+  const [found, departments, managed, names] = await Promise.all([
+    visibleTasks(actor), allDepartments(), managedIds(actor.id), db.query('SELECT id, name FROM businesses'),
+  ]);
   const todos = found.slice(0, TASK_LIMIT);
   const rows = await rowsFor(todos.map((t) => t.id));
   const mineIn = new Set([...managed].map((id) => departments.get(id)?.business_id).filter(Boolean));
+  const businessNames = new Map(names.rows.map((b) => [b.id, b.name]));
+  const day = board.dayContext(todayInAppZone());
+  const shaped = todos.map((t) => shapeTask(actor, t, rows.get(t.id), departments, managed, mineIn, businessNames, day.today));
   return {
-    tasks: todos.map((t) => shapeTask(actor, t, rows.get(t.id), departments, managed, mineIn)),
+    tasks: shaped.filter((t) => board.matches(t, filters, day)),
+    counts: board.countDepartments(shaped.filter((t) => board.matches(t, filters, day, { skip: ['department'] }))),
     truncated: found.length > TASK_LIMIT,
   };
 }
@@ -371,6 +393,6 @@ async function analyze(actor, { again = false, ids = null } = {}) {
 }
 
 module.exports = {
-  isAdmin, mayLabel, mayClassify, ensureDefaults, allDepartments, managedIds, structure, overview, classificationOf,
+  isAdmin, mayManage, mayLabel, mayClassify, ensureDefaults, allDepartments, managedIds, structure, overview, classificationOf,
   checkPlacement, save, classifyMany, suggestFor, analyze,
 };
