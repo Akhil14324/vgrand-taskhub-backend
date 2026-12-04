@@ -240,6 +240,18 @@ router.get('/me', authenticate, async (req, res, next) => {
     if (!user) {
       return res.status(404).json({ error: 'User not found' });
     }
+    // Sliding session: a sign-in older than a day gets a fresh token, so someone who keeps using the app
+    // is never signed out by the fixed expiry (JWT_EXPIRES_IN, 7 days). A borrowed "login as" session
+    // (`by` in the token) keeps its 4-hour limit.
+    const ageSec = Math.floor(Date.now() / 1000) - (Number(req.user.iat) || 0);
+    if (!req.user.by && ageSec > 24 * 3600) {
+      const token = jwt.sign(
+        { id: user.id, username: user.username, role: user.role, business_id: user.business_id ?? req.user.business_id ?? null },
+        process.env.JWT_SECRET,
+        { expiresIn: process.env.JWT_EXPIRES_IN || '7d' }
+      );
+      return res.json({ user, token });
+    }
     res.json({ user });
   } catch (err) {
     next(err);

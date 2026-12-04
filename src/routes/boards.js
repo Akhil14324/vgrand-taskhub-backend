@@ -583,6 +583,61 @@ router.patch('/:id(\\d+)', authenticate, withActor, boardParam('manage'), async 
 router.post('/:id(\\d+)/columns', authenticate, withActor, boardParam('manage'), async (req, res, next) => {
   try {
     const board = req.board;
+    // Check the request first, so a bad one changes nothing.
+    const systemKey = req.body.system_key || null;
+    let kind, title, groupId = null;
+    if (systemKey) {
+      if (!SYSTEM_COLUMNS[systemKey]) return res.status(400).json({ error: 'Unknown built-in column' });
+    } else {
+      kind = req.body.kind;
+      if (!KINDS[kind] || KINDS[kind].system) return res.status(400).json({ error: 'Pick a column type' });
+      title = sanitizeText(req.body.title, 120) || KINDS[kind].label;
+      // A column added from one group's header belongs to that group only.
+      groupId = int(req.body.group_id) || null;
+      if (groupId) {
+        const ok = isMine(board)
+          ? await db.query('SELECT 1 FROM todo_lists WHERE id = $1 AND owner_id = $2', [groupId, req.actor.id])
+          : await db.query('SELECT 1 FROM todo_sections WHERE id = $1 AND board_id = $2', [groupId, board.id]);
+        if (!ok.rows.length) return res.status(400).json({ error: 'That group is not on this board' });
+      }
+    }
+    // Idempotent: one add at a time per board, and a column that is already there (same built-in key, or
+    // same kind + name in the same group) is returned instead of making a second one. A double click,
+    // a retried request or two tabs adding "Priority" all end with one column.
+    const out = await db.withTransaction(async () => {
+      await db.query('SELECT pg_advisory_xact_lock($1, $2)', [55, board.id]);
+      const twin = systemKey
+        ? (await db.query(
+          'SELECT * FROM board_columns WHERE board_id = $1 AND system_key = $2 AND archived_at IS NULL', [board.id, systemKey]
+        )).rows[0]
+        : await sameColumn(board.id, kind, title, groupId);
+      if (twin) return { col: twin, existing: true };
+      return { col: await insertColumn(req, board, systemKey, kind, title, groupId) };
+    });
+    const col = out.col;
+    const labels = col.kind === 'status'
+      ? (await db.query('SELECT * FROM status_labels WHERE column_id = $1 AND archived_at IS NULL ORDER BY sort_order', [col.id])).rows
+      : [];
+    if (!out.existing) changed(board, 'columns');
+    res.status(out.existing ? 200 : 201).json({ column: { ...col, labels: labels.length ? labels : undefined }, existing: out.existing || undefined });
+  } catch (err) {
+    next(err);
+  }
+});
+
+/** A live column on the board with this kind and name (any case), in the same group (or board-wide). */
+async function sameColumn(boardId, kind, title, groupId) {
+  return (await db.query(
+    `SELECT * FROM board_columns
+      WHERE board_id = $1 AND kind = $2 AND LOWER(TRIM(title)) = LOWER(TRIM($3)) AND archived_at IS NULL
+        AND system_key IS NULL AND group_id IS NOT DISTINCT FROM $4::int
+      ORDER BY id LIMIT 1`,
+    [boardId, kind, title, groupId]
+  )).rows[0];
+}
+
+async function insertColumn(req, board, systemKey, kind, title, groupId) {
+  {
     const after = int(req.body.after);
     const max = (await db.query('SELECT COALESCE(MAX(sort_order), 0) AS n FROM board_columns WHERE board_id = $1', [board.id])).rows[0].n;
     let position = max + 1;
@@ -594,21 +649,9 @@ router.post('/:id(\\d+)/columns', authenticate, withActor, boardParam('manage'),
       }
     }
     let col;
-    if (req.body.system_key) {
-      if (!SYSTEM_COLUMNS[req.body.system_key]) return res.status(400).json({ error: 'Unknown built-in column' });
-      col = await addSystemColumn(db, board.id, req.body.system_key, position, req.actor.id);
+    if (systemKey) {
+      col = await addSystemColumn(db, board.id, systemKey, position, req.actor.id);
     } else {
-      const kind = req.body.kind;
-      if (!KINDS[kind] || KINDS[kind].system) return res.status(400).json({ error: 'Pick a column type' });
-      const title = sanitizeText(req.body.title, 120) || KINDS[kind].label;
-      // A column added from one group's header belongs to that group only.
-      let groupId = int(req.body.group_id) || null;
-      if (groupId) {
-        const ok = isMine(board)
-          ? await db.query('SELECT 1 FROM todo_lists WHERE id = $1 AND owner_id = $2', [groupId, req.actor.id])
-          : await db.query('SELECT 1 FROM todo_sections WHERE id = $1 AND board_id = $2', [groupId, board.id]);
-        if (!ok.rows.length) return res.status(400).json({ error: 'That group is not on this board' });
-      }
       col = (await db.query(
         `INSERT INTO board_columns (board_id, kind, title, width, sort_order, settings, created_by, group_id)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING *`,
@@ -621,16 +664,9 @@ router.post('/:id(\\d+)/columns', authenticate, withActor, boardParam('manage'),
         ]);
       }
     }
-    const isStatus = col.kind === 'status';
-    const labels = isStatus
-      ? (await db.query('SELECT * FROM status_labels WHERE column_id = $1 AND archived_at IS NULL ORDER BY sort_order', [col.id])).rows
-      : [];
-    changed(board, 'columns');
-    res.status(201).json({ column: { ...col, labels: labels.length ? labels : undefined } });
-  } catch (err) {
-    next(err);
+    return col;
   }
-});
+}
 
 router.patch('/:id(\\d+)/columns/:cid(\\d+)', authenticate, withActor, boardParam('manage'), async (req, res, next) => {
   try {
@@ -638,6 +674,11 @@ router.patch('/:id(\\d+)/columns/:cid(\\d+)', authenticate, withActor, boardPara
     if (!col) return;
     const title = req.body.title !== undefined ? sanitizeText(req.body.title, 120) : col.title;
     if (!title) return res.status(400).json({ error: 'Name the column' });
+    // Renaming onto another live column of the same kind and group would make a duplicate.
+    if (!col.system_key && title.trim().toLowerCase() !== String(col.title || '').trim().toLowerCase()) {
+      const twin = await sameColumn(req.board.id, col.kind, title, col.group_id || null);
+      if (twin && twin.id !== col.id) return res.status(409).json({ error: `There is already a "${twin.title}" column` });
+    }
     const settings = req.body.settings !== undefined
       ? { ...(col.settings || {}), ...cleanSettings(col.kind, req.body.settings) }
       : col.settings;
