@@ -3,9 +3,24 @@ const assert = require('node:assert');
 const { PUSH_TYPES, shouldPush } = require('./pushPolicy');
 
 test('reminders, deadlines, assignments, comments and reviews buzz the phone', () => {
-  for (const type of ['todo_reminder', 'todo_deadline', 'todo_assigned', 'todo_comment', 'todo_reply', 'todo_mention', 'mention', 'step_review', 'approval_request', 'todo_nudge', 'automation']) {
+  for (const type of ['todo_reminder', 'todo_deadline', 'todo_assigned', 'todo_mention', 'mention', 'step_review', 'approval_request', 'todo_nudge', 'automation']) {
     assert.equal(shouldPush(type), true, type);
   }
+});
+
+test('comments and replies stay in the bell, not the phone', () => {
+  assert.equal(shouldPush('todo_comment'), false);
+  assert.equal(shouldPush('todo_reply'), false);
+});
+
+test('only reminders and deadlines are important, and get a marked title', () => {
+  const { isImportant, markTitle } = require('./pushPolicy');
+  assert.equal(isImportant('todo_reminder'), true);
+  assert.equal(isImportant('todo_deadline'), true);
+  assert.equal(isImportant('todo_assigned'), false);
+  assert.match(markTitle('todo_deadline', 'Today is your deadline'), /^\uD83D\uDEA8 Today/);
+  assert.equal(markTitle('todo_assigned', 'New task'), 'New task');
+  assert.equal(markTitle('todo_reminder', '\u23F0 x'), '\u23F0 x');
 });
 
 test('noise stays inside the app', () => {
