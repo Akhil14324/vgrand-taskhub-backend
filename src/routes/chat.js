@@ -349,6 +349,22 @@ router.post('/conversations', authenticate, async (req, res, next) => {
 });
 
 // GET /api/chat/conversations/:id/messages â€” paginated message history
+// GET /api/chat/conversations/:id — one conversation (name, people, read marks) for a participant. The list
+// leaves out chats the person hid, but opening one from a link or a notification still needs its details.
+router.get('/conversations/:id(\\d+)', authenticate, async (req, res, next) => {
+  try {
+    const id = parseInt(req.params.id, 10);
+    if (!(await isParticipant(id, req.user.id))) {
+      return res.status(403).json({ error: 'You are not a participant in this conversation' });
+    }
+    const conversation = await buildConversationPreview(id, req.user.id, req.user.role);
+    if (!conversation) return res.status(404).json({ error: 'Conversation not found' });
+    res.json({ conversation });
+  } catch (err) {
+    next(err);
+  }
+});
+
 router.get('/conversations/:id/messages', authenticate, async (req, res, next) => {
   try {
     const { id } = req.params;
