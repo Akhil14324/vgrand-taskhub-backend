@@ -18,7 +18,7 @@ const {
 const {
   MAX_DEPTH, isAssignable, businessMemberIds, clearWarnings, reviewersFor,
 } = require('../services/todoGovernance');
-const { boardFor, defaultBoardFor } = require('../services/boards');
+const { boardFor, defaultBoardFor, applyPropertyDefaults } = require('../services/boards');
 const {
   logEvent, setStatus, resolveOpenBlockers, assignTodo, releaseDependents,
 } = require('../services/todoTimeline');
@@ -477,6 +477,7 @@ async function createTodoCore(actor, body, { quiet = false } = {}) {
   if (placed) {
     await departments.save(actor, { id: todo.id, business_id: businessId, assignee_id: assigneeId }, { business_id: businessId, department_id: null }, placed);
   }
+  await applyPropertyDefaults(db, todo.id);
 
   if (delegate) {
     const urgent = parsePriority(body.priority) === 1 ? 'Urgent: ' : '';
@@ -955,6 +956,7 @@ router.post('/:id(\\d+)/move-to-business', authenticate, async (req, res, next) 
     // A business task is seen through the business, not through anybody's own lists.
     await db.query('UPDATE todo_members SET list_id = NULL, section_id = NULL WHERE todo_id = ANY($1::int[])', [all]);
     await ensureMember(existing.id, assigneeId, actor.id, { withDescendants: true });
+    await applyPropertyDefaults(db, all);
 
     await logEvent({
       todoId: existing.id, userId: actor.id, subjectId: assigneeId, kind: 'moved',
@@ -1006,6 +1008,13 @@ async function duplicateTree(actor, src, placement, parentId = src.parent_id) {
   );
   const children = await listTodos(actor.id, { actor, where: 't.parent_id = $5', params: [src.id], tail: 'ORDER BY t.id' });
   for (const child of children) await duplicateTree(actor, child, placement, id);
+  // The copy keeps what the original had in its properties; anything else starts at the default.
+  await db.query(
+    `INSERT INTO item_values (todo_id, column_id, value, updated_by)
+     SELECT $1, column_id, value, $3 FROM item_values WHERE todo_id = $2 ON CONFLICT (todo_id, column_id) DO NOTHING`,
+    [id, src.id, actor.id]
+  );
+  await applyPropertyDefaults(db, id);
   return id;
 }
 
