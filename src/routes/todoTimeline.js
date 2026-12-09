@@ -10,7 +10,7 @@ const { buildSegments } = require('../utils/segments');
 const { todayInAppZone } = require('../utils/recurrence');
 const { isAssignable } = require('../services/todoGovernance');
 const { descendantIds } = require('../services/todoQueries');
-const { setTodoStatus, assignTodoTo, addBlocker, resolveBlocker } = require('../services/todoTimelineWrites');
+const { setTodoStatus, assignTodoTo, setOwners, addBlocker, resolveBlocker } = require('../services/todoTimelineWrites');
 const {
   BLOCKER_KINDS,
   BLOCKER_LABELS,
@@ -193,6 +193,18 @@ router.post('/:id(\\d+)/assign', authenticate, async (req, res, next) => {
   }
 });
 
+// PUT /api/todos/:id/owners — { user_ids }: the whole list of owners (the accountable one stays accountable)
+router.put('/:id(\\d+)/owners', authenticate, async (req, res, next) => {
+  try {
+    const todo = await openTodoFor(req, res);
+    if (!todo) return;
+    const out = await setOwners(req.actor, todo, req.body || {});
+    res.status(out.status).json(out.body);
+  } catch (err) {
+    next(err);
+  }
+});
+
 // POST /api/todos/:id/decline — { reason, transfer_to? } "This was not on my plate."
 // Without transfer_to the task goes back to the person who gave it to me and a reason is needed; with it, it goes to
 // that person instead. Either way the task is no longer mine (a personal one leaves my list) and the person who gave
@@ -212,7 +224,8 @@ router.post('/:id(\\d+)/decline', authenticate, async (req, res, next) => {
     if (targetId === actor.id) return res.status(400).json({ error: 'Choose someone else' });
     const target = (await db.query(`SELECT id, name FROM users WHERE id = $1 AND status != 'inactive'`, [targetId])).rows[0];
     if (!target) return res.status(400).json({ error: transferTo ? 'Person not found' : 'The person who gave it to you is no longer here. Transfer it to someone instead.' });
-    if (todo.business_id && !(await isAssignable(targetId, todo.business_id))) {
+    // Handing it back to whoever gave it is always possible; passing it on follows the branch rule.
+    if (todo.business_id && !(await isAssignable(targetId, todo.business_id, transferTo ? { actorId: req.user.id, todoId: todo.id } : null))) {
       return res.status(400).json({ error: 'That person is not part of this business' });
     }
     const giver = giverId ? (await db.query('SELECT id, name FROM users WHERE id = $1', [giverId])).rows[0] : null;

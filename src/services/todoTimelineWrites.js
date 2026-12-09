@@ -6,7 +6,7 @@ const db = require('../db');
 const { sanitizeText } = require('../middleware/sanitize');
 const { notify } = require('../utils/notify');
 const { resolveMentions } = require('../utils/mentions');
-const { getTodoFor, memberIds } = require('./todoQueries');
+const { getTodoFor, memberIds, descendantIds } = require('./todoQueries');
 const { isAssignable } = require('./todoGovernance');
 const { announce } = require('./realtime');
 const {
@@ -48,7 +48,7 @@ async function resolveTags(raw, note, actor) {
 
 const real = {
   db, notify, getTodoFor, memberIds, setStatus, logEvent, assignTodo, notifyMembers, restoreAfterBlockers,
-  announce, isAssignable, resolveTags,
+  announce, isAssignable, resolveTags, descendantIds,
 };
 
 /**
@@ -98,11 +98,110 @@ async function assignTodoTo(actor, todo, input, d = real) {
     ? (await d.db.query(`SELECT id FROM users WHERE id = $1 AND status != 'inactive'`, [userId])).rows[0]
     : null;
   if (!target) return { status: 404, body: { error: 'Person not found' } };
+  if (todo.business_id && todo.site_id && (await d.isAssignable(userId, todo.business_id))
+      && !(await d.isAssignable(userId, todo.business_id, { actorId: actor.id, todoId: todo.id }))) {
+    return { status: 403, body: { error: 'That person is in another branch. A manager of this task can give it to them.' } };
+  }
   if (todo.business_id && !(await d.isAssignable(userId, todo.business_id))) {
     return { status: 400, body: { error: 'That person is not part of this business' } };
   }
 
   await d.assignTodo({ id: todo.id, title: todo.title }, userId, actor);
+  await d.announce(todo.id, 'assigned');
+  return { status: 200, body: { todo: await d.getTodoFor(todo.id, actor.id, actor) } };
+}
+
+/**
+ * Owners of a personal to-do are the people on it (todo_members). The whole list is applied: new people are added
+ * (with its sub-tasks) and told, people left out are taken off. The creator cannot be taken off; only the creator may
+ * remove someone else. One handed to somebody goes back to the creator when that somebody is removed.
+ */
+async function setPersonalOwners(actor, todo, wanted, d) {
+  const current = (todo.owners || []).map((o) => o.id);
+  const adds = wanted.filter((id) => !current.includes(id));
+  const removes = current.filter((id) => !wanted.includes(id));
+  for (const id of adds) {
+    const person = (await d.db.query(`SELECT id FROM users WHERE id = $1 AND status != 'inactive'`, [id])).rows[0];
+    if (!person) return { status: 404, body: { error: 'Person not found' } };
+  }
+  for (const id of removes) {
+    if (id === todo.created_by) return { status: 400, body: { error: 'The creator cannot be removed' } };
+    if (todo.created_by !== actor.id && id !== actor.id) return { status: 403, body: { error: 'Only the creator can remove people' } };
+  }
+  const tree = [todo.id, ...(await d.descendantIds(todo.id))];
+  if (adds.length) {
+    await d.db.query(
+      `INSERT INTO todo_members (todo_id, user_id, list_id, added_by)
+       SELECT t, u, NULL::int, $3::int FROM unnest($1::int[]) AS t, unnest($2::int[]) AS u ON CONFLICT DO NOTHING`,
+      [tree, adds, actor.id]
+    );
+    const names = (await d.db.query('SELECT id, name FROM users WHERE id = ANY($1::int[])', [adds])).rows;
+    for (const id of adds) {
+      await d.logEvent({ todoId: todo.id, userId: actor.id, subjectId: todo.assignee_id, kind: 'shared', to: names.find((n) => n.id === id)?.name || null, meta: { user_id: id } });
+    }
+    await d.notify(adds.filter((id) => id !== actor.id), { type: 'todo_shared', title: `${actor.name} added a to-do for you`, body: todo.title, data: { todoId: todo.id } });
+  }
+  if (removes.length) {
+    await d.db.query('DELETE FROM todo_members WHERE user_id = ANY($2::int[]) AND todo_id = ANY($1::int[])', [tree, removes]);
+    if (removes.includes(todo.assignee_id)) await d.assignTodo({ id: todo.id, title: todo.title }, todo.created_by, actor);
+  }
+  await d.announce(todo.id, 'assigned');
+  return { status: 200, body: { todo: await d.getTodoFor(todo.id, actor.id, actor) } };
+}
+
+/**
+ * PUT /api/todos/:id/owners — input is { user_ids: [...] }, the WHOLE list of owners wanted (so a repeated or reordered
+ * request ends in the same place). The accountable person (assignee_id) stays accountable while they are in the list;
+ * otherwise the first one in the list takes over (the usual assignment, with its notice). Everyone else listed
+ * co-owns it (a flagged todo_members row) and is told. An empty list opens the task to the business again.
+ * "Assigned by" is never touched: a co-owner is not an assignment event.
+ */
+async function setOwners(actor, todo, input, d = real) {
+  if (!todo.permissions.can_assign) return { status: 403, body: { error: 'You cannot give this to someone else' } };
+  const wanted = [...new Set((Array.isArray(input.user_ids) ? input.user_ids : []).map((x) => parseInt(x, 10)).filter(Boolean))];
+  if (wanted.length > 25) return { status: 400, body: { error: 'That is too many owners' } };
+  if (!todo.business_id) return setPersonalOwners(actor, todo, wanted, d);
+
+  const current = new Set((todo.owners || []).map((o) => o.id));
+  for (const id of wanted) {
+    if (current.has(id)) continue; // already an owner: no new check, so a removal never fails because of someone else
+    const person = (await d.db.query(`SELECT id FROM users WHERE id = $1 AND status != 'inactive'`, [id])).rows[0];
+    if (!person) return { status: 404, body: { error: 'Person not found' } };
+    if (!(await d.isAssignable(id, todo.business_id))) return { status: 400, body: { error: 'That person is not part of this business' } };
+    if (todo.site_id && !(await d.isAssignable(id, todo.business_id, { actorId: actor.id, todoId: todo.id }))) {
+      return { status: 403, body: { error: 'That person is in another branch. A manager of this task can give it to them.' } };
+    }
+  }
+
+  const evt = { todoId: todo.id, userId: actor.id, subjectId: todo.assignee_id, meta: { owners: true } };
+  const primary = wanted.includes(todo.assignee_id) ? todo.assignee_id : wanted[0] || null;
+  if (primary !== todo.assignee_id) {
+    if (!primary) {
+      if (todo.needs_review && todo.assignee_id === actor.id) {
+        return { status: 403, body: { error: 'This task was given to you. Submit it for review, decline it or hand it to someone else.', code: 'review_required' } };
+      }
+      await d.db.query('UPDATE todos SET assignee_id = NULL, assigned_at = NULL, started_at = NULL WHERE id = $1', [todo.id]);
+      await d.logEvent({ ...evt, kind: 'assigned', from: todo.assignee_name, to: null, note: 'Open to the business' });
+    } else {
+      await d.assignTodo({ id: todo.id, title: todo.title }, primary, actor);
+    }
+  }
+
+  const co = wanted.filter((id) => id !== primary);
+  const tree = [todo.id, ...(await d.descendantIds(todo.id))];
+  await d.db.query('UPDATE todo_members SET is_owner = FALSE WHERE todo_id = $1 AND is_owner AND user_id <> ALL($2::int[])', [todo.id, co]);
+  if (co.length) {
+    await d.db.query(
+      `INSERT INTO todo_members (todo_id, user_id, list_id, added_by)
+       SELECT t, u, NULL::int, $3::int FROM unnest($1::int[]) AS t, unnest($2::int[]) AS u ON CONFLICT DO NOTHING`,
+      [tree, co, actor.id]
+    );
+    await d.db.query('UPDATE todo_members SET is_owner = TRUE WHERE todo_id = $1 AND user_id = ANY($2::int[])', [todo.id, co]);
+  }
+  const added = co.filter((id) => !current.has(id) && id !== actor.id);
+  if (added.length) {
+    await d.notify(added, { type: 'todo_assigned', title: `${actor.name} made you an owner of a task`, body: todo.title, data: { todoId: todo.id } });
+  }
   await d.announce(todo.id, 'assigned');
   return { status: 200, body: { todo: await d.getTodoFor(todo.id, actor.id, actor) } };
 }
@@ -255,4 +354,4 @@ async function resolveBlocker(actor, blockerId, input, d = real) {
   return { status: 200, body: { todo: await d.getTodoFor(blocker.todo_id, actor.id, actor) } };
 }
 
-module.exports = { setTodoStatus, assignTodoTo, addBlocker, resolveBlocker, refuseUnlessWorkable, resolveTags };
+module.exports = { setTodoStatus, assignTodoTo, setOwners, addBlocker, resolveBlocker, refuseUnlessWorkable, resolveTags };

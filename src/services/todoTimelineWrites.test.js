@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert');
-const { setTodoStatus, assignTodoTo, addBlocker, resolveBlocker } = require('./todoTimelineWrites');
+const { setTodoStatus, assignTodoTo, setOwners, addBlocker, resolveBlocker } = require('./todoTimelineWrites');
 
 const actor = { id: 5, name: 'Asha' };
 const todo = (extra = {}) => ({
@@ -30,6 +30,7 @@ function fakes({ rows = {}, moved = { changed: true, from: 'todo' }, fresh = { i
     announce: async (...a) => { calls.push(['announce', ...a]); },
     isAssignable: async () => assignable,
     resolveTags: async () => tags,
+    descendantIds: async () => [],
   };
   return { calls, d };
 }
@@ -152,4 +153,49 @@ test('resolve blocker: clears it, logs it, restores the status, tells members on
   const no = fakes({ rows: { 'SELECT b.id': [blocker] }, fresh: { id: 40, permissions: { can_edit: true } }, restored: false });
   await resolveBlocker(actor, 7, {}, no.d);
   assert.ok(!names(no.calls).includes('notifyMembers'));
+});
+
+const PEOPLE = { 'SELECT id FROM users': [{ id: 1 }] };
+const bizTodo = (extra = {}) => todo({ business_id: 3, assignee_id: 5, owners: [{ id: 5 }], ...extra });
+
+test('owners: needs can_assign and a business task, and checks each new person', async () => {
+  const { d } = fakes({ rows: PEOPLE });
+  assert.strictEqual((await setOwners(actor, bizTodo({ permissions: {} }), { user_ids: [6] }, d)).status, 403);
+  assert.strictEqual((await setOwners(actor, bizTodo(), { user_ids: [6] }, fakes({ assignable: false, rows: PEOPLE }).d)).status, 400);
+});
+
+test('owners: the accountable person stays, the others co-own, duplicates collapse, new people are told once', async () => {
+  const { calls, d } = fakes({ rows: PEOPLE });
+  const out = await setOwners(actor, bizTodo({ assignee_id: 7, owners: [{ id: 7 }] }), { user_ids: [7, '8', 8, 9] }, d);
+  assert.strictEqual(out.status, 200);
+  assert.ok(!names(calls).includes('assignTodo'));
+  const flag = calls.find((c) => c[0] === 'query' && c[1].startsWith('UPDATE todo_members SET is_owner = TRUE'));
+  assert.deepStrictEqual(flag[2], [40, [8, 9]]);
+  assert.deepStrictEqual(calls.find((c) => c[0] === 'notify')[1], [8, 9]);
+  assert.ok(!calls.some((c) => c[0] === 'logEvent'), 'a co-owner is not an assignment (Assigned by stays)');
+});
+
+test('owners: removing the accountable person hands over to the first one left; nobody left opens it up', async () => {
+  const a = fakes({ rows: PEOPLE });
+  await setOwners(actor, bizTodo({ assignee_id: 7, owners: [{ id: 7 }, { id: 8 }] }), { user_ids: [8] }, a.d);
+  assert.deepStrictEqual(a.calls.find((c) => c[0] === 'assignTodo').slice(1, 3), [{ id: 40, title: 'Pay rent' }, 8]);
+  const b = fakes({ rows: PEOPLE });
+  await setOwners(actor, bizTodo({ assignee_id: 7, owners: [{ id: 7 }], assignee_name: 'Ravi' }), { user_ids: [] }, b.d);
+  assert.ok(b.calls.some((c) => c[0] === 'query' && c[1].startsWith('UPDATE todos SET assignee_id = NULL')));
+  assert.strictEqual(b.calls.find((c) => c[0] === 'logEvent')[1].note, 'Open to the business');
+});
+
+test('owners (personal): people are added and told, left-out people are taken off, the creator stays', async () => {
+  const a = fakes({ rows: PEOPLE });
+  const t = todo({ owners: [{ id: 5 }, { id: 6 }] });
+  const out = await setOwners(actor, t, { user_ids: [5, 8] }, a.d);
+  assert.strictEqual(out.status, 200);
+  assert.ok(a.calls.some((c) => c[0] === 'query' && c[1].startsWith('INSERT INTO todo_members')));
+  assert.ok(a.calls.some((c) => c[0] === 'query' && c[1].startsWith('DELETE FROM todo_members') && c[2][1][0] === 6));
+  assert.deepStrictEqual(a.calls.find((c) => c[0] === 'notify')[1], [8]);
+  assert.strictEqual(a.calls.find((c) => c[0] === 'logEvent')[1].kind, 'shared');
+  const b = fakes({ rows: PEOPLE });
+  assert.strictEqual((await setOwners(actor, t, { user_ids: [6] }, b.d)).status, 400);
+  assert.strictEqual((await setOwners({ id: 6, name: 'Ravi' }, t, { user_ids: [6] }, b.d)).status, 400);
+  assert.strictEqual((await setOwners({ id: 6, name: 'Ravi' }, todo({ owners: [{ id: 5 }, { id: 6 }, { id: 7 }] }), { user_ids: [5, 6] }, b.d)).status, 403);
 });

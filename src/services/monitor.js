@@ -133,17 +133,19 @@ const OPEN_FIELDS = `
   ((t.due_date + COALESCE(t.due_time, TIME '23:59')) AT TIME ZONE '${String(APP_TIMEZONE).replace(/'/g, "''")}') AS due_at,
   ((t.deadline_date + COALESCE(t.deadline_time, TIME '23:59')) AT TIME ZONE '${String(APP_TIMEZONE).replace(/'/g, "''")}') AS deadline_at`;
 
-/** Open work of these people (main to-dos they are accountable for), grouped with colour counts. */
+/** Open work of these people (main to-dos they own: accountable for, or co-owning), grouped with colour counts. */
 async function openStats(userIds, now = Date.now()) {
   const result = await db.query(
-    `SELECT ${OPEN_FIELDS} FROM todos t
-     WHERE t.is_done = FALSE AND t.parent_id IS NULL AND t.assignee_id = ANY($1::int[])`,
+    `SELECT ${OPEN_FIELDS}, ow.user_id AS owner_id FROM todos t
+     JOIN LATERAL (SELECT t.assignee_id AS user_id
+                   UNION SELECT m.user_id FROM todo_members m WHERE m.todo_id = t.id AND m.is_owner) ow ON ow.user_id = ANY($1::int[])
+     WHERE t.is_done = FALSE AND t.parent_id IS NULL`,
     [userIds]
   );
   const byUser = new Map(userIds.map((id) => [id, { open: 0, overdue: 0, blocked: 0, in_progress: 0, health: { green: 0, orange: 0, red: 0, none: 0 } }]));
   const today = new Date(now).toISOString().slice(0, 10);
   for (const row of result.rows) {
-    const s = byUser.get(row.assignee_id);
+    const s = byUser.get(row.owner_id); // a co-owner's open work counts for them too
     if (!s) continue;
     s.open += 1;
     if (row.status === 'blocked') s.blocked += 1;

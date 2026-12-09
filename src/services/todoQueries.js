@@ -17,6 +17,15 @@ const TODO_SELECT = `
          t.parent_id, t.labels, t.deadline_date, to_char(t.deadline_time, 'HH24:MI') AS deadline_time, t.duration_minutes, t.reminder_offsets,
          t.remind_date, to_char(t.remind_time, 'HH24:MI') AS remind_time, t.remind_repeat, t.business_section_id,
          t.sprint_id, t.story_points, t.item_type, t.epic_id, t.release_id, t.board_id, t.start_date,
+         t.site_id, t.team_id, t.project_id, hd.department_id,
+         (SELECT st.name FROM sites st WHERE st.id = t.site_id) AS site_name,
+         (SELECT dn.name FROM departments dn WHERE dn.id = hd.department_id) AS department_name,
+         (SELECT tn.name FROM teams tn WHERE tn.id = t.team_id) AS team_name,
+         (SELECT pn.name FROM projects pn WHERE pn.id = t.project_id) AS project_name,
+         CASE WHEN t.business_id IS NOT NULL THEN hierarchy_level($1, t.site_id, hd.department_id, t.team_id) END AS _my_scope_level,
+         CASE WHEN t.business_id IS NOT NULL THEN hierarchy_level(t.created_by, t.site_id, hd.department_id, t.team_id) END AS _creator_scope_level,
+         CASE WHEN t.business_id IS NOT NULL THEN hierarchy_level(t.assignee_id, t.site_id, hd.department_id, t.team_id) END AS _assignee_scope_level,
+         CASE WHEN t.business_id IS NOT NULL THEN hierarchy_level(t.submitted_by, t.site_id, hd.department_id, t.team_id) END AS _submitter_scope_level,
          (SELECT sp.name FROM sprints sp WHERE sp.id = t.sprint_id) AS sprint_name,
          (SELECT ep.name FROM epics ep WHERE ep.id = t.epic_id) AS epic_name,
          (SELECT re.name FROM releases re WHERE re.id = t.release_id) AS release_name,
@@ -53,7 +62,8 @@ const TODO_SELECT = `
           ORDER BY lr.id DESC LIMIT 1) AS last_review,
          (SELECT COUNT(*)::int FROM todo_blockers bl WHERE bl.todo_id = t.id AND bl.resolved_at IS NULL) AS open_blocker_count,
          (SELECT json_agg(json_build_object('id', dp.id, 'title', dp.title, 'due_date', dp.due_date, 'is_done', dp.is_done) ORDER BY dp.id)
-          FROM todo_dependencies td JOIN todos dp ON dp.id = td.depends_on_id WHERE td.todo_id = t.id) AS depends_on,
+          FROM todo_dependencies td JOIN todos dp ON dp.id = td.depends_on_id
+          WHERE td.todo_id = t.id AND hierarchy_can_see($1, dp.business_id, dp.site_id, dp.project_id)) AS depends_on,
          (SELECT json_agg(json_build_object('id', wb.id, 'name', COALESCE(wu.name, wb.blocked_by_name), 'user_id', wb.blocked_by_user_id, 'note', wb.note) ORDER BY wb.id)
           FROM todo_blockers wb LEFT JOIN users wu ON wu.id = wb.blocked_by_user_id
           WHERE wb.todo_id = t.id AND wb.resolved_at IS NULL AND wb.kind IN ('dependency', 'waiting_on') AND wb.blocked_by_todo_id IS NULL
@@ -68,10 +78,28 @@ const TODO_SELECT = `
                                             'profile_picture', u.profile_picture) ORDER BY m2.added_at)
           FROM todo_members m2 JOIN users u ON u.id = m2.user_id
           WHERE m2.todo_id = t.id AND m2.watching IS NOT TRUE) AS members,
+         CASE WHEN t.business_id IS NULL THEN
+           -- A personal to-do: everyone on it; one handed to someone else lists them (and whoever joined), not the giver.
+           (SELECT json_agg(json_build_object('id', pu.id, 'name', pu.name, 'username', pu.username,
+                                              'profile_picture', pu.profile_picture)
+                            ORDER BY (pu.id IS NOT DISTINCT FROM t.assignee_id) DESC, pm.added_at, pu.id)
+            FROM todo_members pm JOIN users pu ON pu.id = pm.user_id
+            WHERE pm.todo_id = t.id AND pm.watching IS NOT TRUE
+              AND NOT (t.assignee_id IS NOT NULL AND t.assignee_id <> t.created_by AND pm.user_id = t.created_by))
+         ELSE
+         (SELECT json_agg(json_build_object('id', ou.id, 'name', ou.name, 'username', ou.username,
+                                            'profile_picture', ou.profile_picture) ORDER BY o.ord, o.at, ou.id)
+          FROM (SELECT t.assignee_id AS uid, 0 AS ord, NULL::timestamptz AS at WHERE t.assignee_id IS NOT NULL
+                UNION ALL
+                SELECT m3.user_id, 1, m3.added_at FROM todo_members m3
+                WHERE m3.todo_id = t.id AND m3.is_owner AND m3.user_id IS DISTINCT FROM t.assignee_id) o
+          JOIN users ou ON ou.id = o.uid) 
+         END AS owners,
          cu.role AS _creator_role, cu.org_level AS _creator_org_level, cub.designation AS _creator_designation,
          au.role AS _assignee_role, au.org_level AS _assignee_org_level, aub.designation AS _assignee_designation,
          su.role AS _submitter_role, su.org_level AS _submitter_org_level, sub.designation AS _submitter_designation
   FROM todos t
+  LEFT JOIN LATERAL (SELECT hierarchy_task_department(t.id) AS department_id WHERE t.business_id IS NOT NULL) hd ON true
   LEFT JOIN todo_members tm ON tm.todo_id = t.id AND tm.user_id = $1
   LEFT JOIN todo_board_order bo ON bo.todo_id = t.id AND bo.user_id = $1
   JOIN users cu ON cu.id = t.created_by
@@ -97,11 +125,13 @@ const TODO_SELECT = `
 
 /**
  * What the viewer ($1..$4) may see: what is on their own list, plus business to-dos of businesses
- * they belong to (leadership: every business). Proposals that were rejected stay visible only to the
+ * they belong to (leadership: every business). A task owned by a branch (migration 087) is for that branch (or one
+ * sharing its project), the business's managers and leadership. Proposals that were rejected stay visible only to the
  * people who manage that business, and to whoever raised them (they are on the to-do).
  */
 const VISIBLE = `(tm.user_id IS NOT NULL OR 0 = ANY($3::int[]) OR (t.business_id IS NOT NULL
     AND ($2::boolean OR t.business_id = ANY($3::int[]))
+    AND (t.site_id IS NULL OR $2::boolean OR t.business_id = ANY($4::int[]) OR hierarchy_sees_task($1, t.site_id, t.project_id))
     AND (t.review_state <> 'rejected' OR $2::boolean OR t.business_id = ANY($4::int[]))))`;
 
 /**
