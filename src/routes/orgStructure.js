@@ -44,7 +44,7 @@ router.get('/tree', authenticate, withActor, async (req, res, next) => {
     const actor = req.actor;
     const [group, businesses, sites, siteMembers] = await Promise.all([
       db.query('SELECT id, name, logo_url, timezone, working_days, working_hours, week_start, date_format FROM org_groups ORDER BY id LIMIT 1'),
-      db.query('SELECT id, name, type, color, sector, logo_url, sort_order FROM businesses ORDER BY sort_order, id'),
+      db.query('SELECT id, name, type, color, sector, logo_url, sort_order FROM businesses WHERE archived_at IS NULL ORDER BY sort_order, id'),
       db.query('SELECT id, business_id, name, kind, status, address, sort_order FROM sites WHERE archived_at IS NULL ORDER BY sort_order, id'),
       db.query(
         `SELECT sm.site_id, sm.user_id, sm.designation, u.name

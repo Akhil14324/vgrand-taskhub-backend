@@ -99,7 +99,7 @@ const TODO_SELECT = `
          au.role AS _assignee_role, au.org_level AS _assignee_org_level, aub.designation AS _assignee_designation,
          su.role AS _submitter_role, su.org_level AS _submitter_org_level, sub.designation AS _submitter_designation
   FROM todos t
-  LEFT JOIN LATERAL (SELECT hierarchy_task_department(t.id) AS department_id WHERE t.business_id IS NOT NULL) hd ON true
+  LEFT JOIN LATERAL (SELECT hierarchy_task_department(t.id) AS department_id) hd ON true
   LEFT JOIN todo_members tm ON tm.todo_id = t.id AND tm.user_id = $1
   LEFT JOIN todo_board_order bo ON bo.todo_id = t.id AND bo.user_id = $1
   JOIN users cu ON cu.id = t.created_by

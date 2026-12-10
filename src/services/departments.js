@@ -36,7 +36,7 @@ async function ensureDefaults() {
 }
 
 async function allDepartments() {
-  return new Map((await db.query('SELECT id, business_id, name, sort_order, archived_at FROM departments')).rows.map((d) => [d.id, d]));
+  return new Map((await db.query('SELECT id, business_id, site_id, name, sort_order, archived_at FROM departments')).rows.map((d) => [d.id, d]));
 }
 
 async function managedIds(userId) {
@@ -48,7 +48,11 @@ async function structure(actor) {
   await ensureDefaults();
   const [businesses, departments, members] = await Promise.all([
     db.query('SELECT id, name, color FROM businesses ORDER BY sort_order, name'),
-    db.query('SELECT id, business_id, name, sort_order FROM departments WHERE archived_at IS NULL ORDER BY sort_order, name'),
+    db.query(
+      `SELECT d.id, d.business_id, d.site_id, s.name AS site_name, d.parent_id, d.name, d.sort_order
+       FROM departments d LEFT JOIN sites s ON s.id = d.site_id
+       WHERE d.archived_at IS NULL AND s.archived_at IS NULL ORDER BY s.name NULLS FIRST, d.sort_order, d.name`
+    ),
     db.query(
       `SELECT m.department_id, m.user_id, m.is_manager, u.name FROM department_members m JOIN users u ON u.id = m.user_id
        WHERE u.status <> 'inactive' ORDER BY m.is_manager DESC, u.name`
@@ -104,6 +108,8 @@ function shapeTask(actor, todo, row, departments, managed, myDepartmentBusinesse
     done_at: todo.done_at,
     assignee_id: todo.assignee_id,
     assignee_name: todo.assignee_name,
+    owners: todo.owners || [],
+    site_id: todo.site_id,
     personal: !todo.business_id,
     business_id: at.business_id,
     department_id: at.department_id,
@@ -144,6 +150,7 @@ async function classificationOf(actor, todoId) {
   return {
     todo_id: todo.id,
     personal: !todo.business_id,
+    site_id: todo.site_id,
     business_id: at.business_id,
     department_id: at.department_id,
     confirmed: own.confirmed,
@@ -166,6 +173,9 @@ function checkPlacement(actor, todo, departments, { business_id: wantedBusiness,
   if (todo.business_id) {
     if ((asked && asked !== todo.business_id) || (department && department.business_id !== todo.business_id)) {
       return { status: 400, error: 'A business task stays in its own business. Pick one of that business\'s departments.' };
+    }
+    if (department?.site_id && department.site_id !== todo.site_id) {
+      return { status: 400, error: 'That department belongs to a branch. Transfer the task to the branch first.' };
     }
     return { businessId: null, departmentId };
   }
@@ -287,7 +297,7 @@ async function confirmedExamples(actor, departments) {
 /** The businesses a suggestion may use, with department members, for the rules and the AI. */
 function choices(shape, { labelOnly = false } = {}) {
   return shape.businesses.filter((b) => !labelOnly || b.can_label).map((b) => ({
-    id: b.id, name: b.name, departments: b.departments.map((d) => ({ id: d.id, name: d.name, member_ids: d.members.map((m) => m.id), people: d.members.map((m) => m.name) })),
+    id: b.id, name: b.name, departments: b.departments.map((d) => ({ id: d.id, name: d.name, site_id: d.site_id, member_ids: d.members.map((m) => m.id), people: d.members.map((m) => m.name) })),
   }));
 }
 
@@ -298,7 +308,9 @@ async function suggestFor(actor, tasks, { useAi = true } = {}) {
   const [examples, context] = await Promise.all([confirmedExamples(actor, departments), projectNames(tasks.map((t) => t.id).filter(Boolean), actor.id)]);
   const all = choices(shape);
   const forPersonal = choices(shape, { labelOnly: true });
-  const optionsFor = (t) => (t.business_id ? all.filter((b) => b.id === t.business_id) : forPersonal);
+  // A branch's departments are only for that branch's tasks.
+  const forBranch = (list, siteId) => list.map((b) => ({ ...b, departments: b.departments.filter((d) => !d.site_id || d.site_id === siteId) }));
+  const optionsFor = (t) => forBranch(t.business_id ? all.filter((b) => b.id === t.business_id) : forPersonal, t.site_id);
   const byRules = (t) => rules.suggestByRules({ ...t, project: context.get(t.id) || t.project }, optionsFor(t), examples);
   const out = new Map();
   let aiError = null;
@@ -312,7 +324,7 @@ async function suggestFor(actor, tasks, { useAi = true } = {}) {
         const result = await chatJSON({
           system: PROMPT,
           user: JSON.stringify({
-            businesses: all.filter((b) => ids.has(b.id)).map((b) => ({ id: b.id, name: b.name, departments: b.departments.map((d) => ({ id: d.id, name: d.name, people: d.people.length ? d.people : undefined })) })),
+            businesses: forBranch(all, null).filter((b) => ids.has(b.id)).map((b) => ({ id: b.id, name: b.name, departments: b.departments.map((d) => ({ id: d.id, name: d.name, people: d.people.length ? d.people : undefined })) })),
             confirmed_examples: examples.filter((e) => ids.has(e.business_id)).slice(0, 40),
             tasks: batch.map((t) => taskFacts(t, context)),
           }),

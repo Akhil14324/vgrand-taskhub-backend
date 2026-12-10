@@ -22,7 +22,7 @@ const { needsReviewSql } = require('./reviewRule');
 
 const MAX_ROWS = 5000;
 const SLOW_MAX = 500; // rows through createTodoCore (My to-dos board, proposals)
-const NOT_FROM_SHEET = new Set(['dependency', 'sprint', 'points', 'item_type', 'approval', 'time_tracking', 'item_id', 'created', 'updated']);
+const NOT_FROM_SHEET = new Set(['dependency', 'sprint', 'points', 'item_type', 'approval', 'time_tracking', 'item_id', 'created', 'updated', 'department']);
 
 const WHAT = {
   numbers: 'is not a number', checkbox: 'is not yes or no', date: 'is not a date', timeline: 'is not a date range',

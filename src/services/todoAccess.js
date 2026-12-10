@@ -85,16 +85,19 @@ function personalPermissions(row) {
   };
 }
 
+/** The more senior of a business level and a scoped role over this task (branch, department, team; migration 087). */
+const scoped = (level, scope) => (scope ? Math.min(level, scope) : level);
+
 function businessPermissions(row, actor) {
   const bid = row.business_id;
-  const myLevel = actorLevelIn(actor, bid);
-  const creatorLevel = levelOf(row, 'creator');
-  const assigneeLevel = row.assignee_id ? levelOf(row, 'assignee') : null;
-  const submitterLevel = row.submitted_by ? levelOf(row, 'submitter') : null;
+  const myLevel = scoped(actorLevelIn(actor, bid), row._my_scope_level);
+  const creatorLevel = scoped(levelOf(row, 'creator'), row._creator_scope_level);
+  const assigneeLevel = row.assignee_id ? scoped(levelOf(row, 'assignee'), row._assignee_scope_level) : null;
+  const submitterLevel = row.submitted_by ? scoped(levelOf(row, 'submitter'), row._submitter_scope_level) : null;
   const isCreator = row.created_by === actor.id;
   const isAssignee = row.assignee_id === actor.id;
   const inBusiness = actor.memberships.has(Number(bid));
-  const manages = managesBusiness(actor, bid);
+  const manages = managesBusiness(actor, bid) || !!row._my_scope_level;
   const outranksCreator = myLevel < creatorLevel;
   const rejected = row.review_state === 'rejected';
 
@@ -167,9 +170,13 @@ function decorateTodo(row, actor) {
     permissions.can_approve = false;
     permissions.must_review = true;
   }
+  // Who may change the department (services/departments.js mayClassify; a department's manager is added by the client
+  // from the structure's i_manage, and the server checks every change either way).
+  permissions.can_classify = !!(permissions.can_edit
+    || (row.business_id != null && (actor.can?.('manage_businesses') || managesBusiness(actor, row.business_id))));
   todo.permissions = permissions;
   todo.rework_state = reworkState(row);
-  todo.my_level = row.business_id == null ? null : actorLevelIn(actor, row.business_id);
+  todo.my_level = row.business_id == null ? null : scoped(actorLevelIn(actor, row.business_id), row._my_scope_level);
   return todo;
 }
 

@@ -79,6 +79,7 @@ const KINDS = {
   assigned_by: { label: 'Assigned by', icon: 'person-add-outline', computed: true },
   finished_date: { label: 'Finished', icon: 'checkmark-done-outline', computed: true },
   priority: { label: 'Priority', icon: 'flag-outline', system: true },
+  department: { label: 'Department', icon: 'git-network-outline', system: true },
   dependency: { label: 'Dependency', icon: 'git-network-outline', system: true },
   time_tracking: { label: 'Time tracking', icon: 'stopwatch-outline', system: true },
   approval: { label: 'Approval', icon: 'shield-checkmark-outline', system: true },
@@ -98,6 +99,8 @@ const SYSTEM_COLUMNS = {
   deadline: { kind: 'date', title: 'Deadline', field: 'deadline_date', edit: 'put', width: 130 },
   timeline: { kind: 'timeline', title: 'Timeline', field: ['start_date', 'due_date'], edit: 'put', width: 180 },
   priority: { kind: 'priority', title: 'Priority', field: 'priority', edit: 'put', width: 120 },
+  // Business boards only; changed through PUT /departments/tasks/:todoId (services/departments.js).
+  department: { kind: 'department', title: 'Department', field: 'department_id', edit: 'department', width: 170 },
   estimate: { kind: 'numbers', title: 'Estimate', field: 'duration_minutes', edit: 'put', width: 110, settings: { unit: 'min' } },
   labels: { kind: 'tags', title: 'Labels', field: 'labels', edit: 'put', width: 160 },
   points: { kind: 'numbers', title: 'Story points', field: 'story_points', edit: 'workspace', width: 110 },

@@ -51,8 +51,9 @@ async function activeDepartment(req, res) {
   return row || null;
 }
 
-const nameTaken = async (businessId, name, except = 0) => !!(await db.query(
-  'SELECT 1 FROM departments WHERE business_id = $1 AND LOWER(name) = LOWER($2) AND archived_at IS NULL AND id <> $3', [businessId, name, except]
+// The same name may be used again in another branch: those are separate departments.
+const nameTaken = async (businessId, name, except = 0, siteId = null) => !!(await db.query(
+  'SELECT 1 FROM departments WHERE business_id = $1 AND LOWER(name) = LOWER($2) AND archived_at IS NULL AND id <> $3 AND site_id IS NOT DISTINCT FROM $4', [businessId, name, except, siteId]
 )).rows.length;
 
 router.get('/structure', route(async (req, res) => res.json(await departments.structure(req.actor))));
@@ -79,7 +80,7 @@ router.patch('/:id(\\d+)', adminOnly, route(async (req, res) => {
   const name = req.body.name === undefined ? found.name : sanitizeText(req.body.name, 80);
   if (!name) return res.status(400).json({ error: 'Name the department' });
   if (name.toLowerCase() === 'unclassified') return res.status(400).json({ error: 'Unclassified is kept for tasks without a department' });
-  if (await nameTaken(found.business_id, name, found.id)) return res.status(409).json({ error: 'That business already has a department with this name' });
+  if (await nameTaken(found.business_id, name, found.id, found.site_id)) return res.status(409).json({ error: 'That business already has a department with this name' });
   const order = Number.isInteger(req.body.sort_order) ? req.body.sort_order : found.sort_order;
   const row = (await db.query('UPDATE departments SET name = $2, sort_order = $3 WHERE id = $1 RETURNING id, business_id, name, sort_order', [found.id, name, order])).rows[0];
   res.json({ department: row });
@@ -90,7 +91,7 @@ router.delete('/:id(\\d+)', adminOnly, route(async (req, res) => {
   if (!found) return;
   const moveTo = int(req.query.move_to);
   if (moveTo) {
-    const ok = (await db.query('SELECT 1 FROM departments WHERE id = $1 AND business_id = $2 AND archived_at IS NULL AND id <> $3', [moveTo, found.business_id, found.id])).rows.length;
+    const ok = (await db.query('SELECT 1 FROM departments WHERE id = $1 AND business_id = $2 AND archived_at IS NULL AND id <> $3 AND (site_id IS NULL OR site_id IS NOT DISTINCT FROM $4)', [moveTo, found.business_id, found.id, found.site_id])).rows.length;
     if (!ok) return res.status(400).json({ error: 'Move the tasks to another department of the same business' });
   }
   // Every task that was in it gets a history entry; none of the tasks themselves change.
@@ -129,6 +130,7 @@ router.put('/:id(\\d+)/members', adminOnly, route(async (req, res) => {
   await db.query('DELETE FROM department_members WHERE department_id = $1', [found.id]);
   for (const [id, manager] of members) {
     await db.query('INSERT INTO department_members (department_id, user_id, is_manager) VALUES ($1, $2, $3)', [found.id, id, manager]);
+    if (found.site_id) await db.query('INSERT INTO site_members (site_id, user_id) VALUES ($1, $2) ON CONFLICT DO NOTHING', [found.site_id, id]);
   }
   res.json({ members: members.size });
 }));
