@@ -1,5 +1,6 @@
 const db = require('../db');
 const { sendPushToUsers } = require('./push');
+const { shouldPush } = require('./pushPolicy');
 const { publish } = require('./automation/bus');
 const { APP_TIMEZONE } = require('./recurrence');
 const { decide } = require('./notificationPrefs');
@@ -41,8 +42,9 @@ function emitToUsers(userIds, event, payload) {
  *
  * @param {number[]} userIds
  * @param {{ type: string, title: string, body: string, data?: object }} notification
- * @param {{ store?: boolean, push?: boolean, exclude?: number[] }} options
+ * @param {{ store?: boolean, push?: boolean | 'always', exclude?: number[] }} options
  *   store=false skips the notifications table (used for chat messages).
+ *   push=false never pushes; the default pushes only the types in utils/pushPolicy.js; 'always' pushes any type.
  */
 async function notify(userIds, { type, title, body, data = {} }, { store = true, push = true, exclude = [], eventKey = null } = {}) {
   const ids = uniqueIds(userIds, exclude);
@@ -87,7 +89,8 @@ async function notify(userIds, { type, title, body, data = {} }, { store = true,
         publish('notification', { userId: row.user_id, type: row.type, title: row.title || '', text: row.message || '' });
       }
     }
-    if (push && pushTo.length) {
+    // Only the useful types buzz a phone (see utils/pushPolicy.js); everything else stays in the app.
+    if (pushTo.length && (push === 'always' || (push !== false && shouldPush(type)))) {
       sendPushToUsers(pushTo, title, body, { type, ...data }).catch(() => {});
     }
     return true;

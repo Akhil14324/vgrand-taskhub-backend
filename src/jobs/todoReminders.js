@@ -1,5 +1,6 @@
 const db = require('../db');
 const { notify } = require('../utils/notify');
+const { todoActionLinks } = require('../utils/quickAction');
 const { APP_TIMEZONE, todayInAppZone, advance } = require('../utils/recurrence');
 
 // Hour (in APP_TIMEZONE) from which "today is your deadline" goes out.
@@ -26,7 +27,7 @@ async function sendTodoReminders() {
     );
     for (const todo of due.rows) {
       const members = await db.query('SELECT user_id FROM todo_members WHERE todo_id = $1 AND dumped_at IS NULL', [todo.id]);
-      await notify(members.rows.map((m) => m.user_id), {
+      await notifyWithActions(members.rows.map((m) => m.user_id), {
         type: 'todo_reminder',
         title: `Reminder · ${todo.at.replace(/^0/, '')}`,
         body: todo.title,
@@ -36,6 +37,7 @@ async function sendTodoReminders() {
 
     await sendEarlyReminders();
     await sendCustomReminders();
+    await sendSnoozedReminders();
     await sendDeadlineDayNotices();
   } catch (err) {
     console.error('[todo-reminders] failed:', err.message);
@@ -64,7 +66,7 @@ async function sendDeadlineDayNotices() {
     let recipients;
     if (todo.business_id && todo.assignee_id) recipients = [...new Set([todo.assignee_id, todo.created_by])];
     else recipients = (await db.query('SELECT user_id FROM todo_members WHERE todo_id = $1 AND dumped_at IS NULL', [todo.id])).rows.map((m) => m.user_id);
-    await notify(recipients, {
+    await notifyWithActions(recipients, {
       type: 'todo_deadline',
       title: 'Today is your deadline',
       body: todo.title,
@@ -98,7 +100,7 @@ async function sendCustomReminders() {
     );
     if (!claimed.rows.length || row.is_done) continue;
     const members = await db.query('SELECT user_id FROM todo_members WHERE todo_id = $1 AND dumped_at IS NULL', [row.id]);
-    await notify(members.rows.map((m) => m.user_id), {
+    await notifyWithActions(members.rows.map((m) => m.user_id), {
       type: 'todo_reminder',
       title: `Reminder · ${row.at.replace(/^0/, '')}`,
       body: row.title,
@@ -147,7 +149,7 @@ async function sendEarlyReminders() {
     );
     if (!claimed.rows.length) continue;
     const members = await db.query('SELECT user_id FROM todo_members WHERE todo_id = $1 AND dumped_at IS NULL', [row.id]);
-    await notify(members.rows.map((m) => m.user_id), {
+    await notifyWithActions(members.rows.map((m) => m.user_id), {
       type: 'todo_reminder',
       title: `In ${describeOffset(row.minutes)} · ${row.at.replace(/^0/, '')}`,
       body: row.title,
@@ -156,9 +158,44 @@ async function sendEarlyReminders() {
   }
 }
 
+/**
+ * Send a reminder or deadline notice, one notification per person so each carries that person's own Done and Snooze
+ * links (a link is for one to-do and one person). The to-do id comes from data.todoId.
+ */
+async function notifyWithActions(userIds, notification) {
+  const todoId = notification.data && notification.data.todoId;
+  for (const userId of [...new Set((userIds || []).map(Number).filter(Boolean))]) {
+    const data = todoId ? { ...notification.data, ...todoActionLinks(todoId, userId) } : notification.data;
+    await notify([userId], { ...notification, data });
+  }
+}
+
+/**
+ * Reminders that someone snoozed from the notification. The UPDATE is the claim, so only one server instance sends
+ * each one, and a to-do finished in the meantime stays quiet. Old rows are cleared after a week.
+ */
+async function sendSnoozedReminders() {
+  const due = await db.query(
+    `UPDATE reminder_snoozes SET sent_at = NOW()
+     WHERE sent_at IS NULL AND fire_at <= NOW()
+     RETURNING id, todo_id, user_id`
+  );
+  for (const row of due.rows) {
+    const todo = (await db.query('SELECT id, title, is_done FROM todos WHERE id = $1', [row.todo_id])).rows[0];
+    if (!todo || todo.is_done) continue;
+    await notifyWithActions([row.user_id], {
+      type: 'todo_reminder',
+      title: 'Reminder · snoozed',
+      body: todo.title,
+      data: { todoId: todo.id, kind: 'snoozed' },
+    });
+  }
+  await db.query("DELETE FROM reminder_snoozes WHERE sent_at < NOW() - INTERVAL '7 days'");
+}
+
 function scheduleTodoReminders() {
   setTimeout(sendTodoReminders, 10 * 1000);
   setInterval(sendTodoReminders, INTERVAL_MS);
 }
 
-module.exports = { scheduleTodoReminders, sendTodoReminders, sendDeadlineDayNotices, nextReminderDate };
+module.exports = { scheduleTodoReminders, sendTodoReminders, sendDeadlineDayNotices, sendSnoozedReminders, notifyWithActions, nextReminderDate };

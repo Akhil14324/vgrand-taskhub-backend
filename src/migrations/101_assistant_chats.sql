@@ -1,3 +1,4 @@
+-- Migration: 101_assistant_chats.sql (was 073 on its branch; renumbered after main's 072-099)
 -- AI Assistant: the conversation history. One row per chat, one per message, always owned by one person and only
 -- ever read back for that person. New tables only; nothing existing changes.
 CREATE TABLE IF NOT EXISTS assistant_chats (
@@ -20,3 +21,7 @@ CREATE TABLE IF NOT EXISTS assistant_messages (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 CREATE INDEX IF NOT EXISTS assistant_messages_chat_idx ON assistant_messages (chat_id, id);
+
+-- Not served by Supabase's REST API (see 087).
+ALTER TABLE assistant_chats ENABLE ROW LEVEL SECURITY;
+ALTER TABLE assistant_messages ENABLE ROW LEVEL SECURITY;

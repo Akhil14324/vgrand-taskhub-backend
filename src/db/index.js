@@ -1,3 +1,4 @@
+const { AsyncLocalStorage } = require('async_hooks');
 const { Pool, types } = require('pg');
 const dotenv = require('dotenv');
 
@@ -64,8 +65,30 @@ async function waitForConnection(maxRetries = 5, delayMs = 2000) {
   }
 }
 
+// A transaction started by withTransaction() is carried through every await below it, so code that calls
+// db.query() (services, helpers) joins it without being passed a client. Outside one, queries use the pool.
+const txStore = new AsyncLocalStorage();
+
+/** Run `fn` in one transaction: COMMIT when it returns, ROLLBACK when it throws. Nested calls join the outer one. */
+async function withTransaction(fn) {
+  if (txStore.getStore()) return fn();
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const out = await txStore.run(client, fn);
+    await client.query('COMMIT');
+    return out;
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
 module.exports = {
-  query: (text, params) => pool.query(text, params),
+  query: (text, params) => (txStore.getStore() || pool).query(text, params),
+  withTransaction,
   pool,
   directPool,
   waitForConnection,

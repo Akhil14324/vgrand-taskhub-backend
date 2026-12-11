@@ -2,6 +2,7 @@ const db = require('../db');
 const { APP_TIMEZONE } = require('../utils/recurrence');
 const { loadActor } = require('../utils/org');
 const { decorateTodo, viewerParams, listOnlyParams } = require('./todoAccess');
+const { needsReviewSql } = require('./reviewRule');
 
 const TZ = String(APP_TIMEZONE).replace(/'/g, "''");
 
@@ -30,21 +31,40 @@ const TODO_SELECT = `
          cu.name AS created_by_name, cu.username AS created_by_username,
          du.name AS done_by_name,
          au.name AS assignee_name, au.username AS assignee_username, au.profile_picture AS assignee_picture,
+         COALESCE(ab.user_id, t.created_by) AS assigned_by_id, COALESCE(abu.name, cu.name) AS assigned_by_name,
+         t.declined_by, t.declined_giver, t.declined_at, t.declined_reason, t.declined_kind, dcu.name AS declined_by_name,
          su.name AS submitted_by_name,
          apu.name AS approved_by_name,
          rvu.name AS reviewed_by_name,
          b.name AS business_name, b.type AS business_type, b.color AS business_color,
+         dep.id AS department_id, dep.name AS department_name,
          sb.name AS source_business_name,
          w.message AS warning_message, w.created_at AS warning_created_at,
          (SELECT apr.id FROM approvals apr
            WHERE apr.todo_id = t.id AND apr.kind IN ('todo_deletion', 'task_deletion') AND apr.status = 'pending'
            LIMIT 1) AS pending_delete_request_id,
+         (SELECT tr.reviewer_id FROM task_reviews tr
+           WHERE tr.todo_id = t.id AND tr.status = 'pending' AND t.status = 'in_review' AND tr.submitted_at >= t.submitted_at) AS review_reviewer_id,
+         (SELECT pr.id FROM task_reviews pr WHERE pr.todo_id = t.id AND pr.status = 'pending' AND t.status = 'in_review') AS pending_review_id,
+         ${needsReviewSql('t')} AS needs_review,
+         (SELECT json_build_object('id', lr.id, 'status', lr.status, 'kind', lr.decision_kind, 'note', LEFT(lr.decision_note, 500),
+                   'by', COALESCE(lr.decided_by_name, lr.reviewer_name), 'at', lr.decided_at, 'new_due_date', lr.new_due_date,
+                   'reviewer_id', lr.reviewer_id)
+          FROM task_reviews lr WHERE lr.todo_id = t.id AND lr.status <> 'withdrawn' AND (lr.status <> 'pending' OR t.status = 'in_review')
+          ORDER BY lr.id DESC LIMIT 1) AS last_review,
          (SELECT COUNT(*)::int FROM todo_blockers bl WHERE bl.todo_id = t.id AND bl.resolved_at IS NULL) AS open_blocker_count,
          (SELECT json_agg(json_build_object('id', dp.id, 'title', dp.title, 'due_date', dp.due_date, 'is_done', dp.is_done) ORDER BY dp.id)
           FROM todo_dependencies td JOIN todos dp ON dp.id = td.depends_on_id WHERE td.todo_id = t.id) AS depends_on,
+         (SELECT json_agg(json_build_object('id', wb.id, 'name', COALESCE(wu.name, wb.blocked_by_name), 'user_id', wb.blocked_by_user_id, 'note', wb.note) ORDER BY wb.id)
+          FROM todo_blockers wb LEFT JOIN users wu ON wu.id = wb.blocked_by_user_id
+          WHERE wb.todo_id = t.id AND wb.resolved_at IS NULL AND wb.kind IN ('dependency', 'waiting_on') AND wb.blocked_by_todo_id IS NULL
+            AND (wb.blocked_by_user_id IS NOT NULL OR wb.blocked_by_name IS NOT NULL)) AS waiting_on,
          (SELECT COUNT(*)::int FROM todos c WHERE c.parent_id = t.id) AS subtask_count,
          (SELECT COUNT(*)::int FROM todos c WHERE c.parent_id = t.id AND c.is_done) AS subtask_done_count,
          (SELECT COUNT(*)::int FROM todo_comments tc WHERE tc.todo_id = t.id) AS comment_count,
+         (SELECT json_build_object('body', LEFT(lc.body, 300), 'author', lu.name, 'at', lc.created_at)
+          FROM todo_comments lc LEFT JOIN users lu ON lu.id = lc.user_id
+          WHERE lc.todo_id = t.id ORDER BY lc.created_at DESC, lc.id DESC LIMIT 1) AS latest_comment,
          (SELECT json_agg(json_build_object('id', u.id, 'name', u.name, 'username', u.username,
                                             'profile_picture', u.profile_picture) ORDER BY m2.added_at)
           FROM todo_members m2 JOIN users u ON u.id = m2.user_id
@@ -63,12 +83,23 @@ const TODO_SELECT = `
   LEFT JOIN users rvu ON rvu.id = t.reviewed_by
   LEFT JOIN businesses b ON b.id = t.business_id
   LEFT JOIN businesses sb ON sb.id = t.source_business_id
+  -- The task's department (its own, else its main task's), as long as it exists and belongs to the right business.
+  LEFT JOIN task_classifications dtc ON dtc.todo_id = t.id
+  LEFT JOIN task_classifications dpc ON dpc.todo_id = t.parent_id
+  LEFT JOIN departments dep ON dep.id = COALESCE(dtc.department_id, dpc.department_id) AND dep.archived_at IS NULL
+    AND dep.business_id = COALESCE(t.business_id, dtc.business_id, dpc.business_id)
   LEFT JOIN user_businesses cub ON cub.user_id = t.created_by AND cub.business_id = t.business_id
   LEFT JOIN user_businesses aub ON aub.user_id = t.assignee_id AND aub.business_id = t.business_id
   LEFT JOIN user_businesses sub ON sub.user_id = t.submitted_by AND sub.business_id = t.business_id
   LEFT JOIN LATERAL (
     SELECT message, created_at FROM warnings WHERE todo_id = t.id ORDER BY created_at DESC LIMIT 1
-  ) w ON true`;
+  ) w ON true
+  -- Who gave it to the person doing it: the last "assigned" entry, else whoever made it.
+  LEFT JOIN LATERAL (
+    SELECT e.user_id FROM todo_events e WHERE e.todo_id = t.id AND e.kind = 'assigned' AND e.user_id IS NOT NULL AND COALESCE(e.meta->>'declined_back', '') <> 'true' ORDER BY e.created_at DESC LIMIT 1
+  ) ab ON true
+  LEFT JOIN users abu ON abu.id = ab.user_id
+  LEFT JOIN users dcu ON dcu.id = t.declined_by`;
 
 /**
  * What the viewer ($1..$4) may see: what is on their own list, plus business to-dos of businesses

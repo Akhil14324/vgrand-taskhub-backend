@@ -1,4 +1,5 @@
 const db = require('../db');
+const { isImportant, markTitle } = require('./pushPolicy');
 
 const EXPO_PUSH_URL = 'https://exp.host/--/api/v2/push/send';
 const FCM_BATCH = 500;
@@ -71,8 +72,10 @@ async function sendFcm(tokens, title, body, data) {
 
   // Data-only message: the service worker (public/sw.js) decides whether to show a system
   // notification or hand it to the open app, so we never get duplicates.
-  const payload = toStringMap({ ...data, title, body });
+  const important = isImportant(data && data.type);
+  const payload = toStringMap({ ...data, title, body, important: important ? '1' : '' });
   const invalid = [];
+  let ok = true;
 
   for (let i = 0; i < tokens.length; i += FCM_BATCH) {
     const batch = tokens.slice(i, i + FCM_BATCH);
@@ -80,17 +83,22 @@ async function sendFcm(tokens, title, body, data) {
       const response = await messaging.sendEachForMulticast({
         tokens: batch,
         data: payload,
-        webpush: { headers: { Urgency: 'high', TTL: '86400' } },
-        android: { priority: 'high' },
+        // Reminders and deadlines are urgent and wake the phone; everything else is normal urgency.
+        webpush: { headers: { Urgency: important ? 'high' : 'normal', TTL: important ? '86400' : '14400' } },
+        android: { priority: important ? 'high' : 'normal' },
       });
       response.responses.forEach((r, idx) => {
         if (!r.success && r.error && INVALID_FCM_CODES.has(r.error.code)) invalid.push(batch[idx]);
       });
+      const failed = response.responses.filter((r) => !r.success && !INVALID_FCM_CODES.has(r.error?.code));
+      if (failed.length && !response.responses.some((r) => r.success)) ok = false;
     } catch (err) {
+      ok = false;
       console.error('[push] FCM send failed:', err.message);
     }
   }
   if (invalid.length) await cleanupInvalidTokens(invalid);
+  return ok;
 }
 
 async function sendExpo(tokens, title, body, data) {
@@ -101,7 +109,8 @@ async function sendExpo(tokens, title, body, data) {
     body,
     data,
     sound: 'default',
-    priority: 'high',
+    priority: isImportant(data && data.type) ? 'high' : 'default',
+    channelId: isImportant(data && data.type) ? 'important' : 'default',
   }));
 
   try {
@@ -119,8 +128,10 @@ async function sendExpo(tokens, title, body, data) {
     });
     if (invalid.length) await cleanupInvalidTokens(invalid);
     if (result.errors?.length) console.error('[push] Expo errors:', JSON.stringify(result.errors));
+    return response.ok !== false && !result.errors?.length;
   } catch (err) {
     console.error('[push] Error sending Expo notifications:', err.message);
+    return false;
   }
 }
 
@@ -131,6 +142,7 @@ async function sendExpo(tokens, title, body, data) {
 async function sendPushToUsers(userIds, title, body, data = {}) {
   const ids = [...new Set((userIds || []).map(Number).filter(Boolean))];
   if (ids.length === 0) return;
+  title = markTitle(data && data.type, title);
   try {
     const result = await db.query(
       `SELECT pt.token, pt.provider
@@ -141,12 +153,14 @@ async function sendPushToUsers(userIds, title, body, data = {}) {
     );
     const fcmTokens = result.rows.filter((r) => r.provider === 'fcm').map((r) => r.token);
     const expoTokens = result.rows.filter((r) => r.provider !== 'fcm').map((r) => r.token);
-    await Promise.all([
+    const results = await Promise.all([
       sendFcm(fcmTokens, title, body, data),
       sendExpo(expoTokens, title, body, data),
     ]);
+    return !results.includes(false);
   } catch (err) {
     console.error('[push] Error sending to users:', err.message);
+    return false;
   }
 }
 

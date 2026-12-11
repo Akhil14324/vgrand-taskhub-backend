@@ -4,6 +4,7 @@ const { authenticate } = require('../middleware/auth');
 const { emitToUsers } = require('../utils/notify');
 const { loadActor } = require('../utils/org');
 const { getTodoFor, audienceIds } = require('../services/todoQueries');
+const { deleteAttachment } = require('../services/todoWrites');
 const { uploadOne, storeUpload, MAX_SIZE } = require('../utils/uploads');
 
 const router = express.Router();
@@ -131,16 +132,8 @@ router.delete('/attachments/:id(\\d+)', authenticate, async (req, res, next) => 
   try {
     const actor = await actorOf(req, res);
     if (!actor) return;
-    const found = await db.query('SELECT id, todo_id, user_id FROM todo_attachments WHERE id = $1', [req.params.id]);
-    const row = found.rows[0];
-    const todo = row ? await getTodoFor(row.todo_id, actor.id, actor) : null;
-    if (!row || !todo) return res.status(404).json({ error: 'File not found' });
-    if (row.user_id !== actor.id && todo.created_by !== actor.id && !todo.permissions.can_edit) {
-      return res.status(403).json({ error: 'You can only remove your own files' });
-    }
-    await db.query('DELETE FROM todo_attachments WHERE id = $1', [row.id]);
-    await announce(row.todo_id);
-    res.json({ deleted: true });
+    const out = await deleteAttachment(actor, req.params.id);
+    res.status(out.status).json(out.body);
   } catch (err) {
     next(err);
   }

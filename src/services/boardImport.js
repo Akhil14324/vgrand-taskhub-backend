@@ -4,6 +4,7 @@ const { cleanValue, cleanSettings, SYSTEM_COLUMNS } = require('../utils/columns'
 const { worksIn } = require('../utils/org');
 const { isAssignable } = require('./todoGovernance');
 const S = require('../utils/sheetImport');
+const { needsReviewSql } = require('./reviewRule');
 
 /**
  * Import rows from a spreadsheet (pasted cells, .xlsx or .csv read by the client) into a board as NEW tasks.
@@ -21,7 +22,7 @@ const S = require('../utils/sheetImport');
 
 const MAX_ROWS = 5000;
 const SLOW_MAX = 500; // rows through createTodoCore (My to-dos board, proposals)
-const NOT_FROM_SHEET = new Set(['dependency', 'sprint', 'points', 'item_type', 'approval', 'time_tracking', 'item_id', 'created', 'updated']);
+const NOT_FROM_SHEET = new Set(['dependency', 'sprint', 'points', 'item_type', 'approval', 'time_tracking', 'item_id', 'created', 'updated', 'department']);
 
 const WHAT = {
   numbers: 'is not a number', checkbox: 'is not yes or no', date: 'is not a date', timeline: 'is not a date range',
@@ -94,7 +95,7 @@ function planImport(input, ctx, { manage, defaultGroupId }) {
         notes.push(`${col.title} fills itself, so that sheet column is left out`);
         return null;
       }
-      if (!col.system_key && ['files', 'board_relation', 'vote', 'formula', 'mirror', 'button', 'auto_number', 'creation_log', 'last_updated'].includes(col.kind)) {
+      if (!col.system_key && ['files', 'board_relation', 'vote', 'formula', 'mirror', 'button', 'auto_number', 'creation_log', 'last_updated', 'entered_date', 'finished_date', 'assigned_by', 'department'].includes(col.kind)) {
         notes.push(`${col.title} cannot be filled from a sheet, so that sheet column is left out`);
         return null;
       }
@@ -402,7 +403,8 @@ async function runImport({ board, access, actor, input, createTodoCore }) {
       const biz = board.business_id || null;
       const f = (k) => todo.map((x) => x.fields[k] ?? null);
       const assignee = todo.map((x) => x.fields.assignee_id || (biz ? null : actor.id));
-      const status = todo.map((x) => x.fields.status || 'todo');
+      // Work given to someone else cannot arrive already finished: it needs their submission and a review.
+      const status = todo.map((x, i) => (x.fields.status === 'done' && assignee[i] && assignee[i] !== actor.id ? 'todo' : x.fields.status || 'todo'));
       ids = (await client.query(
         `INSERT INTO todos (created_by, title, notes, priority, due_date, start_date, deadline_date, duration_minutes, labels,
                             assignee_id, assigned_at, business_id, board_id, business_section_id, review_state, requires_approval,
@@ -480,7 +482,7 @@ async function runImport({ board, access, actor, input, createTodoCore }) {
                 started_at = CASE WHEN x.s = 'in_progress' THEN NOW() ELSE t.started_at END,
                 is_done = x.s = 'done', done_at = CASE WHEN x.s = 'done' THEN NOW() END, done_by = CASE WHEN x.s = 'done' THEN $3::int END
            FROM unnest($1::int[], $2::text[]) AS x(id, s)
-          WHERE t.id = x.id AND t.review_state = 'accepted' AND x.s <> 'blocked'`,
+          WHERE t.id = x.id AND t.review_state = 'accepted' AND x.s <> 'blocked' AND (x.s <> 'done' OR NOT ${needsReviewSql('t')})`,
         [st.map((r) => r[0]), st.map((r) => r[1]), actor.id]
       );
     }
@@ -495,7 +497,8 @@ async function runImport({ board, access, actor, input, createTodoCore }) {
   if (vTodo.length) {
     await db.query(
       `INSERT INTO item_values (todo_id, column_id, value, updated_by)
-       SELECT t, c, v::jsonb, $4 FROM unnest($1::int[], $2::int[], $3::text[]) AS x(t, c, v) ON CONFLICT DO NOTHING`,
+       SELECT DISTINCT ON (t, c) t, c, v::jsonb, $4::int FROM unnest($1::int[], $2::int[], $3::text[]) AS x(t, c, v)
+       ON CONFLICT (todo_id, column_id) DO UPDATE SET value = EXCLUDED.value, updated_by = EXCLUDED.updated_by`,
       [vTodo, vCol, vVal, actor.id]
     );
   }

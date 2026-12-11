@@ -8,6 +8,7 @@ const { getTodoFor, audienceIds } = require('../services/todoQueries');
 const { isAssignable } = require('../services/todoGovernance');
 const { BLOCKER_LABELS, logEvent, setStatus, assignTodo } = require('../services/todoTimeline');
 const { readStepGo } = require('../utils/quickAction');
+const { quickDone, quickSnooze } = require('../services/quickTodo');
 
 // Step reviews and meetings. Mounted next to the to-do router on /api/todos.
 const router = express.Router();
@@ -155,6 +156,25 @@ async function stepGo(req, res) {
   }
 }
 quick.post('/step-go', stepGo);
+
+// Public: POST /api/quick/todo-done?t=<token> and /todo-snooze?t=<token> — the buttons on a reminder or deadline
+// notification (see services/quickTodo.js). Always answers with JSON { ok, ... }.
+quick.post('/todo-done', async (req, res) => {
+  try {
+    const out = await quickDone(req.query.t);
+    res.status(out.status).json(out.body);
+  } catch (err) {
+    res.status(500).json({ ok: false, error: 'Could not finish it' });
+  }
+});
+quick.post('/todo-snooze', async (req, res) => {
+  try {
+    const out = await quickSnooze(req.query.t);
+    res.status(out.status).json(out.body);
+  } catch (err) {
+    res.status(500).json({ ok: false, error: 'Could not snooze it' });
+  }
+});
 
 module.exports = router;
 module.exports.quick = quick;

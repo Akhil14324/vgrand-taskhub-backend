@@ -14,6 +14,7 @@ const notificationRoutes = require('./routes/notifications');
 const chatRoutes = require('./routes/chat');
 const todoRoutes = require('./routes/todos');
 const todoTimelineRoutes = require('./routes/todoTimeline');
+const todoPlaceRoutes = require('./routes/todoPlaces');
 const todoStepRoutes = require('./routes/todoSteps');
 const aiRoutes = require('./routes/ai');
 const meetingNoteRoutes = require('./routes/meetingNotes');
@@ -22,6 +23,7 @@ const dumpRoutes = require('./routes/dump');
 const planRoutes = require('./routes/plan');
 const assistantRoutes = require('./routes/assistant');
 const reportRoutes = require('./routes/reports');
+const departmentRoutes = require('./routes/departments');
 const monitorRoutes = require('./routes/monitor');
 const orgRoutes = require('./routes/org');
 const orgStructureRoutes = require('./routes/orgStructure');
@@ -32,8 +34,13 @@ const workRoutes = require('./routes/work');
 const dashboardRoutes = require('./routes/dashboards');
 const timeboxRoutes = require('./routes/timebox');
 const approvalRoutes = require('./routes/approvals');
+const reviewRoutes = require('./routes/reviews');
 const accessRoutes = require('./routes/access');
 const erpRoutes = require('./routes/erp');
+const agentRoutes = require('./routes/agents');
+const agentOAuth = require('./routes/agentOAuth');
+const mcpRoute = require('./routes/mcp');
+const { mcpConfig } = require('./utils/agentRules');
 const db = require('./db');
 const { runMigrations, applyPendingMigrations } = require('./migrations/run');
 const { scheduleOverdueNotifications } = require('./jobs/overdueNotifications');
@@ -45,9 +52,12 @@ const { scheduleChatRetention } = require('./jobs/chatRetention');
 const { scheduleChasing } = require('./jobs/chasing');
 const { scheduleRisk } = require('./jobs/risk');
 const { scheduleSmartNotifications } = require('./jobs/smartNotifications');
+const { scheduleTaskPool } = require('./jobs/taskPool');
+const taskPoolRoutes = require('./routes/taskPool');
 const { scheduleProcessAlerts } = require('./jobs/processAlerts');
 const { scheduleDailyBrief } = require('./jobs/dailyBrief');
 const { scheduleErpApprovals } = require('./jobs/erpApprovals');
+const { scheduleReviewReminders } = require('./jobs/reviewReminders');
 const engageRoutes = require('./routes/engage');
 const templateRoutes = require('./routes/templates');
 const insightRoutes = require('./routes/insights');
@@ -95,6 +105,17 @@ app.use(helmet({
 
 app.use(compression());
 app.use(requestId);
+
+// The hosted MCP server and its sign-in (README "AI agents (MCP)"). Mounted before the CORS list: agents call it
+// from anywhere, and every call carries its own token. Off unless MCP_ENABLED=true.
+const mcp = mcpConfig();
+if (mcp.on) {
+  app.use(agentOAuth(mcp));
+  app.use(mcpRoute(mcp));
+  console.log(`[mcp] on at ${mcp.base}/mcp`);
+} else if (String(process.env.MCP_ENABLED || '').toLowerCase() === 'true') {
+  console.warn(`[mcp] stays off: ${mcp.reason}`);
+}
 
 app.use(cors({
   origin(origin, cb) {
@@ -185,10 +206,12 @@ app.get('/api/health', async (req, res) => {
 });
 
 app.use('/api/auth', authLimiter, authRoutes);
+app.use('/api/agents', agentRoutes);
 app.use('/api/businesses', businessRoutes);
 app.use('/api/users', userRoutes);
 app.use('/api/notifications', notificationRoutes);
 app.use('/api/chat', chatLimiter, chatRoutes);
+app.use('/api/todos', todoPlaceRoutes);
 app.use('/api/todos', todoRoutes);
 app.use('/api/todos', todoTimelineRoutes);
 app.use('/api/todos', todoStepRoutes);
@@ -198,8 +221,13 @@ app.use('/api/notes', rateLimit({ windowMs: 15 * 60 * 1000, max: 600, standardHe
 app.use('/api/meeting-notes', rateLimit({ windowMs: 15 * 60 * 1000, max: 400, standardHeaders: true, legacyHeaders: false, message: { error: 'Too many requests. Try again in a few minutes.' } }), meetingNoteRoutes);
 app.use('/api/ai', rateLimit({ windowMs: 15 * 60 * 1000, max: 150, standardHeaders: true, legacyHeaders: false, message: { error: 'Too many AI requests. Try again in a few minutes.' } }), aiRoutes);
 app.use('/api/plan', planRoutes);
+app.use('/api/pool', taskPoolRoutes);
 app.use('/api/assistant', rateLimit({ windowMs: 15 * 60 * 1000, max: 120, standardHeaders: true, legacyHeaders: false, message: { error: 'Too many requests to the assistant. Try again in a few minutes.' } }), assistantRoutes);
 app.use('/api/reports', reportRoutes);
+app.use('/api/departments/analyze', rateLimit({ windowMs: 15 * 60 * 1000, max: 60, standardHeaders: true, legacyHeaders: false, message: { error: 'Too many analysis requests. Try again in a few minutes.' } }));
+// Only suggestions that ask the AI are counted; the free ones typed against as a task is written are not.
+app.use('/api/departments/suggest', rateLimit({ windowMs: 15 * 60 * 1000, max: 60, skip: (req) => !req.body?.ai, standardHeaders: true, legacyHeaders: false, message: { error: 'Too many AI requests. Try again in a few minutes.' } }));
+app.use('/api/departments', departmentRoutes);
 app.use('/api/monitor', monitorRoutes);
 app.use('/api/engage', engageRoutes);
 app.use('/api/templates', templateRoutes);
@@ -221,8 +249,11 @@ app.use('/api/work', workRoutes);
 app.use('/api/dashboards', dashboardRoutes);
 app.use('/api/timebox', timeboxRoutes);
 app.use('/api/approvals', approvalRoutes);
+app.use('/api/reviews', reviewRoutes);
 app.use('/api/access', accessRoutes);
 app.use('/api/erp', erpRoutes);
+app.use('/api/google', require('./routes/google'));
+app.use('/api/meetings', require('./routes/meetings'));
 
 app.use((req, res) => {
   res.status(404).json({ error: 'Route not found' });
@@ -279,9 +310,11 @@ if (require.main === module) {
       scheduleChasing();
       scheduleRisk();
       scheduleSmartNotifications();
+      scheduleTaskPool();
       scheduleProcessAlerts();
       scheduleDailyBrief();
       scheduleErpApprovals();
+      scheduleReviewReminders();
       automationEngine.start();
     } catch (err) {
       console.error('Failed to start server:', err);

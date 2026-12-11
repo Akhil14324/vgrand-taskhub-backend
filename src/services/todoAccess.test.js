@@ -37,8 +37,42 @@ test('open assignment does not loosen editing or deleting someone else\'s task',
   assert.strictEqual(p.can_delete, false);
 });
 
+test('the assignee can edit the task and tick it, but not delete it', () => {
+  const assignee = person(101, [[1, 'member']]);
+  const p = decorateTodo(task(), assignee).permissions;
+  assert.strictEqual(p.can_edit, true);
+  assert.strictEqual(p.can_change_status, true);
+  assert.strictEqual(p.can_delete, false);
+});
+
+test('the assignee can decline a business task someone else gave them, nobody else can', () => {
+  const assignee = person(101, [[1, 'member']]);
+  assert.strictEqual(decorateTodo(task({ assigned_by_id: 100 }), assignee).permissions.can_decline, true);
+  // Their own task (they gave it to themselves), a finished one, and a person who is not the assignee: nothing to decline.
+  assert.strictEqual(decorateTodo(task({ assigned_by_id: 101 }), assignee).permissions.can_decline, false);
+  assert.strictEqual(decorateTodo(task({ assigned_by_id: 100, is_done: true }), assignee).permissions.can_decline, false);
+  assert.strictEqual(decorateTodo(task({ assigned_by_id: 100 }), person(200, [[1, 'member']])).permissions.can_decline, false);
+});
+
+test('a task that was declined back to me cannot be declined again until I deal with it', () => {
+  const me = person(101, [[1, 'member']]);
+  const back = task({ assigned_by_id: 100, declined_at: '2026-11-26T10:00:00Z', declined_giver: 101 });
+  assert.strictEqual(decorateTodo(back, me).permissions.can_decline, false);
+});
+
 test('worksIn: members and leadership add accepted tasks, outsiders propose', () => {
   assert.strictEqual(worksIn(person(200, [[1, 'member']]), 1), true);
   assert.strictEqual(worksIn(person(2, [], 1), 5), true);
   assert.strictEqual(worksIn(person(300, [[2, 'head']]), 1), false);
+});
+
+test('the person who handed a personal to-do over can still correct it and give it to someone else; the doer cannot delete it', () => {
+  const row = { id: 1, business_id: null, created_by: 7, assigned_by_id: 7, assignee_id: 9, is_member: true, watching: true, members: [] };
+  const giver = decorateTodo(row, person(7, [])).permissions;
+  assert.strictEqual(giver.can_edit, true);
+  assert.strictEqual(giver.can_assign, true);
+  assert.strictEqual(giver.can_change_status, false);
+  const follower = decorateTodo({ ...row, created_by: 3, assigned_by_id: 3 }, person(7, [])).permissions;
+  assert.strictEqual(follower.can_edit, false);
+  assert.strictEqual(follower.can_assign, false);
 });

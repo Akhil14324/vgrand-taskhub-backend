@@ -512,3 +512,6 @@ router.delete('/businesses/:id/members/:userId', authenticate, async (req, res, 
 });
 
 module.exports = router;
+
+module.exports.PERSON_SELECT = PERSON_SELECT;
+module.exports.decoratePerson = decoratePerson;
