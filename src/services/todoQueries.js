@@ -37,6 +37,7 @@ const TODO_SELECT = `
          apu.name AS approved_by_name,
          rvu.name AS reviewed_by_name,
          b.name AS business_name, b.type AS business_type, b.color AS business_color,
+         dep.id AS department_id, dep.name AS department_name,
          sb.name AS source_business_name,
          w.message AS warning_message, w.created_at AS warning_created_at,
          (SELECT apr.id FROM approvals apr
@@ -82,6 +83,11 @@ const TODO_SELECT = `
   LEFT JOIN users rvu ON rvu.id = t.reviewed_by
   LEFT JOIN businesses b ON b.id = t.business_id
   LEFT JOIN businesses sb ON sb.id = t.source_business_id
+  -- The task's department (its own, else its main task's), as long as it exists and belongs to the right business.
+  LEFT JOIN task_classifications dtc ON dtc.todo_id = t.id
+  LEFT JOIN task_classifications dpc ON dpc.todo_id = t.parent_id
+  LEFT JOIN departments dep ON dep.id = COALESCE(dtc.department_id, dpc.department_id) AND dep.archived_at IS NULL
+    AND dep.business_id = COALESCE(t.business_id, dtc.business_id, dpc.business_id)
   LEFT JOIN user_businesses cub ON cub.user_id = t.created_by AND cub.business_id = t.business_id
   LEFT JOIN user_businesses aub ON aub.user_id = t.assignee_id AND aub.business_id = t.business_id
   LEFT JOIN user_businesses sub ON sub.user_id = t.submitted_by AND sub.business_id = t.business_id
