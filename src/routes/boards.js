@@ -8,10 +8,11 @@ const { listTodos, getTodoFor } = require('../services/todoQueries');
 const { canCreateBoard } = require('../utils/boardAccess');
 const { isLeader: isLeaderActor } = require('../utils/org');
 const {
-  PALETTE, KINDS, SYSTEM_COLUMNS, VIEW_KINDS, STATUS_KEYS, COLOR_NAMES, cleanValue, cleanSettings,
+  PALETTE, KINDS, SYSTEM_COLUMNS, VIEW_KINDS, STATUS_KEYS, COLOR_NAMES, cleanValue, cleanSettings, withDefault,
 } = require('../utils/columns');
 const {
   addSystemColumn, addStatusLabels, ensureBoardDefaults, boardFor, boardAudience, boardsFor,
+  loadBoard, ensureMyTodosBoard, defaultBoardFor, settleDefault, backfillDefault,
 } = require('../services/boards');
 const { createTodoCore, announce } = require('./todos');
 const { logEvent } = require('../services/todoTimeline');
@@ -30,6 +31,9 @@ const { buildProcess } = require('../utils/process');
  * Boards (migration 055), mounted at /api/boards. See MONDAY_FEATURE_SPEC.md sections 2–5.
  *
  *   GET    /catalog                               column types, built-in columns, palette, view kinds
+ *   GET    /for-item/:todoId                      one task's properties: its board's columns and its values
+ *   GET    /:id/columns/:cid/usage                { tasks } how many tasks hold a value in the column
+ *   POST   /:id/columns/:cid/move                 { to } put the column where column `to` is
  *   GET    /                                      boards the viewer may see
  *   POST   /                                      { scope, business_id?, site_id?, name, ... }
  *   GET    /:id                                   board, columns, labels, groups, views, items, values
@@ -279,7 +283,7 @@ router.post('/:id(\\d+)/groups/:gid(\\d+)/duplicate', authenticate, withActor, b
         if (!id) continue;
         made += 1;
         if (!req.board.business_id) await db.query('UPDATE todos SET board_id = $1, business_section_id = $2 WHERE id = $3', [req.board.id, copy.id, id]);
-        await db.query(`INSERT INTO item_values (todo_id, column_id, value, updated_by) SELECT $1, column_id, value, $3 FROM item_values WHERE todo_id = $2 ON CONFLICT DO NOTHING`, [id, t.id, req.actor.id]);
+        await db.query(`INSERT INTO item_values (todo_id, column_id, value, updated_by) SELECT $1, column_id, value, $3 FROM item_values WHERE todo_id = $2 ON CONFLICT (todo_id, column_id) DO UPDATE SET value = EXCLUDED.value`, [id, t.id, req.actor.id]);
       }
     }
     await changed(req.board, 'groups');
@@ -451,6 +455,95 @@ async function computedValues({ items, columns, values, actor, ids }) {
   };
 }
 
+// ---------------------------------------------------------------------------
+// One task's properties (the task window). The same board_columns and item_values the table reads.
+// ---------------------------------------------------------------------------
+
+const NO_ACCESS = { view: false, add: false, manage: false, role: null };
+
+/**
+ * The board whose columns are a task's properties, with the viewer's access to it. Someone who can see a task
+ * but not its business board still sees and fills that task's properties (never changes the columns). A
+ * personal to-do on a board that is not shared with the viewer shows the viewer's own "My to-dos" columns.
+ */
+async function boardOfTask(todo, actor) {
+  if (todo.board_id) {
+    const found = await boardFor(todo.board_id, actor);
+    if (found && !found.board.archived_at) return found;
+    const board = await loadBoard(todo.board_id);
+    if (board?.business_id) return board.archived_at ? null : { board, access: NO_ACCESS };
+  }
+  if (!todo.business_id) return boardFor(await ensureMyTodosBoard(db, actor.id), actor);
+  const id = await defaultBoardFor(db, todo.business_id);
+  return id ? (await boardFor(id, actor)) || { board: await loadBoard(id), access: NO_ACCESS } : null;
+}
+
+/** The group a task sits in on that board (a sub-task sits in its top task's group). */
+async function groupOfTask(todoId, board, userId) {
+  const root = (await db.query(
+    `WITH RECURSIVE up AS (
+       SELECT id, parent_id, business_section_id, 0 AS depth FROM todos WHERE id = $1
+       UNION ALL
+       SELECT t.id, t.parent_id, t.business_section_id, up.depth + 1 FROM todos t JOIN up ON t.id = up.parent_id WHERE up.depth < 12
+     ) SELECT id, business_section_id FROM up ORDER BY depth DESC LIMIT 1`,
+    [todoId]
+  )).rows[0];
+  if (!root) return null;
+  if (!isMine(board)) return root.business_section_id || null;
+  return (await db.query('SELECT list_id FROM todo_members WHERE todo_id = $1 AND user_id = $2', [root.id, userId])).rows[0]?.list_id || null;
+}
+
+/**
+ * Everything the task window draws for a task's properties. `todo` must already be one the actor may see.
+ * `readOnly` (Team monitor) shows them without any way to change them.
+ */
+async function propertiesFor(todo, actor, { readOnly = false } = {}) {
+  const found = await boardOfTask(todo, actor);
+  if (!found?.board) return null;
+  const { board } = found;
+  const access = readOnly ? NO_ACCESS : found.access;
+  const group = await groupOfTask(todo.id, board, actor.id);
+  const columns = (await db.query(
+    `SELECT * FROM board_columns WHERE board_id = $1 AND archived_at IS NULL AND (group_id IS NULL OR group_id = $2::int)
+     ORDER BY sort_order, id`,
+    [board.id, group]
+  )).rows.filter((c) => c.settings?.view !== 'managers' || access.manage);
+  const labels = columns.length
+    ? (await db.query('SELECT * FROM status_labels WHERE column_id = ANY($1::int[]) AND archived_at IS NULL ORDER BY sort_order, id', [columns.map((c) => c.id)])).rows
+    : [];
+  const shown = columns.map((c) => (c.kind === 'status' ? { ...c, labels: labels.filter((l) => l.column_id === c.id) } : c));
+  const values = {};
+  const rows = shown.length
+    ? (await db.query('SELECT column_id, value FROM item_values WHERE todo_id = $1 AND column_id = ANY($2::int[])', [todo.id, shown.map((c) => c.id)])).rows
+    : [];
+  values[todo.id] = Object.fromEntries(rows.map((r) => [r.column_id, r.value]));
+  const extra = await computedValues({ items: [todo], columns: shown, values, actor, ids: [todo.id] });
+  values[todo.id] = { ...values[todo.id], ...(extra.cells[todo.id] || {}) };
+  return {
+    board: { id: board.id, name: board.name, kind: board.kind, business_id: board.business_id },
+    access: { view: !!access.view, manage: !!access.manage },
+    group_id: group,
+    can_edit_values: !readOnly && !!(todo.permissions?.can_change_status || todo.permissions?.can_edit),
+    columns: shown,
+    values,
+    attachments: extra.attachments,
+    linked: extra.linked,
+    mirrors: extra.mirrors,
+    ai_enabled: aiConfigured(),
+  };
+}
+
+router.get('/for-item/:todoId(\\d+)', authenticate, withActor, async (req, res, next) => {
+  try {
+    const todo = await getTodoFor(req.params.todoId, req.actor.id, req.actor);
+    const out = todo ? await propertiesFor(todo, req.actor) : null;
+    if (!out) return res.status(404).json({ error: 'Item not found' });
+    res.json(out);
+  } catch (err) {
+    next(err);
+  }
+});
+
 router.get('/:id(\\d+)', authenticate, withActor, boardParam('view'), async (req, res, next) => {
   try {
     const board = req.board;
@@ -503,8 +596,9 @@ router.get('/:id(\\d+)', authenticate, withActor, boardParam('view'), async (req
     if (mine) items = items.map((t) => (t.parent_id ? t : { ...t, business_section_id: t.list_id || null }));
     const ids = items.map((t) => t.id);
     const values = {};
-    if (ids.length) {
-      const v = await db.query('SELECT todo_id, column_id, value FROM item_values WHERE todo_id = ANY($1::int[])', [ids]);
+    const valueIds = [...ids, ...handed.map((t) => t.id)];
+    if (valueIds.length) {
+      const v = await db.query('SELECT todo_id, column_id, value FROM item_values WHERE todo_id = ANY($1::int[])', [valueIds]);
       for (const row of v.rows) {
         if (!values[row.todo_id]) values[row.todo_id] = {};
         values[row.todo_id][row.column_id] = row.value;
@@ -602,6 +696,12 @@ router.post('/:id(\\d+)/columns', authenticate, withActor, boardParam('manage'),
         if (!ok.rows.length) return res.status(400).json({ error: 'That group is not on this board' });
       }
     }
+    // A default value that does not fit its type is refused before anything is made. (A status default names a
+    // label that does not exist yet; settleDefault matches it once the labels do.)
+    if (!systemKey && kind !== 'status' && req.body.settings?.default !== undefined) {
+      const checked = withDefault(kind, cleanSettings(kind, req.body.settings), await valueContext(board, { kind }));
+      if (checked.error) return res.status(400).json({ error: `Default value: ${checked.error}` });
+    }
     // Idempotent: one add at a time per board, and a column that is already there (same built-in key, or
     // same kind + name in the same group) is returned instead of making a second one. A double click,
     // a retried request or two tabs adding "Priority" all end with one column.
@@ -613,8 +713,15 @@ router.post('/:id(\\d+)/columns', authenticate, withActor, boardParam('manage'),
         )).rows[0]
         : await sameColumn(board.id, kind, title, groupId);
       if (twin) return { col: twin, existing: true };
-      return { col: await insertColumn(req, board, systemKey, kind, title, groupId) };
+      // One name per board: a task never shows two properties called the same.
+      const clash = systemKey ? null : await nameTaken(board.id, title, groupId);
+      if (clash) return { clash };
+      let made = await insertColumn(req, board, systemKey, kind, title, groupId);
+      made = await settleDefault(db, made, await valueContext(board, made));
+      await backfillDefault(db, board, made);
+      return { col: made };
     });
+    if (out.clash) return res.status(409).json({ error: `There is already a "${out.clash.title}" column on this board` });
     const col = out.col;
     const labels = col.kind === 'status'
       ? (await db.query('SELECT * FROM status_labels WHERE column_id = $1 AND archived_at IS NULL ORDER BY sort_order', [col.id])).rows
@@ -634,6 +741,17 @@ async function sameColumn(boardId, kind, title, groupId) {
         AND system_key IS NULL AND group_id IS NOT DISTINCT FROM $4::int
       ORDER BY id LIMIT 1`,
     [boardId, kind, title, groupId]
+  )).rows[0];
+}
+
+/** A live column with this name that a task could show beside one in `groupId` (null = board-wide). */
+async function nameTaken(boardId, title, groupId, exceptId = 0) {
+  return (await db.query(
+    `SELECT id, title FROM board_columns
+      WHERE board_id = $1 AND LOWER(TRIM(title)) = LOWER(TRIM($2)) AND archived_at IS NULL AND id <> $3
+        AND ($4::int IS NULL OR group_id IS NULL OR group_id = $4::int)
+      ORDER BY id LIMIT 1`,
+    [boardId, title, exceptId, groupId]
   )).rows[0];
 }
 
@@ -675,14 +793,20 @@ router.patch('/:id(\\d+)/columns/:cid(\\d+)', authenticate, withActor, boardPara
     if (!col) return;
     const title = req.body.title !== undefined ? sanitizeText(req.body.title, 120) : col.title;
     if (!title) return res.status(400).json({ error: 'Name the column' });
-    // Renaming onto another live column of the same kind and group would make a duplicate.
-    if (!col.system_key && title.trim().toLowerCase() !== String(col.title || '').trim().toLowerCase()) {
-      const twin = await sameColumn(req.board.id, col.kind, title, col.group_id || null);
-      if (twin && twin.id !== col.id) return res.status(409).json({ error: `There is already a "${twin.title}" column` });
+    // Renaming onto another live column would make two properties with one name.
+    if (title.trim().toLowerCase() !== String(col.title || '').trim().toLowerCase()) {
+      const twin = await nameTaken(req.board.id, title, col.group_id || null, col.id);
+      if (twin) return res.status(409).json({ error: `There is already a "${twin.title}" column on this board` });
     }
-    const settings = req.body.settings !== undefined
-      ? { ...(col.settings || {}), ...cleanSettings(col.kind, req.body.settings) }
-      : col.settings;
+    let settings = col.settings;
+    if (req.body.settings !== undefined) {
+      const sent = cleanSettings(col.kind, req.body.settings);
+      const ctx = await valueContext(req.board, col);
+      const checked = withDefault(col.kind, { ...(col.settings || {}), ...sent }, ctx);
+      // A default that no longer fits (its option was removed) is dropped quietly; a new bad one is refused.
+      if (checked.error && sent.default !== undefined) return res.status(400).json({ error: `Default value: ${checked.error}` });
+      settings = checked.settings;
+    }
     const updated = (await db.query(
       'UPDATE board_columns SET title = $2, description = $3, width = $4, settings = $5 WHERE id = $1 RETURNING *',
       [
@@ -704,6 +828,46 @@ router.put('/:id(\\d+)/columns/order', authenticate, withActor, boardParam('mana
     await reorder('board_columns', req.body.ids, 'board_id = $3', [req.board.id]);
     await changed(req.board, 'columns');
     res.json({ ok: true });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// Move one column to where another one is (the task window's Move up / Move down). The task window does not show
+// every column, so it names a neighbour and the whole board is renumbered here: nothing else changes place.
+router.post('/:id(\\d+)/columns/:cid(\\d+)/move',authenticate, withActor, boardParam('manage'), async (req, res, next) => {
+  try {
+    const col = await columnOf(req, res);
+    if (!col) return;
+    const to = int(req.body.to);
+    const moved = await db.withTransaction(async () => {
+      await db.query('SELECT pg_advisory_xact_lock($1, $2)', [55, req.board.id]);
+      const ids = (await db.query(
+        'SELECT id FROM board_columns WHERE board_id = $1 AND archived_at IS NULL ORDER BY sort_order, id', [req.board.id]
+      )).rows.map((r) => r.id);
+      const from = ids.indexOf(col.id);
+      const at = ids.indexOf(to);
+      if (from < 0 || at < 0) return false;
+      ids.splice(from, 1);
+      ids.splice(at, 0, col.id);
+      await reorder('board_columns', ids, 'board_id = $3', [req.board.id]);
+      return true;
+    });
+    if (!moved) return res.status(404).json({ error: 'Column not found' });
+    await changed(req.board, 'columns');
+    res.json({ ok: true });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// How many tasks would lose sight of a value, for the "delete this property?" question.
+router.get('/:id(\\d+)/columns/:cid(\\d+)/usage', authenticate, withActor, boardParam('manage'), async (req, res, next) => {
+  try {
+    const col = await columnOf(req, res);
+    if (!col) return;
+    const n = (await db.query('SELECT COUNT(*)::int AS n FROM item_values WHERE column_id = $1', [col.id])).rows[0].n;
+    res.json({ tasks: n });
   } catch (err) {
     next(err);
   }
@@ -733,6 +897,8 @@ router.post('/:id(\\d+)/columns/:cid(\\d+)/restore', authenticate, withActor, bo
       );
       if (clash.rows.length) return res.status(409).json({ error: 'This board already shows that column' });
     }
+    const twin = col.archived_at ? await nameTaken(req.board.id, col.title, col.group_id || null, col.id) : null;
+    if (twin) return res.status(409).json({ error: `There is already a "${twin.title}" column on this board` });
     await db.query('UPDATE board_columns SET archived_at = NULL WHERE id = $1', [col.id]);
     await changed(req.board, 'columns');
     res.json({ ok: true });
@@ -1015,7 +1181,24 @@ router.post('/:id(\\d+)/items', authenticate, withActor, boardParam('add'), asyn
   }
 });
 
-router.put('/:id(\\d+)/items/:todoId(\\d+)/values/:cid(\\d+)', authenticate, withActor, boardParam('view'), async (req, res, next) => {
+/**
+ * A value belongs to a task, so the task's own rules decide who writes it: besides the board's viewers, anyone
+ * who can see a task on a business board may reach its cells (checked against the task below).
+ */
+async function valueBoard(req, res, next) {
+  try {
+    const found = await boardFor(req.params.id, req.actor);
+    const board = found?.board || await loadBoard(req.params.id);
+    if (!board || (!found && !board.business_id)) return res.status(404).json({ error: 'Board not found' });
+    req.board = board;
+    req.boardAccess = found?.access || NO_ACCESS;
+    next();
+  } catch (err) {
+    next(err);
+  }
+}
+
+router.put('/:id(\\d+)/items/:todoId(\\d+)/values/:cid(\\d+)', authenticate, withActor, valueBoard, async (req, res, next) => {
   try {
     const col = await columnOf(req, res);
     if (!col) return;
@@ -1453,5 +1636,7 @@ router.delete('/:id(\\d+)', authenticate, withActor, async (req, res, next) => {
     next(err);
   }
 });
+
+router.propertiesFor = propertiesFor;
 
 module.exports = router;

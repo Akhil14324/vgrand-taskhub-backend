@@ -1,6 +1,6 @@
 const db = require('../db');
 const { listTodos } = require('./todoQueries');
-const { addSystemColumn, addStatusLabels } = require('./boards');
+const { addSystemColumn, addStatusLabels, settleDefault } = require('./boards');
 const { cleanSettings, cleanValue, COLOR_NAMES } = require('../utils/columns');
 const { sanitizeText } = require('../middleware/sanitize');
 
@@ -22,7 +22,11 @@ async function definitionFromBoard(board, actor, withItems = 'none') {
   const columns = cols.rows.map((c) => (c.system_key
     ? { system_key: c.system_key, title: c.title }
     : {
-      kind: c.kind, title: c.title, settings: c.settings,
+      kind: c.kind, title: c.title,
+      // A status default is kept by its label's name: label ids belong to this board only.
+      settings: c.kind === 'status' && c.settings?.default
+        ? { ...c.settings, default: { label: labels.rows.find((l) => l.id === c.settings.default.label_id)?.label ?? null } }
+        : c.settings,
       labels: c.kind === 'status' ? labels.rows.filter((l) => l.column_id === c.id).map((l) => ({ label: l.label, color: l.color })) : undefined,
     }));
   const statusLabels = labels.rows.filter((l) => cols.rows.find((c) => c.id === l.column_id)?.system_key === 'status')
@@ -105,6 +109,7 @@ async function buildBoard(actor, place, def, { withItems = true, createTodoCore 
         await addStatusLabels(db, col.id, (c.labels?.length ? c.labels : [{ label: 'Not started', color: 'grey' }, { label: 'Working on it', color: 'orange' }, { label: 'Stuck', color: 'red' }, { label: 'Done', color: 'green' }])
           .map((l) => ({ label: String(l.label).slice(0, 60), color: COLOR_NAMES.includes(l.color) ? l.color : 'grey' })));
       }
+      col = await settleDefault(db, col);
     }
     cols.push(col);
     colIdByTitle.set(String(c.title || col.title).toLowerCase(), col);
@@ -244,7 +249,8 @@ async function buildBoard(actor, place, def, { withItems = true, createTodoCore 
       if (vTodo.length) {
         await db.query(
           `INSERT INTO item_values (todo_id, column_id, value, updated_by)
-           SELECT t, c, v::jsonb, $4 FROM unnest($1::int[], $2::int[], $3::text[]) AS x(t, c, v) ON CONFLICT DO NOTHING`,
+           SELECT DISTINCT ON (t, c) t, c, v::jsonb, $4::int FROM unnest($1::int[], $2::int[], $3::text[]) AS x(t, c, v)
+           ON CONFLICT (todo_id, column_id) DO UPDATE SET value = EXCLUDED.value, updated_by = EXCLUDED.updated_by`,
           [vTodo, vCol, vVal, actor.id]
         );
       }

@@ -95,7 +95,7 @@ function planImport(input, ctx, { manage, defaultGroupId }) {
         notes.push(`${col.title} fills itself, so that sheet column is left out`);
         return null;
       }
-      if (!col.system_key && ['files', 'board_relation', 'vote', 'formula', 'mirror', 'button', 'auto_number', 'creation_log', 'last_updated', 'entered_date', 'finished_date', 'assigned_by'].includes(col.kind)) {
+      if (!col.system_key && ['files', 'board_relation', 'vote', 'formula', 'mirror', 'button', 'auto_number', 'creation_log', 'last_updated', 'entered_date', 'finished_date', 'assigned_by', 'department'].includes(col.kind)) {
         notes.push(`${col.title} cannot be filled from a sheet, so that sheet column is left out`);
         return null;
       }
@@ -497,7 +497,8 @@ async function runImport({ board, access, actor, input, createTodoCore }) {
   if (vTodo.length) {
     await db.query(
       `INSERT INTO item_values (todo_id, column_id, value, updated_by)
-       SELECT t, c, v::jsonb, $4 FROM unnest($1::int[], $2::int[], $3::text[]) AS x(t, c, v) ON CONFLICT DO NOTHING`,
+       SELECT DISTINCT ON (t, c) t, c, v::jsonb, $4::int FROM unnest($1::int[], $2::int[], $3::text[]) AS x(t, c, v)
+       ON CONFLICT (todo_id, column_id) DO UPDATE SET value = EXCLUDED.value, updated_by = EXCLUDED.updated_by`,
       [vTodo, vCol, vVal, actor.id]
     );
   }

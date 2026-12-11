@@ -32,6 +32,42 @@ function extractMentions(text) {
   return [...names].filter(Boolean);
 }
 
+// Words after which a name is part of the sentence ("send it to @ravi"), so it is kept.
+const LINKING_WORDS = /(^|\s)(to|with|for|from|by|of|and|ask|call|tell|meet)$/i;
+
+/**
+ * The title without the "@name" tags of the people who now own the to-do: the Owner column already shows them. Only
+ * tags at the start or the end are removed; a name inside a sentence stays. A title that is nothing but tags is kept.
+ *
+ * @param {string} title
+ * @param {{ username?: string, name?: string }[]} owners
+ */
+function stripOwnerMentions(title, owners = []) {
+  const tags = new Set();
+  for (const person of owners) {
+    if (person.username) tags.add(String(person.username).toLowerCase());
+    if (person.name) tags.add(String(person.name).split(' ')[0].toLowerCase());
+  }
+  const original = String(title || '');
+  if (!tags.size) return original;
+  const isOwner = (raw) => tags.has(raw.replace(/[.-]+$/, '').toLowerCase());
+
+  let text = original.trim();
+  for (;;) {
+    const hit = text.match(/^@([A-Za-z0-9._-]{2,50})(?![A-Za-z0-9_'’])[\s,.:;-]*/);
+    if (!hit || !isOwner(hit[1])) break;
+    text = text.slice(hit[0].length);
+  }
+  for (;;) {
+    const hit = text.match(/(^|[\s,])@([A-Za-z0-9._-]{2,50})[\s,;:]*$/);
+    if (!hit || !isOwner(hit[2])) break;
+    const before = text.slice(0, hit.index).replace(/[\s,;:-]+$/, '');
+    if (LINKING_WORDS.test(before)) break;
+    text = before;
+  }
+  return text.trim() || original;
+}
+
 /**
  * Resolve mentioned users from text and/or explicit ids chosen in the autocomplete.
  * Returns active user rows { id, name, username }.
@@ -61,4 +97,4 @@ async function resolveMentions(text, explicitIds = []) {
   return rows;
 }
 
-module.exports = { extractMentions, resolveMentions, USERNAME_PATTERN, USERNAME_RULE, cleanUsername, suggestUsername };
+module.exports = { extractMentions, resolveMentions, stripOwnerMentions, USERNAME_PATTERN, USERNAME_RULE, cleanUsername, suggestUsername };

@@ -79,13 +79,16 @@ function personalPermissions(row) {
     can_nudge: isMember && !row.is_done && (row.members || []).some((m) => m.id !== row._actor_id),
     can_comment: true,
     can_add_subtask: isMember,
+    // A personal to-do that is mine to do (made by me or given to me) can be handed to someone else; I then follow it.
+    can_hand_over: isMember && !row.is_done && row.assignee_id === row._actor_id
+      && !(row.declined_at && row.declined_giver === row._actor_id),
     // Someone else gave it to me: I may decline it (back to them) or hand it to another person.
     can_decline: isMember && !row.is_done && !!row.assigned_by_id && row.assignee_id === row._actor_id && row.assigned_by_id !== row._actor_id
       && !(row.declined_at && row.declined_giver === row._actor_id), // a task that was just declined back to me is not sent on again
   };
 }
 
-/** The more senior of a business level and a scoped role over this task (branch, department, team; migration 087). */
+/** The more senior of a business level and a scoped role over this task (branch, department, team; migration 094). */
 const scoped = (level, scope) => (scope ? Math.min(level, scope) : level);
 
 function businessPermissions(row, actor) {

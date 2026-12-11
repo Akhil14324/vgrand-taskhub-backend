@@ -125,7 +125,7 @@ const TODO_SELECT = `
 
 /**
  * What the viewer ($1..$4) may see: what is on their own list, plus business to-dos of businesses
- * they belong to (leadership: every business). A task owned by a branch (migration 087) is for that branch (or one
+ * they belong to (leadership: every business). A task owned by a branch (migration 094) is for that branch (or one
  * sharing its project), the business's managers and leadership. Proposals that were rejected stay visible only to the
  * people who manage that business, and to whoever raised them (they are on the to-do).
  */

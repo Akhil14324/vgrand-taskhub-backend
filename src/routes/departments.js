@@ -6,15 +6,20 @@ const { loadActor } = require('../utils/org');
 const { isAssignable } = require('../services/todoGovernance');
 const departments = require('../services/departments');
 const rules = require('../utils/classify');
+const board = require('../utils/departmentBoard');
 
 /**
  * /api/departments: Business & department classification (migration 079). The rules are in services/departments.js.
  *   GET    /structure                     businesses, their departments and people
- *   POST   /                              { business_id, name }                       administrators
- *   PATCH  /:id                           { name?, sort_order? }                      administrators
- *   DELETE /:id?move_to=                  remove; its tasks move there or become Unclassified   administrators
- *   PUT    /:id/members                   { members: [{ user_id, is_manager }] }      administrators
- *   GET    /tasks                         my visible tasks with their business / department / suggestion
+ *   POST   /                              { business_id, name }                       administrators, business managers
+ *   PATCH  /:id                           { name?, sort_order? }                      administrators, business managers
+ *   DELETE /:id?move_to=                  remove; its tasks move there or become Unclassified   administrators, business managers
+ *   PUT    /:id/members                   { members: [{ user_id, is_manager }] }      administrators, business managers
+ *   POST   /members/move                  { user_id, from_department_id?, to_department_id }   administrators, business managers
+ *   GET    /tasks                         my visible tasks with their business / department / review / suggestion, and the
+ *                                         department counts. Filters: department_id, business_id (ids, comma separated, or
+ *                                         "none"), assignee_id, status (todo|progress|review|completed|active|overdue),
+ *                                         priority (1-4), due (overdue|today|week|month|none), q (search)
  *   GET    /tasks/:todoId                 one task's classification
  *   PUT    /tasks/:todoId                 { business_id?, department_id? }
  *   POST   /classify                      { ids, business_id?, department_id? }       bulk
@@ -40,10 +45,7 @@ const route = (fn) => async (req, res, next) => {
   try { await fn(req, res); } catch (err) { if (err.status) return res.status(err.status).json({ error: err.message }); next(err); }
 };
 
-function adminOnly(req, res, next) {
-  if (!departments.isAdmin(req.actor)) return res.status(403).json({ error: 'Only an administrator can change departments' });
-  next();
-}
+const MANAGE_DENIED = 'Only an administrator or a manager of this business can change its departments';
 
 async function activeDepartment(req, res) {
   const row = (await db.query('SELECT * FROM departments WHERE id = $1 AND archived_at IS NULL', [int(req.params.id) || 0])).rows[0];
@@ -58,8 +60,9 @@ const nameTaken = async (businessId, name, except = 0, siteId = null) => !!(awai
 
 router.get('/structure', route(async (req, res) => res.json(await departments.structure(req.actor))));
 
-router.post('/', adminOnly, route(async (req, res) => {
+router.post('/', route(async (req, res) => {
   const businessId = int(req.body.business_id);
+  if (!departments.mayManage(req.actor, businessId)) return res.status(403).json({ error: MANAGE_DENIED });
   const name = sanitizeText(req.body.name, 80);
   if (!name) return res.status(400).json({ error: 'Name the department' });
   if (!(await db.query('SELECT 1 FROM businesses WHERE id = $1', [businessId || 0])).rows.length) return res.status(404).json({ error: 'Business not found' });
@@ -74,9 +77,10 @@ router.post('/', adminOnly, route(async (req, res) => {
   res.status(201).json({ department: row });
 }));
 
-router.patch('/:id(\\d+)', adminOnly, route(async (req, res) => {
+router.patch('/:id(\\d+)', route(async (req, res) => {
   const found = await activeDepartment(req, res);
   if (!found) return;
+  if (!departments.mayManage(req.actor, found.business_id)) return res.status(403).json({ error: MANAGE_DENIED });
   const name = req.body.name === undefined ? found.name : sanitizeText(req.body.name, 80);
   if (!name) return res.status(400).json({ error: 'Name the department' });
   if (name.toLowerCase() === 'unclassified') return res.status(400).json({ error: 'Unclassified is kept for tasks without a department' });
@@ -86,9 +90,10 @@ router.patch('/:id(\\d+)', adminOnly, route(async (req, res) => {
   res.json({ department: row });
 }));
 
-router.delete('/:id(\\d+)', adminOnly, route(async (req, res) => {
+router.delete('/:id(\\d+)', route(async (req, res) => {
   const found = await activeDepartment(req, res);
   if (!found) return;
+  if (!departments.mayManage(req.actor, found.business_id)) return res.status(403).json({ error: MANAGE_DENIED });
   const moveTo = int(req.query.move_to);
   if (moveTo) {
     const ok = (await db.query('SELECT 1 FROM departments WHERE id = $1 AND business_id = $2 AND archived_at IS NULL AND id <> $3 AND (site_id IS NULL OR site_id IS NOT DISTINCT FROM $4)', [moveTo, found.business_id, found.id, found.site_id])).rows.length;
@@ -116,9 +121,10 @@ router.delete('/:id(\\d+)', adminOnly, route(async (req, res) => {
   res.json({ removed: found.id, tasks: moved.rowCount });
 }));
 
-router.put('/:id(\\d+)/members', adminOnly, route(async (req, res) => {
+router.put('/:id(\\d+)/members', route(async (req, res) => {
   const found = await activeDepartment(req, res);
   if (!found) return;
+  if (!departments.mayManage(req.actor, found.business_id)) return res.status(403).json({ error: MANAGE_DENIED });
   const members = new Map();
   for (const m of (Array.isArray(req.body.members) ? req.body.members : []).slice(0, 300)) {
     const id = int(m?.user_id);
@@ -135,7 +141,35 @@ router.put('/:id(\\d+)/members', adminOnly, route(async (req, res) => {
   res.json({ members: members.size });
 }));
 
-router.get('/tasks', route(async (req, res) => res.json(await departments.overview(req.actor))));
+// Moving a person from one department to another of the same business. Their tasks stay where they are (a task's
+// department is its own, kept in its history), so nothing already assigned changes.
+router.post('/members/move', route(async (req, res) => {
+  const userId = int(req.body.user_id);
+  const to = (await db.query('SELECT * FROM departments WHERE id = $1 AND archived_at IS NULL', [int(req.body.to_department_id) || 0])).rows[0];
+  if (!userId) return res.status(400).json({ error: 'Choose the person to move' });
+  if (!to) return res.status(404).json({ error: 'Department not found' });
+  if (!departments.mayManage(req.actor, to.business_id)) return res.status(403).json({ error: MANAGE_DENIED });
+  let from = null;
+  if (req.body.from_department_id) {
+    from = (await db.query('SELECT * FROM departments WHERE id = $1 AND archived_at IS NULL', [int(req.body.from_department_id) || 0])).rows[0];
+    if (!from) return res.status(404).json({ error: 'The department they are moving from was not found' });
+    if (from.business_id !== to.business_id) return res.status(400).json({ error: 'Move people between departments of the same business' });
+    if (from.id === to.id) return res.status(400).json({ error: 'They are already in that department' });
+  }
+  if (!(await isAssignable(userId, to.business_id))) return res.status(400).json({ error: 'Everyone in a department must be part of its business' });
+  if (from) {
+    const left = await db.query('DELETE FROM department_members WHERE department_id = $1 AND user_id = $2', [from.id, userId]);
+    if (!left.rowCount) return res.status(400).json({ error: 'That person is not in the department they are being moved from' });
+  }
+  await db.query('INSERT INTO department_members (department_id, user_id, is_manager) VALUES ($1, $2, FALSE) ON CONFLICT DO NOTHING', [to.id, userId]);
+  res.json({ moved: true, user_id: userId, from_department_id: from ? from.id : null, to_department_id: to.id });
+}));
+
+router.get('/tasks', route(async (req, res) => {
+  const { filters, error } = board.readFilters(req.query);
+  if (error) return res.status(400).json({ error });
+  res.json(await departments.overview(req.actor, filters));
+}));
 
 router.get('/tasks/:todoId(\\d+)', route(async (req, res) => {
   const found = await departments.classificationOf(req.actor, int(req.params.todoId));

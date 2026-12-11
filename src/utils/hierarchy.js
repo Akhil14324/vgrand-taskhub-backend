@@ -1,7 +1,7 @@
 const { managesBusiness } = require('./org');
 
 /**
- * Branch hierarchy rules with no database in them (see migration 087), so they are unit-tested.
+ * Branch hierarchy rules with no database in them (see migration 094), so they are unit-tested.
  *
  * Roles are never stored as one "role" on a person: each comes from where they are placed, so the same person can be
  * a manager in one branch and an ordinary member in another.

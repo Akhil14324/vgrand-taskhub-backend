@@ -6,7 +6,7 @@ const { getTodoFor, descendantIds, audienceIds } = require('./todoQueries');
 const { logEvent } = require('./todoTimeline');
 const { emitToUsers } = require('../utils/notify');
 
-/** Database side of the branch hierarchy (migration 087). The rules are in utils/hierarchy.js. */
+/** Database side of the branch hierarchy (migration 094). The rules are in utils/hierarchy.js. */
 
 const ids = (rows, key) => new Set(rows.map((r) => r[key]));
 
