@@ -17,20 +17,19 @@ const PUSH_TYPES = new Set([
   'todo_deadline',
   // Work handed to me
   'todo_assigned',
-  // Conversation on my work
+  // Someone wrote my name
   'todo_mention',
   'mention',
-  'todo_question',
-  // Something waits for my decision, or my work was judged
-  'step_review',
-  'step_reviewed',
-  'approval_request',
-  'erp_approval',
-  'todo_review',
+  // My work was judged
   'task_approved',
   'task_rejected',
-  // Someone is waiting on me
-  'todo_nudge',
+  'task_rework',
+  'task_pushed',
+  'step_reviewed',
+  // Work waiting for my review (a reviewer must hear about it)
+  'step_review',
+  'approval_request',
+  'todo_review',
   // The person set this up themselves ("notify me" in an automation)
   'automation',
 ]);

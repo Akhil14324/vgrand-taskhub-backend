@@ -77,6 +77,8 @@ const KINDS = {
   // The day and time a task was ticked done (its done_at), for "what was finished when". Never editable.
   // Who gave the task to the person doing it (the last assignment, else whoever made it). Filled by the server, never editable.
   assigned_by: { label: 'Assigned by', icon: 'person-add-outline', computed: true },
+  // The department the task belongs to (its own, else its main task's). Read from the task's classification, never typed.
+  department: { label: 'Department', icon: 'git-branch-outline', computed: true },
   finished_date: { label: 'Finished', icon: 'checkmark-done-outline', computed: true },
   priority: { label: 'Priority', icon: 'flag-outline', system: true },
   dependency: { label: 'Dependency', icon: 'git-network-outline', system: true },
@@ -111,11 +113,12 @@ const SYSTEM_COLUMNS = {
   updated: { kind: 'last_updated', title: 'Last updated', field: 'updated_at', edit: null, width: 160 },
   entered: { kind: 'entered_date', title: 'Entered date', field: 'created_at', edit: null, width: 175 },
   assigned_by: { kind: 'assigned_by', title: 'Assigned by', field: 'assigned_by_id', edit: null, width: 150 },
+  department: { kind: 'department', title: 'Department', field: 'department_name', edit: null, width: 170 },
   finished: { kind: 'finished_date', title: 'Finished', field: 'done_at', edit: null, width: 175 },
 };
 
 // A new board shows only what most work needs (simplicity rule, F-DSN-05); the rest is one click away.
-const DEFAULT_COLUMNS = ['person', 'assigned_by', 'status', 'entered', 'date', 'dependency'];
+const DEFAULT_COLUMNS = ['department', 'person', 'assigned_by', 'status', 'entered', 'date', 'dependency'];
 // Plain columns every new board also gets (after the built-in ones above): { kind, title, width }.
 const DEFAULT_EXTRA_COLUMNS = [{ kind: 'long_text', title: 'Notes', width: 160 }, { kind: 'files', title: 'Files', width: 140 }];
 
@@ -293,13 +296,18 @@ function cleanSettings(kind, raw = {}) {
   const s = {};
   if (!raw || typeof raw !== 'object') return s;
   if (kind === 'numbers') {
-    if (raw.unit) s.unit = trimText(raw.unit, 12);
+    // "Currency" and "Percentage" properties are number columns that say what the number is.
+    // 'plain', an empty unit and null decimals take a format away again (settings are merged on a change).
+    if (['currency', 'percent', 'plain'].includes(raw.format)) s.format = raw.format;
+    if (typeof raw.unit === 'string') s.unit = trimText(raw.unit, 12);
+    if (raw.decimals === null) s.decimals = null;
     if (Number.isInteger(raw.decimals)) s.decimals = Math.min(Math.max(raw.decimals, 0), 6);
     if (['left', 'right'].includes(raw.unit_side)) s.unit_side = raw.unit_side;
     if (['sum', 'average', 'median', 'min', 'max', 'count', 'none'].includes(raw.summary)) s.summary = raw.summary;
   }
-  if (kind === 'dropdown') {
-    s.multiple = !!raw.multiple;
+  // Only what was sent: a change to something else (say show_on_mobile) must not empty the options.
+  if (kind === 'dropdown' && raw.multiple !== undefined) s.multiple = !!raw.multiple;
+  if (kind === 'dropdown' && raw.options !== undefined) {
     const seen = new Set();
     s.options = (Array.isArray(raw.options) ? raw.options : []).slice(0, 200).map((o, i) => {
       let id = trimText(o.id ?? `o${i + 1}`, 20) || `o${i + 1}`;
@@ -331,6 +339,10 @@ function cleanSettings(kind, raw = {}) {
   if (['everyone', 'managers'].includes(raw.view)) s.view = raw.view;
   if (['everyone', 'managers'].includes(raw.edit)) s.edit = raw.edit;
   if (raw.required !== undefined) s.required = !!raw.required;
+  // Left out of the task window (the table keeps it).
+  if (raw.hidden_in_task !== undefined) s.hidden_in_task = !!raw.hidden_in_task;
+  // The value a task starts with. Checked by withDefault() once the options and labels are known.
+  if (raw.default !== undefined) s.default = raw.default;
   if (kind === 'ai') {
     if (AI_ACTIONS.includes(raw.action)) s.action = raw.action;
     if (Array.isArray(raw.source_column_ids)) s.source_column_ids = raw.source_column_ids.filter(Number.isInteger).slice(0, 10);
@@ -339,7 +351,28 @@ function cleanSettings(kind, raw = {}) {
   return s;
 }
 
+// Column types a default value can be set for.
+const DEFAULT_VALUE_TYPES = new Set([
+  'label', 'people', 'date', 'range', 'options', 'tags', 'text', 'long_text', 'number', 'boolean', 'link',
+  'email', 'phone', 'rating', 'percent', 'hour', 'week', 'location', 'country', 'color', 'timezone',
+]);
+
+/**
+ * `settings` with its default put in the stored value shape. An empty default, or one that no longer fits (an
+ * option or label that was removed), is dropped. Returns { settings, error } where `error` says why a default
+ * that was asked for could not be used.
+ */
+function withDefault(kind, settings = {}, ctx = {}) {
+  if (settings.default === undefined) return { settings };
+  const { default: raw, ...rest } = settings;
+  if (raw === null || raw === '' || !DEFAULT_VALUE_TYPES.has(KINDS[kind]?.value)) return { settings: rest };
+  const cleaned = cleanValue(kind, raw, rest, ctx);
+  if (cleaned.error) return { settings: rest, error: cleaned.error };
+  return { settings: cleaned.value === null ? rest : { ...rest, default: cleaned.value } };
+}
+
 module.exports = {
+  withDefault,
   PALETTE,
   COLOR_NAMES,
   STATUS_KEYS,
