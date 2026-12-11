@@ -1,4 +1,4 @@
--- Migration: 091_department_column.sql
+-- Migration: 098_department_column.sql
 -- The built-in "Department" column on every business board, right after the task. The value is the task's one
 -- department (task_classifications, migration 079): nothing is copied into the board.
 -- Additive: no existing column, task or value is changed. A board that already has a column called "Department"
@@ -17,7 +17,7 @@ WHERE b.business_id IS NOT NULL
   );
 
 -- A task's department only counts while it exists and belongs to the task's own business, so a task that moves to
--- another business never carries the old business's department with it. Otherwise as in migration 087.
+-- another business never carries the old business's department with it. Otherwise as in migration 094.
 CREATE OR REPLACE FUNCTION hierarchy_task_department(p_todo INTEGER) RETURNS INTEGER LANGUAGE sql STABLE AS $$
   WITH RECURSIVE up AS (
     SELECT t.id, t.parent_id, 0 AS depth FROM todos t WHERE t.id = p_todo

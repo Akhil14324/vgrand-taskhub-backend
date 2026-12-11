@@ -1,6 +1,6 @@
 const db = require('../db');
 const {
-  SYSTEM_COLUMNS, DEFAULT_COLUMNS, DEFAULT_EXTRA_COLUMNS, DEFAULT_STATUS_LABELS, DEFAULT_VIEWS,
+  SYSTEM_COLUMNS, DEFAULT_COLUMNS, DEFAULT_EXTRA_COLUMNS, DEFAULT_STATUS_LABELS, DEFAULT_VIEWS, withDefault,
 } = require('../utils/columns');
 const { boardAccess } = require('../utils/boardAccess');
 
@@ -39,10 +39,13 @@ async function addStatusLabels(q, columnId, labels = DEFAULT_STATUS_LABELS) {
 async function ensureBoardDefaults(q, boardId, createdBy = null) {
   const has = await q.query('SELECT 1 FROM board_columns WHERE board_id = $1 LIMIT 1', [boardId]);
   if (!has.rows.length) {
-    for (const [i, key] of DEFAULT_COLUMNS.entries()) await addSystemColumn(q, boardId, key, i + 1, createdBy);
-    // A business board also says which department each task is in, right after the task.
+    // A business board also says which department each task is in, right after the task; departments belong to a
+    // business, so a personal board leaves that column out.
     const owner = await q.query('SELECT business_id FROM boards WHERE id = $1', [boardId]);
-    if (owner.rows[0]?.business_id) await addSystemColumn(q, boardId, 'department', 0, createdBy);
+    for (const [i, key] of DEFAULT_COLUMNS.entries()) {
+      if (key === 'department' && !owner.rows[0]?.business_id) continue;
+      await addSystemColumn(q, boardId, key, i + 1, createdBy);
+    }
     for (const [i, c] of DEFAULT_EXTRA_COLUMNS.entries()) {
       await q.query(
         'INSERT INTO board_columns (board_id, kind, title, width, sort_order, settings, created_by) VALUES ($1, $2, $3, $4, $5, $6, $7)',
@@ -112,6 +115,80 @@ async function backfillBoards(q, { log = console.log } = {}) {
   await q.query(
     `UPDATE todo_sections s SET board_id = bd.id FROM boards bd
      WHERE bd.business_id = s.business_id AND bd.is_default AND s.board_id IS NULL AND s.business_id IS NOT NULL`
+  );
+}
+
+/**
+ * Check and save a column's default once the column (and, for a status, its labels) exists. A status default
+ * may be given by name ({ label: 'Done' }). Returns the column with its final settings.
+ */
+async function settleDefault(q, col, known = {}) {
+  const settings = { ...(col.settings || {}) };
+  if (settings.default === undefined) return col;
+  const ctx = { ...known };
+  if (col.kind === 'status') {
+    const labels = (await q.query('SELECT id, label FROM status_labels WHERE column_id = $1 AND archived_at IS NULL', [col.id])).rows;
+    ctx.labelIds = labels.map((l) => l.id);
+    const name = settings.default?.label;
+    if (name !== undefined) {
+      settings.default = labels.find((l) => l.label.toLowerCase() === String(name).trim().toLowerCase())?.id ?? null;
+    }
+  }
+  const final = withDefault(col.kind, settings, ctx).settings;
+  return (await q.query('UPDATE board_columns SET settings = $2 WHERE id = $1 RETURNING *', [col.id, final])).rows[0];
+}
+
+/** Give the tasks already on the board a new column's default. Tasks that arrive later: applyPropertyDefaults. */
+async function backfillDefault(q, board, col) {
+  if (col.system_key || col.settings?.default === undefined) return;
+  const value = JSON.stringify(col.settings.default);
+  if (board.kind === 'my_todos') {
+    await q.query(
+      `INSERT INTO item_values (todo_id, column_id, value)
+       SELECT t.id, $1, $2::jsonb FROM todos t JOIN todo_members m ON m.todo_id = t.id AND m.user_id = $3
+        WHERE t.business_id IS NULL AND ($4::int IS NULL OR m.list_id = $4)
+       ON CONFLICT (todo_id, column_id) DO NOTHING`,
+      [col.id, value, board.owner_id, col.group_id]
+    );
+    return;
+  }
+  await q.query(
+    `INSERT INTO item_values (todo_id, column_id, value)
+     SELECT t.id, $1, $2::jsonb FROM todos t LEFT JOIN todos p ON p.id = t.parent_id
+      WHERE t.board_id = $3 AND ($4::int IS NULL OR COALESCE(p.business_section_id, t.business_section_id) = $4)
+     ON CONFLICT (todo_id, column_id) DO NOTHING`,
+    [col.id, value, board.id, col.group_id]
+  );
+}
+
+/**
+ * A task that has just arrived on a board (made, copied or moved there) starts with the board's default values.
+ * A personal to-do also gets those of each member's own "My to-dos" board. A value it already has is kept.
+ */
+async function applyPropertyDefaults(q, todoIds) {
+  const ids = [].concat(todoIds).filter(Boolean);
+  if (!ids.length) return;
+  await q.query(
+    `INSERT INTO item_values (todo_id, column_id, value)
+     SELECT x.todo_id, c.id, c.settings -> 'default'
+       FROM (
+         SELECT t.id AS todo_id, t.board_id, COALESCE(p.business_section_id, t.business_section_id) AS group_id
+           FROM todos t LEFT JOIN todos p ON p.id = t.parent_id
+          WHERE t.id = ANY($1::int[]) AND t.board_id IS NOT NULL
+         UNION
+         SELECT t.id, b.id, m.list_id
+           FROM todos t
+           JOIN todo_members m ON m.todo_id = t.id
+           JOIN boards b ON b.owner_id = m.user_id AND b.kind = 'my_todos'
+          WHERE t.id = ANY($1::int[]) AND t.business_id IS NULL
+       ) x
+       JOIN board_columns c ON c.board_id = x.board_id AND (c.group_id IS NULL OR c.group_id = x.group_id)
+      WHERE c.archived_at IS NULL AND c.system_key IS NULL AND c.settings -> 'default' IS NOT NULL
+        AND (c.kind <> 'status' OR EXISTS (
+          SELECT 1 FROM status_labels l WHERE l.column_id = c.id AND l.archived_at IS NULL
+             AND l.id::text = c.settings -> 'default' ->> 'label_id'))
+     ON CONFLICT (todo_id, column_id) DO NOTHING`,
+    [ids]
   );
 }
 
@@ -197,6 +274,9 @@ async function boardsFor(actor, { archived = false } = {}) {
 }
 
 module.exports = {
+  settleDefault,
+  backfillDefault,
+  applyPropertyDefaults,
   ensureMyTodosBoard,
   addSystemColumn,
   addStatusLabels,

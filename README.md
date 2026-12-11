@@ -213,7 +213,7 @@ A person is "below target" when their open top-level accepted tasks (not in thei
 ### Google Meet (`/api/google`, `/api/meetings`, migration 083)
 Meetings are made with one company Google account, named in `GOOGLE_ALLOWED_ACCOUNT` (Workspace, or that exact Gmail address; setup: [docs/google-meet-setup.md](docs/google-meet-setup.md)). `GET /api/google/status`; administrators (`manage_meetings`) `POST /api/google/connect` (returns the Google address), `DELETE /api/google/connection`; Google returns to `GET /api/google/oauth/callback`. `GET /api/meetings?task_id=|project_id=|when=upcoming|past`, `GET /api/meetings/people`, `GET /api/meetings/:id?refresh=1`, `POST /api/meetings` `{ task_id | project_id, title?, description?, starts_at?, minutes?, participant_ids?, participant_emails?, request_key? }`, `PUT /api/meetings/:id`, `POST /api/meetings/:id/cancel`. Scheduling needs work rights on the task or project (board); the creator, whoever may edit the task or manage the board, and administrators change or cancel. The refresh token is stored encrypted (`GOOGLE_TOKEN_KEY`) and never sent to the app.
 
-### Branch hierarchy (`/api/hierarchy`, migration 087)
+### Branch hierarchy (`/api/hierarchy`, migration 094)
 
 Organization → Business → Region → Branch → Department → Team → Project → Task → Sub-task. Region, team and project are optional, and a task may sit at any level.
 

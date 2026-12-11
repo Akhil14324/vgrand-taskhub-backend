@@ -11,7 +11,7 @@ const hierarchy = require('../services/hierarchy');
 const rules = require('../utils/hierarchy');
 
 /**
- * /api/hierarchy: business -> region -> branch -> department -> team -> project (migration 087).
+ * /api/hierarchy: business -> region -> branch -> department -> team -> project (migration 094).
  * Every route checks the caller's scope here on the server; roles are described in utils/hierarchy.js.
  *
  *   GET    /tree                                     what I may see, with open task counts and what I may change

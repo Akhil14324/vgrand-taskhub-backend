@@ -1,4 +1,4 @@
--- Migration: 087_branch_hierarchy.sql
+-- Migration: 094_branch_hierarchy.sql
 -- Organisation -> business -> region -> branch -> department -> team -> project -> task -> sub-task.
 -- Region, team and project are optional. A branch is a `sites` row (migration 053).
 -- Additive: existing rows keep NULL in every new column, so who can see existing tasks does not change.
@@ -180,3 +180,11 @@ BEGIN
     EXECUTE format('CREATE TRIGGER trg_archive_deleted BEFORE DELETE ON %I FOR EACH ROW EXECUTE FUNCTION archive_deleted_row()', t);
   END LOOP;
 END $$;
+
+-- Same lock-down as the other tables (migration 087_lock_down_public_tables): the server owns them and is not affected.
+ALTER TABLE regions ENABLE ROW LEVEL SECURITY;
+ALTER TABLE region_managers ENABLE ROW LEVEL SECURITY;
+ALTER TABLE teams ENABLE ROW LEVEL SECURITY;
+ALTER TABLE team_members ENABLE ROW LEVEL SECURITY;
+ALTER TABLE projects ENABLE ROW LEVEL SECURITY;
+ALTER TABLE project_sites ENABLE ROW LEVEL SECURITY;

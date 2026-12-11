@@ -87,7 +87,8 @@ async function restoreFromRecycle(actor, id, { beforeCommit = null } = {}, d = r
         if (!back.has(Number(r.data.todo_id))) continue;
         await client.query('SAVEPOINT one');
         try {
-          const ins = await client.query(`INSERT INTO ${t} SELECT * FROM jsonb_populate_record(NULL::${t}, $1) ON CONFLICT DO NOTHING RETURNING 1`, [r.data]);
+          const clash = t === 'item_values' ? 'ON CONFLICT (todo_id, column_id) DO UPDATE SET value = EXCLUDED.value, updated_by = EXCLUDED.updated_by, updated_at = EXCLUDED.updated_at' : 'ON CONFLICT DO NOTHING';
+          const ins = await client.query(`INSERT INTO ${t} SELECT * FROM jsonb_populate_record(NULL::${t}, $1) ${clash} RETURNING 1`, [r.data]);
           if (ins.rows.length) restored.push(r.id);
           await client.query('RELEASE SAVEPOINT one');
         } catch {
