@@ -11,6 +11,7 @@ const { cleanFeatures } = require('../utils/features');
 const { cleanBuddy } = require('../utils/buddyProfile');
 const { isTableKey, cleanColumnOrder } = require('../utils/columnOrder');
 const { cleanSortPrefs } = require('../utils/sortPrefs');
+const { cleanGroupFilter, isGroupKey } = require('../utils/groupFilterPrefs');
 
 const router = express.Router();
 
@@ -419,6 +420,43 @@ router.put('/me/sort-preferences/:key', authenticate, async (req, res, next) => 
       );
     }
     res.json({ prefs });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// GET /api/users/me/group-filters — the viewer's own filter for each board group: { filters: { tableKey: { groupKey } } }
+router.get('/me/group-filters', authenticate, async (req, res, next) => {
+  try {
+    const rows = (await db.query('SELECT table_key, group_key, filter FROM user_group_filters WHERE user_id = $1', [req.user.id])).rows;
+    const filters = {};
+    for (const r of rows) {
+      if (!filters[r.table_key]) filters[r.table_key] = {};
+      filters[r.table_key][r.group_key] = r.filter;
+    }
+    res.json({ filters });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// PUT /api/users/me/group-filters/:key { group, filter } — save one group's filter; null or no rules removes it.
+// Only a preference of the viewer's: it grants nothing, and the tasks it narrows are the ones they can already see.
+router.put('/me/group-filters/:key', authenticate, async (req, res, next) => {
+  try {
+    const { group } = req.body;
+    const filter = cleanGroupFilter(req.body.filter);
+    if (!isTableKey(req.params.key) || !isGroupKey(group) || !filter) return res.status(400).json({ error: 'That is not a group filter' });
+    if (!filter.rules) {
+      await db.query('DELETE FROM user_group_filters WHERE user_id = $1 AND table_key = $2 AND group_key = $3', [req.user.id, req.params.key, group]);
+    } else {
+      await db.query(
+        `INSERT INTO user_group_filters (user_id, table_key, group_key, filter) VALUES ($1, $2, $3, $4::jsonb)
+         ON CONFLICT (user_id, table_key, group_key) DO UPDATE SET filter = EXCLUDED.filter, updated_at = NOW()`,
+        [req.user.id, req.params.key, group, JSON.stringify(filter)]
+      );
+    }
+    res.json({ filter });
   } catch (err) {
     next(err);
   }
