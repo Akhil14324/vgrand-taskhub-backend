@@ -136,7 +136,11 @@ router.get('/todos/:id', authenticate, requireMonitor, async (req, res, next) =>
     const subtasks = stepIds.length
       ? await listTodos(through, { where: 't.id = ANY($5::int[])', params: [stepIds], watching: 'any', dumped: 'any', tail: 'ORDER BY t.created_at, t.id' })
       : [];
-    res.json({ todo, subtasks, ...(await buildTimeline(todo)) });
+    // The task's board properties, read-only, as the person watched sees them.
+    const watched = await loadActor(through);
+    const { propertiesFor } = require('./boards');
+    const properties = watched ? await propertiesFor(todo, watched, { readOnly: true }) : null;
+    res.json({ todo, subtasks, properties, ...(await buildTimeline(todo)) });
   } catch (err) {
     next(err);
   }
