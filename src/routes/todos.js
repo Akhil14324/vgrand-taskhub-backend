@@ -5,7 +5,7 @@ const { authenticate } = require('../middleware/auth');
 const { sanitizeText } = require('../middleware/sanitize');
 const { notify, emitToUsers } = require('../utils/notify');
 const { stepGoUrl } = require('../utils/quickAction');
-const { resolveMentions } = require('../utils/mentions');
+const { resolveMentions, stripOwnerMentions } = require('../utils/mentions');
 const { deliverMessage } = require('../services/chatDelivery');
 const { todayInAppZone, nextOccurrence, APP_TIMEZONE } = require('../utils/recurrence');
 const { completionSnapshot } = require('../utils/timeline');
@@ -415,6 +415,19 @@ async function createTodoCore(actor, body, { quiet = false } = {}) {
   const dueDate = parseDate(body.due_date) || (recurrence ? todayInAppZone() : null);
   const dueTime = parseTime(body.due_time);
 
+  // "@ravi send the invoice": once Ravi owns it, the Owner column says so and the tag leaves the title. Mentions are
+  // still read from the title as typed (below).
+  let owners = delegates;
+  if (!owners.length) {
+    let ownerIds = [];
+    if (businessId) ownerIds = assignTo && reviewState === 'accepted' ? [assignTo] : [];
+    else if (!parent) {
+      ownerIds = assignTo ? [assignTo] : (await resolveMentions(title, body.mention_ids)).map((m) => m.id).filter((id) => id !== actor.id);
+    }
+    owners = ownerIds.length ? (await db.query('SELECT username, name FROM users WHERE id = ANY($1::int[])', [ownerIds])).rows : [];
+  }
+  const shownTitle = stripOwnerMentions(title, owners);
+
   const remind = parseReminder(body);
   const inserted = await db.query(
     `INSERT INTO todos (created_by, title, notes, due_date, due_time, priority, recurrence,
@@ -425,7 +438,7 @@ async function createTodoCore(actor, body, { quiet = false } = {}) {
              CASE WHEN $13::int IS NOT NULL THEN NOW() END, $14, $15, $16, $17, $18, $19, $20, $21)
      RETURNING id, title, business_id`,
     [
-      actor.id, title, notes || '', dueDate, dueTime, parsePriority(body.priority), recurrence,
+      actor.id, shownTitle, notes || '', dueDate, dueTime, parsePriority(body.priority), recurrence,
       parent ? parent.id : null, parseLabels(body.labels), parseDate(body.deadline_date),
       parseDuration(body.duration_minutes), dueTime ? parseOffsets(body.reminder_offsets) : [],
       assigneeId, businessId, sourceBusinessId, requiresApproval, reviewState,
@@ -472,7 +485,7 @@ async function createTodoCore(actor, body, { quiet = false } = {}) {
 
   await logEvent({
     todoId: todo.id, userId: actor.id, subjectId: assigneeId || actor.id, kind: 'created',
-    meta: { title, parent_id: parent ? parent.id : null, business_id: businessId, review_state: reviewState },
+    meta: { title: shownTitle, parent_id: parent ? parent.id : null, business_id: businessId, review_state: reviewState },
   });
   if (placed) {
     await departments.save(actor, { id: todo.id, business_id: businessId, assignee_id: assigneeId }, { business_id: businessId, department_id: null }, placed);
@@ -489,7 +502,7 @@ async function createTodoCore(actor, body, { quiet = false } = {}) {
         title: delegates.length > 1
           ? `${urgent}${actor.name} gave you and ${others.join(', ')} a to-do`
           : `${urgent}${actor.name} assigned you a to-do`,
-        body: title,
+        body: shownTitle,
         data: { todoId: todo.id },
       });
     }
@@ -515,14 +528,14 @@ async function createTodoCore(actor, body, { quiet = false } = {}) {
       await notify(approvers, {
         type: 'todo_proposed',
         title: `${actor.name} proposed a task`,
-        body: `${title} · ${business.name}`,
+        body: `${shownTitle} · ${business.name}`,
         data: { todoId: todo.id },
       });
     } else if (assigneeId && assigneeId !== actor.id) {
       await notify([assigneeId], {
         type: 'todo_assigned',
         title: `${urgent}${actor.name} assigned you a task`,
-        body: `${title} · ${business.name}`,
+        body: `${shownTitle} · ${business.name}`,
         data: { todoId: todo.id },
       });
     } else if (!assigneeId && !parent) {
