@@ -61,7 +61,7 @@ router.post('/:id(\\d+)/step-review', authenticate, async (req, res, next) => {
         ? (await db.query(`SELECT id, name FROM users WHERE id = $1 AND status != 'inactive'`, [userId])).rows[0]
         : null;
       if (!target) return res.status(400).json({ error: 'Pick who takes it from here' });
-      if (parent.business_id && !(await isAssignable(target.id, parent.business_id))) {
+      if (parent.business_id && !(await isAssignable(target.id, parent.business_id, { actorId: req.user.id, todoId: parent.id }))) {
         return res.status(400).json({ error: 'That person is not part of this business' });
       }
     }

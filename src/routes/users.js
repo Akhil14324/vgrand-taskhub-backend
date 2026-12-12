@@ -9,6 +9,9 @@ const { setMemberships, syncLeaderGroups, deactivateUser } = require('../service
 const { notify } = require('../utils/notify');
 const { cleanFeatures } = require('../utils/features');
 const { cleanBuddy } = require('../utils/buddyProfile');
+const { isTableKey, cleanColumnOrder } = require('../utils/columnOrder');
+const { cleanSortPrefs } = require('../utils/sortPrefs');
+const { cleanGroupFilter, isGroupKey } = require('../utils/groupFilterPrefs');
 
 const router = express.Router();
 
@@ -357,6 +360,103 @@ router.put('/me/preferences', authenticate, async (req, res, next) => {
       [JSON.stringify(patch), req.user.id]
     );
     res.json({ preferences: result.rows[0]?.preferences || {} });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// GET /api/users/me/column-orders — the viewer's own column order for each table view they have rearranged
+router.get('/me/column-orders', authenticate, async (req, res, next) => {
+  try {
+    const rows = (await db.query('SELECT table_key, column_order FROM user_column_orders WHERE user_id = $1', [req.user.id])).rows;
+    res.json({ orders: Object.fromEntries(rows.map((r) => [r.table_key, r.column_order])) });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// PUT /api/users/me/column-orders/:key { order } — save one table's order; null or [] goes back to the default
+router.put('/me/column-orders/:key', authenticate, async (req, res, next) => {
+  try {
+    const order = cleanColumnOrder(req.body.order);
+    if (!isTableKey(req.params.key) || !order) return res.status(400).json({ error: 'That is not a column order' });
+    if (!order.length) {
+      await db.query('DELETE FROM user_column_orders WHERE user_id = $1 AND table_key = $2', [req.user.id, req.params.key]);
+    } else {
+      await db.query(
+        `INSERT INTO user_column_orders (user_id, table_key, column_order) VALUES ($1, $2, $3::jsonb)
+         ON CONFLICT (user_id, table_key) DO UPDATE SET column_order = EXCLUDED.column_order, updated_at = NOW()`,
+        [req.user.id, req.params.key, JSON.stringify(order)]
+      );
+    }
+    res.json({ order });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// GET /api/users/me/sort-preferences — the viewer's own sorting for each table view they have sorted
+router.get('/me/sort-preferences', authenticate, async (req, res, next) => {
+  try {
+    const rows = (await db.query('SELECT table_key, prefs FROM user_sort_preferences WHERE user_id = $1', [req.user.id])).rows;
+    res.json({ preferences: Object.fromEntries(rows.map((r) => [r.table_key, r.prefs])) });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// PUT /api/users/me/sort-preferences/:key { prefs } — save one table's sorting; null or {} goes back to the default
+router.put('/me/sort-preferences/:key', authenticate, async (req, res, next) => {
+  try {
+    const prefs = cleanSortPrefs(req.body.prefs);
+    if (!isTableKey(req.params.key) || !prefs) return res.status(400).json({ error: 'That is not a sorting preference' });
+    if (!Object.keys(prefs).length) {
+      await db.query('DELETE FROM user_sort_preferences WHERE user_id = $1 AND table_key = $2', [req.user.id, req.params.key]);
+    } else {
+      await db.query(
+        `INSERT INTO user_sort_preferences (user_id, table_key, prefs) VALUES ($1, $2, $3::jsonb)
+         ON CONFLICT (user_id, table_key) DO UPDATE SET prefs = EXCLUDED.prefs, updated_at = NOW()`,
+        [req.user.id, req.params.key, JSON.stringify(prefs)]
+      );
+    }
+    res.json({ prefs });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// GET /api/users/me/group-filters — the viewer's own filter for each board group: { filters: { tableKey: { groupKey } } }
+router.get('/me/group-filters', authenticate, async (req, res, next) => {
+  try {
+    const rows = (await db.query('SELECT table_key, group_key, filter FROM user_group_filters WHERE user_id = $1', [req.user.id])).rows;
+    const filters = {};
+    for (const r of rows) {
+      if (!filters[r.table_key]) filters[r.table_key] = {};
+      filters[r.table_key][r.group_key] = r.filter;
+    }
+    res.json({ filters });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// PUT /api/users/me/group-filters/:key { group, filter } — save one group's filter; null or no rules removes it.
+// Only a preference of the viewer's: it grants nothing, and the tasks it narrows are the ones they can already see.
+router.put('/me/group-filters/:key', authenticate, async (req, res, next) => {
+  try {
+    const { group } = req.body;
+    const filter = cleanGroupFilter(req.body.filter);
+    if (!isTableKey(req.params.key) || !isGroupKey(group) || !filter) return res.status(400).json({ error: 'That is not a group filter' });
+    if (!filter.rules) {
+      await db.query('DELETE FROM user_group_filters WHERE user_id = $1 AND table_key = $2 AND group_key = $3', [req.user.id, req.params.key, group]);
+    } else {
+      await db.query(
+        `INSERT INTO user_group_filters (user_id, table_key, group_key, filter) VALUES ($1, $2, $3, $4::jsonb)
+         ON CONFLICT (user_id, table_key, group_key) DO UPDATE SET filter = EXCLUDED.filter, updated_at = NOW()`,
+        [req.user.id, req.params.key, group, JSON.stringify(filter)]
+      );
+    }
+    res.json({ filter });
   } catch (err) {
     next(err);
   }

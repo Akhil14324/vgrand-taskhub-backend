@@ -4,8 +4,12 @@ const { levelWithDesignation, nextApprovers, actorLevelIn } = require('../utils/
 /** Deepest a to-do may be nested (a top-level to-do is depth 0). Generous, but stops runaway trees. */
 const MAX_DEPTH = 8;
 
-/** Can this person be given work in the business? (a member, or leadership) */
-async function isAssignable(userId, businessId) {
+/**
+ * Can this person be given work in the business? (a member, or leadership)
+ * With `at` = { actorId, todoId } or { actorId, siteId, departmentId, teamId, projectId }, a branch task goes to
+ * someone outside the branch only when the giver has authority there (a scoped role, or runs the business).
+ */
+async function isAssignable(userId, businessId, at = null) {
   const result = await db.query(
     `SELECT u.id FROM users u
      LEFT JOIN user_businesses ub ON ub.user_id = u.id AND ub.business_id = $2
@@ -13,7 +17,22 @@ async function isAssignable(userId, businessId) {
        AND (ub.user_id IS NOT NULL OR u.org_level IS NOT NULL OR u.role IN ('admin', 'super_admin'))`,
     [userId, businessId]
   );
-  return result.rows.length > 0;
+  if (!result.rows.length) return false;
+  if (!at || userId === at.actorId || !(at.todoId || at.siteId)) return true;
+  const found = at.todoId
+    ? (await db.query(
+      `SELECT site_id, team_id, project_id, hierarchy_task_department(id) AS department_id FROM todos WHERE id = $1`, [at.todoId]
+    )).rows[0]
+    : { site_id: at.siteId, team_id: at.teamId, project_id: at.projectId, department_id: at.departmentId };
+  if (!found?.site_id) return true;
+  const allowed = await db.query(
+    `SELECT hierarchy_can_see($1, $2, $3, $4)
+         OR hierarchy_level($5, $3, $6, $7) IS NOT NULL
+         OR EXISTS (SELECT 1 FROM users u LEFT JOIN user_businesses ub ON ub.user_id = u.id AND ub.business_id = $2
+                    WHERE u.id = $5 AND (u.org_level IS NOT NULL OR u.role IN ('admin', 'super_admin') OR ub.designation IN ('head', 'manager'))) AS ok`,
+    [userId, businessId, found.site_id, found.project_id || null, at.actorId, found.department_id || null, found.team_id || null]
+  );
+  return !!allowed.rows[0]?.ok;
 }
 
 /**

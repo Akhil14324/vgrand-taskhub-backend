@@ -20,7 +20,7 @@ async function sendOverdueNotifications() {
     // CURRENT_DATE is evaluated in Postgres's session timezone; this assumes the DB
     // server and the application agree on what "today" is.
     const overdueTasks = await db.query(
-      `SELECT t.id, t.title, t.due_date, t.assignee_id, t.business_id, t.created_by,
+      `SELECT t.id, t.title, t.due_date, t.assignee_id, t.business_id, t.created_by, t.site_id, t.project_id,
               b.name AS business_name
        FROM todos t
        JOIN businesses b ON b.id = t.business_id
@@ -56,7 +56,15 @@ async function sendOverdueNotifications() {
         [task.business_id]
       );
       const managers = members.rows.filter((m) => levelWithDesignation(m, m.designation) <= 5).map((m) => m.id);
-      const doers = task.assignee_id ? [task.assignee_id] : members.rows.map((m) => m.id);
+      // An unassigned branch task is for the people who may see it, not the whole business.
+      let everyone = members.rows.map((m) => m.id);
+      if (!task.assignee_id && task.site_id) {
+        everyone = (await db.query(
+          'SELECT id FROM unnest($1::int[]) AS id WHERE hierarchy_can_see(id, $2, $3, $4)',
+          [everyone, task.business_id, task.site_id, task.project_id]
+        )).rows.map((r) => r.id);
+      }
+      const doers = task.assignee_id ? [task.assignee_id] : everyone;
       const actNow = [...new Set([...doers, task.created_by, ...managers])];
 
       await notify(actNow, { type: 'overdue', title: 'Task overdue', body: message, data });

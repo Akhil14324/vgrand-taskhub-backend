@@ -421,6 +421,9 @@ async function updateTodo(actor, existing, input, d = real) {
       if (newAssignee && !(await d.isAssignable(newAssignee, existing.business_id))) {
         return { status: 400, body: { error: 'That person is not part of this business' } };
       }
+      if (newAssignee && !(await d.isAssignable(newAssignee, existing.business_id, { actorId: actor.id, todoId: existing.id }))) {
+        return { status: 403, body: { error: 'That person is in another branch. A manager of this task can give it to them.' } };
+      }
     }
   }
 

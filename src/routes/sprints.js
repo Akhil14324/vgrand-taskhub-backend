@@ -45,9 +45,9 @@ async function loadSprintDetail(actor, sprintId) {
             CASE WHEN t.done_at IS NULL THEN NULL ELSE to_char(t.done_at AT TIME ZONE $2, 'YYYY-MM-DD') END AS done_on
      FROM todos t
      LEFT JOIN users u ON u.id = t.assignee_id
-     WHERE t.sprint_id = $1
+     WHERE t.sprint_id = $1 AND hierarchy_can_see($3, t.business_id, t.site_id, t.project_id)
      ORDER BY t.is_done, t.priority, t.id`,
-    [sprint.id, tz]
+    [sprint.id, tz, actor.id]
   )).rows;
 
   const backlog = sprint.status === 'completed' ? [] : (await db.query(
@@ -55,9 +55,10 @@ async function loadSprintDetail(actor, sprintId) {
      FROM todos t
      LEFT JOIN users u ON u.id = t.assignee_id
      WHERE t.business_id = $1 AND t.sprint_id IS NULL AND NOT t.is_done AND t.review_state = 'accepted'
+       AND hierarchy_can_see($3, t.business_id, t.site_id, t.project_id)
      ORDER BY t.priority, t.due_date NULLS LAST, t.id
      LIMIT $2`,
-    [sprint.business_id, BACKLOG_LIMIT]
+    [sprint.business_id, BACKLOG_LIMIT, actor.id]
   )).rows;
 
   const today = todayInAppZone();

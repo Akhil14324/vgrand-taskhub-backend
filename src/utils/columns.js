@@ -77,10 +77,9 @@ const KINDS = {
   // The day and time a task was ticked done (its done_at), for "what was finished when". Never editable.
   // Who gave the task to the person doing it (the last assignment, else whoever made it). Filled by the server, never editable.
   assigned_by: { label: 'Assigned by', icon: 'person-add-outline', computed: true },
-  // The department the task belongs to (its own, else its main task's). Read from the task's classification, never typed.
-  department: { label: 'Department', icon: 'git-branch-outline', computed: true },
   finished_date: { label: 'Finished', icon: 'checkmark-done-outline', computed: true },
   priority: { label: 'Priority', icon: 'flag-outline', system: true },
+  department: { label: 'Department', icon: 'git-network-outline', system: true },
   dependency: { label: 'Dependency', icon: 'git-network-outline', system: true },
   time_tracking: { label: 'Time tracking', icon: 'stopwatch-outline', system: true },
   approval: { label: 'Approval', icon: 'shield-checkmark-outline', system: true },
@@ -100,6 +99,8 @@ const SYSTEM_COLUMNS = {
   deadline: { kind: 'date', title: 'Deadline', field: 'deadline_date', edit: 'put', width: 130 },
   timeline: { kind: 'timeline', title: 'Timeline', field: ['start_date', 'due_date'], edit: 'put', width: 180 },
   priority: { kind: 'priority', title: 'Priority', field: 'priority', edit: 'put', width: 120 },
+  // Business boards only; changed through PUT /departments/tasks/:todoId (services/departments.js).
+  department: { kind: 'department', title: 'Department', field: 'department_id', edit: 'department', width: 170 },
   estimate: { kind: 'numbers', title: 'Estimate', field: 'duration_minutes', edit: 'put', width: 110, settings: { unit: 'min' } },
   labels: { kind: 'tags', title: 'Labels', field: 'labels', edit: 'put', width: 160 },
   points: { kind: 'numbers', title: 'Story points', field: 'story_points', edit: 'workspace', width: 110 },
@@ -113,7 +114,6 @@ const SYSTEM_COLUMNS = {
   updated: { kind: 'last_updated', title: 'Last updated', field: 'updated_at', edit: null, width: 160 },
   entered: { kind: 'entered_date', title: 'Entered date', field: 'created_at', edit: null, width: 175 },
   assigned_by: { kind: 'assigned_by', title: 'Assigned by', field: 'assigned_by_id', edit: null, width: 150 },
-  department: { kind: 'department', title: 'Department', field: 'department_name', edit: null, width: 170 },
   finished: { kind: 'finished_date', title: 'Finished', field: 'done_at', edit: null, width: 175 },
 };
 
