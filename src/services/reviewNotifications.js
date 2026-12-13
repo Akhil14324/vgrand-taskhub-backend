@@ -1,7 +1,7 @@
 const db = require('../db');
 const { loadActor } = require('../utils/org');
 const { APP_TIMEZONE } = require('../utils/recurrence');
-const { getIO, visit } = require('../utils/notify');
+const { getIO } = require('../utils/notify');
 const { sendPushToUsers } = require('../utils/push');
 const { publish } = require('../utils/automation/bus');
 const { managerOf } = require('./taskReviews');
@@ -161,9 +161,6 @@ async function sendDue(reviewId, now = new Date()) {
   for (const { row } of out.sent) {
     if (io) io.to(`user:${row.user_id}`).emit('notification:new', row);
     publish('notification', { userId: row.user_id, type: row.type, title: row.title || '', text: row.message || '' });
-  }
-  if (out.due.kind === 'initial' && out.sent.length) {
-    visit(out.sent.map((s) => s.row.user_id), out.submittedBy, 'approval_request', { todoId: out.sent[0].row.data.todoId }).catch(() => {});
   }
   // The request that submitted the task does not wait for the devices.
   out.pushed = Promise.all(out.sent.map((s) => push(s.noticeId, s.row).catch((e) => console.error('[review-notices] push bookkeeping failed:', e.message))));
