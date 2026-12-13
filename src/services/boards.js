@@ -39,7 +39,13 @@ async function addStatusLabels(q, columnId, labels = DEFAULT_STATUS_LABELS) {
 async function ensureBoardDefaults(q, boardId, createdBy = null) {
   const has = await q.query('SELECT 1 FROM board_columns WHERE board_id = $1 LIMIT 1', [boardId]);
   if (!has.rows.length) {
-    for (const [i, key] of DEFAULT_COLUMNS.entries()) await addSystemColumn(q, boardId, key, i + 1, createdBy);
+    // A business board also says which department each task is in, right after the task; departments belong to a
+    // business, so a personal board leaves that column out.
+    const owner = await q.query('SELECT business_id FROM boards WHERE id = $1', [boardId]);
+    for (const [i, key] of DEFAULT_COLUMNS.entries()) {
+      if (key === 'department' && !owner.rows[0]?.business_id) continue;
+      await addSystemColumn(q, boardId, key, i + 1, createdBy);
+    }
     for (const [i, c] of DEFAULT_EXTRA_COLUMNS.entries()) {
       await q.query(
         'INSERT INTO board_columns (board_id, kind, title, width, sort_order, settings, created_by) VALUES ($1, $2, $3, $4, $5, $6, $7)',

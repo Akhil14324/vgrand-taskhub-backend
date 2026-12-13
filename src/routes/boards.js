@@ -682,6 +682,7 @@ router.post('/:id(\\d+)/columns', authenticate, withActor, boardParam('manage'),
     let kind, title, groupId = null;
     if (systemKey) {
       if (!SYSTEM_COLUMNS[systemKey]) return res.status(400).json({ error: 'Unknown built-in column' });
+      if (systemKey === 'department' && !board.business_id) return res.status(400).json({ error: 'Departments belong to a business, so only a business board has this column' });
     } else {
       kind = req.body.kind;
       if (!KINDS[kind] || KINDS[kind].system) return res.status(400).json({ error: 'Pick a column type' });

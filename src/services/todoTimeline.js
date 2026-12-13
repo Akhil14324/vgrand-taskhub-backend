@@ -139,6 +139,8 @@ async function assignTodo(todo, userId, actor, { silent = false, meta = null } =
      SELECT d, $2::int, NULL::int, $3::int FROM unnest($1::int[]) AS d ON CONFLICT DO NOTHING`,
     [await descendantIds(todo.id), userId, actor.id]
   );
+  // Whoever becomes accountable is no longer a co-owner (they are the owner); the old one stays on as a member.
+  await db.query('UPDATE todo_members SET is_owner = FALSE WHERE todo_id = $1 AND user_id = $2', [todo.id, userId]);
   // A fresh assignment closes any "declined" notice (the decline route writes its own after this).
   await db.query(
     'UPDATE todos SET assignee_id = $2, assigned_at = NOW(), started_at = NULL, declined_by = NULL, declined_giver = NULL, declined_at = NULL, declined_reason = NULL, declined_kind = NULL WHERE id = $1',

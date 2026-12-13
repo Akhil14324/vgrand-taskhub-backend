@@ -38,6 +38,7 @@ const {
 } = require('../services/todoInput');
 
 const departments = require('../services/departments');
+const hierarchy = require('../services/hierarchy');
 
 const router = express.Router();
 
@@ -349,16 +350,28 @@ async function createTodoCore(actor, body, { quiet = false } = {}) {
     : await resolvePlacement(actor.id, parseInt(body.list_id, 10) || null, parseInt(body.section_id, 10) || null);
   if (place.error) return { status: 404, error: place.error };
 
+  // Where a business task sits (branch, department, team, project): checked before anything is written. A sub-task
+  // always sits where its parent does.
+  let branch = null;
+  if (businessId && !parent && (body.site_id || body.team_id || body.project_id || body.department_id)) {
+    branch = await hierarchy.placementFor(actor, businessId, body);
+    if (branch.error) return branch;
+  }
+  const assignAt = parent
+    ? { actorId: actor.id, todoId: parent.id }
+    : branch ? { actorId: actor.id, siteId: branch.site_id, departmentId: branch.department_id, teamId: branch.team_id, projectId: branch.project_id } : null;
+
   let assignTo = parseInt(body.assign_to ?? body.assigned_user_id, 10) || null;
-  if (businessId && assignTo && !(await isAssignable(assignTo, businessId))) {
-    return { status: 400, error: 'That person is not part of this business' };
+  if (businessId && assignTo && !(await isAssignable(assignTo, businessId, assignAt))) {
+    return { status: 400, error: 'That person cannot be given this task (not in this business, or in another branch)' };
   }
 
   // Business & department classification (optional): checked before anything is written.
   let placed = null;
-  if (body.department_id || body.class_business_id) {
-    placed = departments.checkPlacement(actor, { business_id: businessId }, await departments.allDepartments(), {
-      business_id: businessId ? null : body.class_business_id, department_id: body.department_id,
+  const departmentId = branch ? branch.department_id : body.department_id;
+  if (departmentId || body.class_business_id) {
+    placed = departments.checkPlacement(actor, { business_id: businessId, site_id: branch?.site_id }, await departments.allDepartments(), {
+      business_id: businessId ? null : body.class_business_id, department_id: departmentId,
     });
     if (placed.error) return placed;
   }
@@ -372,7 +385,7 @@ async function createTodoCore(actor, body, { quiet = false } = {}) {
   if (businessId && !parent && !assignTo && reviewState === 'accepted') {
     const named = (await resolveMentions(title)).map((m) => m.id).filter((id) => id !== actor.id);
     const eligible = [];
-    for (const id of named) if (await isAssignable(id, businessId)) eligible.push(id);
+    for (const id of named) if (await isAssignable(id, businessId, assignAt)) eligible.push(id);
     if (eligible.length === 1) assignTo = eligible[0];
   }
 
@@ -446,6 +459,9 @@ async function createTodoCore(actor, body, { quiet = false } = {}) {
     ]
   );
   const todo = inserted.rows[0];
+  if (branch) {
+    await db.query('UPDATE todos SET site_id = $2, team_id = $3, project_id = $4 WHERE id = $1', [todo.id, branch.site_id, branch.team_id, branch.project_id]);
+  }
   if (boardId || startDate) {
     await db.query('UPDATE todos SET board_id = $1, start_date = $2 WHERE id = $3', [boardId, startDate, todo.id]);
   }

@@ -403,7 +403,7 @@ router.post('/reassign', authenticate, async (req, res, next) => {
       const todo = await getTodoFor(id, actor.id, actor);
       if (!todo || !todo.business_id) { firstError = firstError || 'Task not found'; continue; }
       if (!todo.permissions.can_assign) { firstError = firstError || 'You cannot give some of these to someone else'; continue; }
-      if (!(await isAssignable(userId, todo.business_id))) { firstError = firstError || 'That person is not part of this business'; continue; }
+      if (!(await isAssignable(userId, todo.business_id, { actorId: req.user.id, todoId: todo.id }))) { firstError = firstError || 'That person is not part of this business'; continue; }
       if (await assignTodo({ id: todo.id, title: todo.title }, userId, actor)) updated += 1;
       emitToUsers(await audienceIds(todo.id), 'todo:changed', { todoId: todo.id, action: 'updated' });
     }

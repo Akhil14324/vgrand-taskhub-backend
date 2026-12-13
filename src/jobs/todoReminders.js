@@ -46,8 +46,8 @@ async function sendTodoReminders() {
 
 /**
  * "Today is your deadline": once per to-do, on the morning of its deadline (and, if the deadline is
- * set later in the day or the server was down, as soon as it is noticed). Goes to the people on the
- * to-do; a business task goes to its assignee and creator, or everyone involved when it is open.
+ * set later in the day or the server was down, as soon as it is noticed). Goes to the people who have
+ * to do it; whoever gave it to them is told with a different title (see deadlinePeople).
  */
 async function sendDeadlineDayNotices() {
   const hour = (await db.query('SELECT EXTRACT(HOUR FROM NOW() AT TIME ZONE $1)::int AS h', [APP_TIMEZONE])).rows[0].h;
@@ -63,16 +63,27 @@ async function sendDeadlineDayNotices() {
     [today]
   );
   for (const todo of due.rows) {
-    let recipients;
-    if (todo.business_id && todo.assignee_id) recipients = [...new Set([todo.assignee_id, todo.created_by])];
-    else recipients = (await db.query('SELECT user_id FROM todo_members WHERE todo_id = $1 AND dumped_at IS NULL', [todo.id])).rows.map((m) => m.user_id);
-    await notifyWithActions(recipients, {
-      type: 'todo_deadline',
-      title: 'Today is your deadline',
-      body: todo.title,
-      data: { todoId: todo.id },
-    });
+    const members = await db.query('SELECT user_id, watching FROM todo_members WHERE todo_id = $1 AND dumped_at IS NULL', [todo.id]);
+    const { doers, givers } = deadlinePeople(todo, members.rows);
+    const notice = { type: 'todo_deadline', body: todo.title, data: { todoId: todo.id } };
+    // The Android app rings its alarm on exactly this title, so only the people who have to do it get it.
+    await notifyWithActions(doers, { ...notice, title: 'Today is your deadline' });
+    await notifyWithActions(givers, { ...notice, title: 'A task you gave is due today' });
   }
+}
+
+/**
+ * Who has to do a to-do (doers) and who gave it and only follows it (givers). A business task with an assignee: the
+ * assignee does it and its creator gave it. Otherwise the people on it do it, except those only watching.
+ */
+function deadlinePeople(todo, members) {
+  if (todo.business_id && todo.assignee_id) {
+    return { doers: [todo.assignee_id], givers: [todo.created_by].filter((id) => id && id !== todo.assignee_id) };
+  }
+  return {
+    doers: members.filter((m) => !m.watching).map((m) => m.user_id),
+    givers: members.filter((m) => m.watching).map((m) => m.user_id),
+  };
 }
 
 /**
@@ -198,4 +209,4 @@ function scheduleTodoReminders() {
   setInterval(sendTodoReminders, INTERVAL_MS);
 }
 
-module.exports = { scheduleTodoReminders, sendTodoReminders, sendDeadlineDayNotices, sendSnoozedReminders, notifyWithActions, nextReminderDate };
+module.exports = { scheduleTodoReminders, sendTodoReminders, sendDeadlineDayNotices, sendSnoozedReminders, notifyWithActions, nextReminderDate, deadlinePeople };

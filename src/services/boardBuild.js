@@ -91,6 +91,7 @@ async function buildBoard(actor, place, def, { withItems = true, createTodoCore 
   const cols = [];
   let order = 0;
   for (const c of def.columns || []) {
+    if (c.system_key === 'department' && !board.business_id) continue; // departments belong to a business
     order += 1;
     let col;
     if (c.system_key) {
@@ -116,6 +117,9 @@ async function buildBoard(actor, place, def, { withItems = true, createTodoCore 
   if (!cols.some((c) => c.system_key === 'status')) {
     // Every board can say where each item stands.
     cols.push(await addSystemColumn(db, board.id, 'status', order + 1, actor.id));
+  }
+  if (board.business_id && !cols.some((c) => c.system_key === 'department' || String(c.title).trim().toLowerCase() === 'department')) {
+    cols.push(await addSystemColumn(db, board.id, 'department', 0, actor.id));
   }
 
   const views = def.views?.length ? def.views : [{ kind: 'table', name: 'Main table' }, { kind: 'kanban', name: 'Kanban' }, { kind: 'dashboard', name: 'Dashboard' }];
