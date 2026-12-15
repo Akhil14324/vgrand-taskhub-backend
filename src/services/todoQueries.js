@@ -57,7 +57,11 @@ const TODO_SELECT = `
          ${needsReviewSql('t')} AS needs_review,
          (SELECT json_build_object('id', lr.id, 'status', lr.status, 'kind', lr.decision_kind, 'note', LEFT(lr.decision_note, 500),
                    'by', COALESCE(lr.decided_by_name, lr.reviewer_name), 'at', lr.decided_at, 'new_due_date', lr.new_due_date,
-                   'reviewer_id', lr.reviewer_id)
+                   'reviewer_id', lr.reviewer_id,
+                   -- The photos and PDFs the reviewer attached to this decision (rework evidence, migration 102).
+                   'files', (SELECT json_agg(json_build_object('id', ra.id, 'url', ra.url, 'filename', ra.filename, 'mime', ra.mime,
+                                                               'size', ra.size_bytes) ORDER BY ra.id)
+                             FROM todo_attachments ra WHERE ra.review_id = lr.id AND ra.draft = FALSE))
           FROM task_reviews lr WHERE lr.todo_id = t.id AND lr.status <> 'withdrawn' AND (lr.status <> 'pending' OR t.status = 'in_review')
           ORDER BY lr.id DESC LIMIT 1) AS last_review,
          (SELECT COUNT(*)::int FROM todo_blockers bl WHERE bl.todo_id = t.id AND bl.resolved_at IS NULL) AS open_blocker_count,

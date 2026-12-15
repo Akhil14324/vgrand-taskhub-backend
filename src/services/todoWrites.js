@@ -562,13 +562,15 @@ async function reorderTodos(actor, input, d = real) {
  * DELETE /api/collab/attachments/:id — the uploader, the to-do's creator, or whoever may edit it.
  */
 async function deleteAttachment(actor, attachmentId, d = real) {
-  const found = await d.db.query('SELECT id, todo_id, user_id FROM todo_attachments WHERE id = $1', [attachmentId]);
+  const found = await d.db.query('SELECT id, todo_id, user_id, review_id, draft FROM todo_attachments WHERE id = $1', [attachmentId]);
   const row = found.rows[0];
   const todo = row ? await d.getTodoFor(row.todo_id, actor.id, actor) : null;
   if (!row || !todo) return { status: 404, body: { error: 'File not found' } };
   if (row.user_id !== actor.id && todo.created_by !== actor.id && !todo.permissions.can_edit) {
     return { status: 403, body: { error: 'You can only remove your own files' } };
   }
+  // A reviewer's evidence for a decision that was sent stays with that round of review.
+  if (row.review_id && !row.draft) return { status: 409, body: { error: 'This file explains a review decision, so it stays in the review history' } };
   // What was sent for review stays, so every earlier submission can still be seen as it was.
   const sent = await d.db.query('SELECT 1 FROM task_reviews WHERE todo_id = $1 AND attachment_ids @> to_jsonb($2::int) LIMIT 1', [row.todo_id, row.id]);
   if (sent.rows.length) return { status: 409, body: { error: 'This file was sent for review, so it stays in the review history' } };
@@ -634,7 +636,7 @@ async function addComment(actor, existing, input, d = real) {
   );
   if (attachmentIds.length) {
     await d.db.query(
-      'UPDATE todo_attachments SET comment_id = $1, draft = FALSE WHERE id = ANY($2::int[]) AND todo_id = $3 AND user_id = $4 AND comment_id IS NULL',
+      'UPDATE todo_attachments SET comment_id = $1, draft = FALSE WHERE id = ANY($2::int[]) AND todo_id = $3 AND user_id = $4 AND comment_id IS NULL AND review_id IS NULL',
       [inserted.rows[0].id, attachmentIds, existing.id, actor.id]
     );
   }

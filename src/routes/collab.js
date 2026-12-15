@@ -5,7 +5,9 @@ const { emitToUsers } = require('../utils/notify');
 const { loadActor } = require('../utils/org');
 const { getTodoFor, audienceIds } = require('../services/todoQueries');
 const { deleteAttachment } = require('../services/todoWrites');
+const fs = require('fs');
 const { uploadOne, storeUpload, MAX_SIZE } = require('../utils/uploads');
+const { evidenceProblem } = require('../services/reviewEvidence');
 
 const router = express.Router();
 
@@ -38,7 +40,8 @@ const REACTION_SUMMARY = (table, key) => `
 
 const ATTACHMENT_COLUMNS = 'id, todo_id, comment_id, user_id, url, filename, mime, size_bytes AS size, created_at';
 
-// GET /api/collab/todos/:id — reactions on the to-do and the files attached to it directly
+// GET /api/collab/todos/:id — reactions on the to-do and the files attached to it directly (a reviewer's rework
+// evidence is shown with its round of review, not here)
 router.get('/todos/:id(\\d+)', authenticate, async (req, res, next) => {
   try {
     const actor = await actorOf(req, res);
@@ -48,7 +51,7 @@ router.get('/todos/:id(\\d+)', authenticate, async (req, res, next) => {
     const [reactions, files] = await Promise.all([
       db.query(REACTION_SUMMARY('todo_reactions', 'todo_id'), [todo.id, actor.id]),
       db.query(
-        `SELECT ${ATTACHMENT_COLUMNS} FROM todo_attachments WHERE todo_id = $1 AND comment_id IS NULL AND draft = FALSE ORDER BY id`,
+        `SELECT ${ATTACHMENT_COLUMNS} FROM todo_attachments WHERE todo_id = $1 AND comment_id IS NULL AND review_id IS NULL AND draft = FALSE ORDER BY id`,
         [todo.id]
       ),
     ]);
@@ -134,8 +137,9 @@ async function addToFilesCells(todo, attachmentId, actorId) {
   return cols.length;
 }
 
-// POST /api/collab/todos/:id/attachments?for=task|comment[&cell=files] — multipart "file"
-// "comment" files stay drafts until the comment that carries them is posted. `cell=files` (Quick add) also puts the
+// POST /api/collab/todos/:id/attachments?for=task|comment|review[&cell=files] — multipart "file"
+// "comment" files stay drafts until the comment that carries them is posted. "review" files are work evidence for
+// Submit for review: photos and PDFs only (services/reviewEvidence.js), drafts until POST /api/reviews sends them. `cell=files` (Quick add) also puts the
 // file in the task's board Files cell; only someone who may change the task (or made it) can do that.
 router.post('/todos/:id(\\d+)/attachments', authenticate, (req, res, next) => {
   uploadOne(req, res, (err) => {
@@ -150,8 +154,14 @@ router.post('/todos/:id(\\d+)/attachments', authenticate, (req, res, next) => {
     const todo = await visible(req, res, actor, req.params.id);
     if (!todo) return;
     if (!req.file) return res.status(400).json({ error: 'Choose a file' });
+    const forReview = req.query.for === 'review';
+    const refused = forReview ? evidenceProblem(req.file) : null;
+    if (refused) {
+      if (req.file.path) fs.promises.unlink(req.file.path).catch(() => {});
+      return res.status(400).json({ error: refused });
+    }
     const stored = await storeUpload(req, 'todos');
-    const draft = req.query.for === 'comment';
+    const draft = req.query.for === 'comment' || forReview;
     const row = await db.query(
       `INSERT INTO todo_attachments (todo_id, user_id, url, filename, mime, size_bytes, draft)
        VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING ${ATTACHMENT_COLUMNS}`,

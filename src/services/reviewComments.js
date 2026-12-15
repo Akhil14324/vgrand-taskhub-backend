@@ -31,7 +31,10 @@ function buildThread(rounds, comments) {
   const items = [];
   for (const r of rounds) {
     if (r.submit_note) {
-      items.push({ key: `s${r.id}`, at: r.submitted_at, user_id: r.submitted_by, name: r.submitter_name, role: 'employee', kind: 'submitted', body: r.submit_note, round: r.round });
+      items.push({ key: `s${r.id}`, at: r.submitted_at, user_id: r.submitted_by, name: r.submitter_name, role: 'employee', kind: 'submitted', body: r.submit_note, round: r.round, files: r.submitted_files || [] });
+    } else if (r.submitted_files?.length) {
+      // Files sent with no note still show in the conversation, as the employee's submission.
+      items.push({ key: `s${r.id}`, at: r.submitted_at, user_id: r.submitted_by, name: r.submitter_name, role: 'employee', kind: 'submitted', body: '', round: r.round, files: r.submitted_files });
     }
     // A withdrawn round's note is written by the app, not by a person.
     if (r.decision_note && r.status !== 'withdrawn') {
@@ -39,6 +42,7 @@ function buildThread(rounds, comments) {
       items.push({
         key: `d${r.id}`, at: r.decided_at, user_id: r.decided_by || r.reviewer_id, name: r.decided_by_name || r.reviewer_name,
         role: 'reviewer', kind, body: r.decision_note, round: r.round, new_due_date: r.new_due_date || null,
+        files: r.decision_files || [],
       });
     }
   }
