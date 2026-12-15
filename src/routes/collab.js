@@ -98,8 +98,45 @@ router.post('/comments/:id(\\d+)/react', authenticate, async (req, res, next) =>
   }
 });
 
-// POST /api/collab/todos/:id/attachments?for=task|comment — multipart "file"
-// "comment" files stay drafts until the comment that carries them is posted.
+/**
+ * Quick add attaches files while the task is being made (`?cell=files`): each one also goes into the task's
+ * Files cell on every board that shows it, so the board's Files column, the task window and its Files tab all
+ * read the same todo_attachments row. A business task: its board. A personal to-do: the My to-dos board of
+ * each person on it. A column that belongs to one group only is used when the task sits in that group.
+ * Sub-tasks have no Files cell (their rows show Owner / Status / Date only).
+ */
+async function addToFilesCells(todo, attachmentId, actorId) {
+  if (todo.parent_id) return 0;
+  const cols = (await db.query(
+    `SELECT DISTINCT ON (c.board_id) c.id
+     FROM board_columns c
+     JOIN boards b ON b.id = c.board_id AND b.archived_at IS NULL
+     LEFT JOIN todo_members m ON m.todo_id = $1 AND m.user_id = b.owner_id
+     WHERE c.kind = 'files' AND c.archived_at IS NULL
+       AND (CASE WHEN $2::int IS NOT NULL THEN b.id = $3::int ELSE b.kind = 'my_todos' AND m.user_id IS NOT NULL END)
+       AND (c.group_id IS NULL OR c.group_id = (CASE WHEN $2::int IS NOT NULL THEN $4::int ELSE m.list_id END))
+     ORDER BY c.board_id, (c.group_id IS NULL) DESC, c.sort_order, c.id`,
+    [todo.id, todo.business_id || null, todo.board_id || null, todo.business_section_id || null]
+  )).rows;
+  for (const col of cols) {
+    // Appended once (a repeat changes nothing), at most 50 files in a cell, like a hand-set value.
+    await db.query(
+      `INSERT INTO item_values (todo_id, column_id, value, updated_by, updated_at) VALUES ($1, $2, $3::jsonb, $4, NOW())
+       ON CONFLICT (todo_id, column_id) DO UPDATE SET
+         value = CASE
+           WHEN jsonb_typeof(item_values.value) <> 'array' THEN EXCLUDED.value
+           WHEN item_values.value @> EXCLUDED.value OR jsonb_array_length(item_values.value) >= 50 THEN item_values.value
+           ELSE item_values.value || EXCLUDED.value END,
+         updated_by = EXCLUDED.updated_by, updated_at = NOW()`,
+      [todo.id, col.id, JSON.stringify([attachmentId]), actorId]
+    );
+  }
+  return cols.length;
+}
+
+// POST /api/collab/todos/:id/attachments?for=task|comment[&cell=files] — multipart "file"
+// "comment" files stay drafts until the comment that carries them is posted. `cell=files` (Quick add) also puts the
+// file in the task's board Files cell; only someone who may change the task (or made it) can do that.
 router.post('/todos/:id(\\d+)/attachments', authenticate, (req, res, next) => {
   uploadOne(req, res, (err) => {
     if (!err) return next();
@@ -120,6 +157,11 @@ router.post('/todos/:id(\\d+)/attachments', authenticate, (req, res, next) => {
        VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING ${ATTACHMENT_COLUMNS}`,
       [todo.id, actor.id, stored.url, stored.filename, stored.mime, stored.size, draft]
     );
+    const p = todo.permissions || {};
+    if (!draft && req.query.cell === 'files' && (todo.created_by === actor.id || p.can_edit || p.can_change_status)) {
+      // A board cell that cannot be written must not lose the file: it is on the task already.
+      try { await addToFilesCells(todo, row.rows[0].id, actor.id); } catch (e) { console.error('[collab] files cell:', e.message); }
+    }
     if (!draft) await announce(todo.id);
     res.status(201).json({ attachment: row.rows[0] });
   } catch (err) {
