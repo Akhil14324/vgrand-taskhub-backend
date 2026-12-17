@@ -216,11 +216,24 @@ const KINDS = [
   ['high_priority', /\b(urgent|important|high[- ]priority|critical)\b|ముఖ్యమైన|అత్యవసర|ज़रूरी|जरूरी|महत्वपूर्ण|अर्जेंट|முக்கிய|அவசர|ಮುಖ್ಯ|ತುರ್ತು/i],
   ['open', /\b(pending|not done|unfinished|incomplete|open)\b|పెండింగ్|మిగిలిన|లంబిత|लंबित|पेंडिंग|बाकी|अधूरे|நிலுவை|ಬಾಕಿ/i],
 ];
+// "This task", "this work", "ఈ పని", "यह काम": one task the person points at, never a list.
+const THIS_TASK = /\b(this|that) (task|work|one|job)\b|ఈ పని|ఈ టాస్క్|ఆ పని|దీన్ని|यह काम|इस काम|ये काम|वह काम|इसे|இந்த வேலை|ಈ ಕೆಲಸ/i;
+function mentionsThisTask(text) {
+  return THIS_TASK.test(String(text || ''));
+}
+
+// "What should I do first?" (no word for task needed).
+const FIRST = /\b(what|which)\b.*\b(first|start with|begin with)\b|\bwhere (do|should) i start\b|మొదట|ముందు ఏ|ముందుగా ఏ|पहले (क्या|कौन)|सबसे पहले|शुरू कहाँ|முதலில்|ಮೊದಲು/i;
+// Asking to make or change something ("add a task for tomorrow"): an action, not a list to show.
+const ACTION = /\b(add|create|make|new|assign|move|postpone|reschedule|remind|complete|finish|mark)\b|కొత్త|జోడించు|జోడించండి|సృష్టించు|చేర్చు|మార్చు|నయా|नया|नई|जोड़|बनाओ|बनाइए|बनाना|बदलो|याद दिला|புதிய|சேர்|ಹೊಸ|ಸೇರಿಸ/i;
+
 function listKind(text) {
   const t = String(text || '');
+  if (!t || mentionsThisTask(t) || ACTION.test(t)) return null;
+  if (FIRST.test(t) && t.split(/\s+/).length <= 12) return 'first';
   if (!t || !TASK_WORD.test(t)) return null;
   for (const [kind, re] of KINDS) if (re.test(t)) return kind;
   return null;
 }
 
-module.exports = { LANGS, CODES, normalizeLang, detectScript, yesNo, navCommand, listKind, looksEmpty, splitReply, phrase, PHRASES };
+module.exports = { LANGS, CODES, normalizeLang, detectScript, yesNo, navCommand, listKind, mentionsThisTask, looksEmpty, splitReply, phrase, PHRASES };

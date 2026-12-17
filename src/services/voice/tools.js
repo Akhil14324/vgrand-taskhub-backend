@@ -38,7 +38,7 @@ const READ_TOOLS = [
 ];
 
 const WRITE_TOOLS = [
-  fn('create_task', 'Make a new task, for the speaker or for someone else. Before calling it you need the task name and the due date; if the person did not say when it is due or how urgent it is, ask both in one short question first (they may say there is no date: then pass no_date true). For someone else, also know who.', {
+  fn('create_task', 'Make a new task, for the speaker or for someone else. Before calling it you need the task name and the due date; if the person did not say when it is due or how urgent it is, ask both in one short question first (they may say there is no date: then pass no_date true). Never ask who it is for: it is for the speaker unless they named someone else.', {
     title: { type: 'string', description: 'short title in plain English (translate what the person said; titles in TaskHub are English so everyone can read them), unless they ask to keep their own words' },
     details: { type: 'string' }, person: { type: 'string', description: 'who it is for (name); empty = the speaker' },
     company: { type: 'string', description: 'the company (business) it is work for, when it is company work; empty = a personal to-do' },
@@ -66,8 +66,11 @@ const WRITE_TOOLS = [
   fn('send_for_review', 'Submit finished work for review.', { ...TASK, note: { type: 'string' }, reviewer: { type: 'string', description: 'name; empty = the usual reviewer' } }),
   fn('report_blocker', 'Say a task is stuck and why (an issue, or waiting for a person).', { ...TASK, problem: { type: 'string' }, waiting_for: { type: 'string', description: 'person it waits for, if any' } }, ['problem']),
   fn('ask_for_help', 'Ask a colleague for help on a task (they are told at once).', { ...TASK, person: { type: 'string' }, message: { type: 'string' } }, ['message']),
-  fn('stop_for_today', 'Stop work on a task for today and carry it to the next working day, noting where it stopped and the next step.', {
-    ...TASK, where_stopped: { type: 'string' }, next_step: { type: 'string' }, resume_on: DATE('day to go on'),
+  fn('stop_for_today', 'Stop work on a task for today and carry it to the next working day ("I will continue this tomorrow"). Call it straight away; do not ask where they stopped.', {
+    ...TASK,
+    where_stopped: { type: 'string', description: 'only if the person said it, in their words; never guess' },
+    next_step: { type: 'string', description: 'only if the person said it; never guess' },
+    resume_on: DATE('day to go on'),
   }),
 ];
 
@@ -123,6 +126,9 @@ function card(t, extra = {}) {
     assignee: t.assignee_name || null,
     given_by: t.assigned_by_name || t.created_by_name || t.given_by || null,
     company: t.business_name || null,
+    department: t.department || null,
+    waits_for: !done && t.info_waits?.length ? t.info_waits.slice(0, 2) : undefined,
+    holds_up: !done && t.info_holds ? t.info_holds : undefined,
     overdue: !done && !!due && due < today,
     due_today: !done && due === today,
     high: !done && !!t.priority && t.priority <= 2,
@@ -172,6 +178,21 @@ async function apiData(ctx, method, path, body) {
   const out = await ctx.call(method, path, body);
   if (out.status >= 400) throw new VoiceError((out.data && out.data.error) || `That did not work (${out.status})`, { status: out.status });
   return out.data;
+}
+
+/** Department and what-blocks-what for the cards (never fails the answer: cards just show less). */
+async function withInfo(ctx, list) {
+  if (!list.length) return list;
+  try {
+    const out = await ctx.call('GET', `/voice/internal/task-info?ids=${list.map((t) => t.id).join(',')}`);
+    const info = new Map(((out.status < 400 && out.data?.tasks) || []).map((x) => [x.id, x]));
+    return list.map((t) => {
+      const x = info.get(t.id);
+      return x ? { ...t, department: x.department, info_waits: x.waits_for, info_holds: x.holds_up } : t;
+    });
+  } catch (_) {
+    return list;
+  }
 }
 
 /** Remember a list read out, so "the second one" means something next turn. */
@@ -319,7 +340,7 @@ const label = (t) => `"${t.title}"`;
 
 // ---- reading ------------------------------------------------------------------------------------------------
 
-async function myDay(ctx) {
+async function myDay(ctx, opts = {}) {
   const plan = await apiData(ctx, 'GET', '/me/plan');
   const today = plan.today || todayInAppZone();
   const byId = new Map((plan.items || []).map((t) => [t.id, t]));
@@ -328,7 +349,13 @@ async function myDay(ctx) {
   const isBlocked = (t) => t.dep_state === 'blocked' || (t.blockers || []).some((b) => !b.resolved_at);
   const ordered = (plan.order || []).map((i) => byId.get(i)).filter((t) => t && t.plan && t.plan.rank)
     .sort((a, b) => Number(isBlocked(a)) - Number(isBlocked(b))).slice(0, 8);
+  // "What should I do first?": only that one task on the screen and in the explanation.
+  if (opts.onlyFirst && ordered.length) {
+    const top = (plan.first && byId.get(plan.first.id)) || ordered[0];
+    ordered.splice(0, ordered.length, top);
+  }
   remember(ctx, ordered);
+  const shown = await withInfo(ctx, ordered);
   const line = (t) => ({
     ...slim(t, ordered.findIndex((o) => o.id === t.id) + 1 || undefined),
     why: (t.plan?.why || []).slice(0, 2),
@@ -339,7 +366,7 @@ async function myDay(ctx) {
   const overdue = (plan.items || []).filter((t) => t.plan?.urgency === 'overdue');
   const first = plan.first ? byId.get(plan.first.id) : null;
   const tomorrow = addDays(today, 1);
-  show(ctx, 'plan', 'Your tasks, in the order to do them', ordered.map((t, i) => card(t, {
+  show(ctx, 'plan', opts.onlyFirst ? 'Do this first' : 'Your tasks, in the order to do them', shown.map((t, i) => card(t, {
     ref: i + 1, why: i === 0 && first && first.id === t.id ? (t.plan?.why || []).slice(0, 2) : undefined, blocked: t.dep_state === 'blocked' || undefined,
   })), { first_id: first ? first.id : null, first_why: first ? (first.plan?.why || []).slice(0, 3) : [], open_count: (plan.items || []).length, overdue_count: overdue.length });
   walk(ctx, 'plan', ordered.map((t, i) => walkFacts(t, { first: (first && first.id === t.id) || (i === 0 && !first) || undefined })), today);
@@ -360,7 +387,7 @@ async function myDay(ctx) {
     goes_on_tomorrow: goesOnTomorrow.slice(0, 5).map((t) => slim(t)),
     upcoming_this_week: pick(plan.sections?.upcoming, 5).map((t) => slim(t)),
     note: 'ref numbers follow the in_order list: "the first task" = ref 1.',
-    screen: ordered.length ? 'The app now explains each task of in_order aloud, one by one. Say only a short overview (how many, how many late, which is first); do not describe the tasks and do not ask a question.' : undefined,
+    screen: opts.onlyFirst && ordered.length ? 'Only the task to do first is on the screen. Say in one or two short sentences which task to do first and the main reason; the app then explains it. Do not talk about the other tasks.' : ordered.length ? 'The app now explains each task of in_order aloud, one by one. Say only a short overview (how many, how many late, which is first); do not describe the tasks and do not ask a question.' : undefined,
   };
 }
 
@@ -372,12 +399,12 @@ async function findTasks(ctx, a) {
   q.set('which', a.which || 'open');
   if (person) q.set('person', String(person.id));
   const data = await apiData(ctx, 'GET', `/voice/internal/tasks?${q}`);
-  const list = (data.tasks || []).slice(0, 10);
-  remember(ctx, list);
   // Priority order, and work that still waits for other work after the work that can be done now.
-  list.sort((x, y) => Number(!!x.waits_for?.length) - Number(!!y.waits_for?.length));
+  const list = (data.tasks || []).slice(0, 10).sort((x, y) => Number(!!x.waits_for?.length) - Number(!!y.waits_for?.length));
+  remember(ctx, list);
+  const shown = await withInfo(ctx, list);
   const titles = { open: 'Pending tasks', assigned_to_me: 'Assigned to you', high_priority: 'High-priority tasks', overdue: 'Overdue tasks', today: 'Due today', tomorrow: 'Due tomorrow', this_week: 'Due this week', blocked: 'Stuck tasks', in_review: 'Waiting for review', done_recently: 'Finished lately', given_by_me: 'Tasks you assigned' };
-  show(ctx, 'tasks', `${titles[a.which || 'open'] || 'Tasks'}${person && person.id !== ctx.actor.id ? ` · ${person.name}` : ''}`, list.map((t, i) => card(t, { ref: i + 1 })));
+  show(ctx, 'tasks', `${titles[a.which || 'open'] || 'Tasks'}${person && person.id !== ctx.actor.id ? ` · ${person.name}` : ''}`, shown.map((t, i) => card(t, { ref: i + 1 })));
   walk(ctx, 'tasks', list.map((t) => walkFacts(t)));
   // Spoken over by the walk-through: the AI gives only an overview (see the prompt), never the list itself.
   return {
@@ -482,7 +509,8 @@ async function findPerson(ctx, a) {
 
 async function runRead(ctx, name, args) {
   // A named kind of list ("today's tasks", "pending tasks"...): only those tasks, whichever list tool the AI chose.
-  if (ctx.listKind && (name === 'my_day' || (name === 'find_tasks' && !args?.words && !args?.person))) {
+  if (ctx.listKind === 'first' && (name === 'my_day' || name === 'find_tasks')) return myDay(ctx, { onlyFirst: true });
+  if (ctx.listKind && ctx.listKind !== 'first' && (name === 'my_day' || (name === 'find_tasks' && !args?.words && !args?.person))) {
     return findTasks(ctx, { ...(args || {}), which: ctx.listKind });
   }
   switch (name) {

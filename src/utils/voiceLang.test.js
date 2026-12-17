@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { normalizeLang, detectScript, yesNo, looksEmpty, splitReply, listKind } = require('./voiceLang');
+const { normalizeLang, detectScript, yesNo, looksEmpty, splitReply, listKind, mentionsThisTask } = require('./voiceLang');
 
 test('normalizeLang reads codes, BCP-47 tags and names', () => {
   assert.equal(normalizeLang('te-IN'), 'te');
@@ -87,4 +87,21 @@ test('listKind: the kind of task list asked for, in any language; nothing for a 
     ['What are my tasks?', null], ['what should I do today', null], ['నా పనులు ఏమిటి?', null],
   ];
   for (const [text, kind] of cases) assert.equal(listKind(text), kind, text);
+});
+
+test('listKind: "what should I do first" in any language', () => {
+  for (const q of ['What should I do first?', 'Which task should I start with?', 'మొదట ఏ పని చేయాలి?', 'सबसे पहले क्या करूँ?']) assert.equal(listKind(q), 'first', q);
+  assert.equal(listKind('Show my pending tasks'), 'open');
+});
+
+test('"this task" points at one task, never a list', () => {
+  for (const q of ['Who assigned this task?', 'I will continue this work tomorrow', 'ఈ పని పూర్తయింది', 'यह काम हो गया']) {
+    assert.equal(mentionsThisTask(q), true, q);
+    assert.equal(listKind(q), null, q);
+  }
+  assert.equal(mentionsThisTask('Show my tasks for this week'), false);
+});
+
+test('asking to add or change a task is never a list request', () => {
+  for (const q of ['కొత్త పని జోడించు: రేపు సైట్ సేఫ్టీ మీటింగ్', 'Add a task for tomorrow', 'आज के लिए नया काम बनाओ']) assert.equal(listKind(q), null, q);
 });

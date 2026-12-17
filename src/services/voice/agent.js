@@ -5,7 +5,7 @@
 const crypto = require('crypto');
 const db = require('../../db');
 const { todayInAppZone, APP_TIMEZONE } = require('../../utils/recurrence');
-const { LANGS, normalizeLang, detectScript, yesNo, splitReply, listKind } = require('../../utils/voiceLang');
+const { LANGS, normalizeLang, detectScript, yesNo, splitReply, listKind, mentionsThisTask } = require('../../utils/voiceLang');
 const tools = require('./tools');
 
 const MAX_MESSAGES = 12;     // kept between turns (what was said, both ways)
@@ -84,16 +84,23 @@ function nowParts() {
   const d = new Date();
   const time = d.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit', hour12: false, timeZone: APP_TIMEZONE });
   const weekday = new Date(`${today}T12:00:00Z`).toLocaleDateString('en-US', { weekday: 'long', timeZone: 'UTC' });
-  return { today, time, weekday };
+  // The coming days with their weekdays, so "Friday" or "next Monday" becomes the right date (no date maths by the AI).
+  const days = [];
+  for (let i = 1; i <= 8; i += 1) {
+    const x = new Date(`${today}T12:00:00Z`);
+    x.setUTCDate(x.getUTCDate() + i);
+    days.push(`${x.toLocaleDateString('en-US', { weekday: 'long', timeZone: 'UTC' })} ${x.toISOString().slice(0, 10)}`);
+  }
+  return { today, time, weekday, days };
 }
 
 function systemPrompt({ actor, lang, focus, pending }) {
-  const { today, time, weekday } = nowParts();
+  const { today, time, weekday, days } = nowParts();
   const L = LANGS[lang] || LANGS.en;
   const list = (focus.list || []).map((t) => `${t.ref}. ${t.title} [id ${t.id}]`).join('; ');
   return [
     `You are the voice assistant of TaskHub, talking with ${actor.name}. Many people you help do not read English and are new to apps, so you are their way to run their whole work day by voice.`,
-    `Now: ${weekday} ${today}, ${time} (${APP_TIMEZONE}).`,
+    `Now: ${weekday} ${today}, ${time} (${APP_TIMEZONE}). Coming days: ${days.join(', ')}. Take dates for weekdays from this list.`,
     `LANGUAGE: answer in ${L.label} (${L.name}), the language the person is speaking, in its own script (also when they type it in English letters). If they mix languages (Telugu or Hindi with English words), answer in their main language and keep common English work words (task, review, vendor) as they say them. Start every answer with the language tag [${lang}], then the words.`,
     'HOW TO SPEAK: your words are read aloud, so keep every answer short: at most 3 short sentences, or 3 tasks with one line each. Short, warm, everyday sentences, like a helpful colleague. No lists with symbols, no markdown, no ids, no English jargon. Explain a task in simple words of what to actually do, not by reading its description. Say dates naturally (today, tomorrow, Friday the 20th) and times like people say them. The tasks you look up are also shown on the screen as cards. After my_day or find_tasks the app itself explains each listed task aloud, one by one, highlighting its card: so then say ONLY a one or two sentence overview (how many tasks, how many are late, which one comes first) and that you will go through them one by one. Do not read the tasks yourself and do not ask a question then. Otherwise end with one clear question or the next step when it helps.',
     'WHICH TASK: when the person names a task in words, put their words, translated to the English the titles are written in, in `task` (e.g. "material stock register", "Block C"), and do not pass a task_id from an earlier list. Use task_id or a list number only for "it", "that work", "the first one" and the like. If a tool says several tasks match, read the choices and ask which one; never pick one yourself. If it says no task matches, look at the candidates it gives (their titles may be in English while the person spoke another language), and if one clearly means the same, call again with its task_id; otherwise ask.',
@@ -104,10 +111,14 @@ function systemPrompt({ actor, lang, focus, pending }) {
     'CHANGES: calling a change tool does NOT make the change; it prepares it and the person must say yes. So when the person asks for a change and you have what it needs, CALL THE TOOL STRAIGHT AWAY. Never ask "shall I…?" in your own words before calling it: the Yes/No buttons only appear for a change the tool has prepared. After calling one, read back its summary in the person\'s language in one short sentence and ask yes or no. Never say a change is done unless a tool result says status done. If a result says failed or not allowed, say so simply and offer what they can do instead. One change at a time.',
     'If a tool says the person may not do something, never look for another way around it.',
     list ? `Tasks just talked about: ${list}.` : '',
-    focus.last ? `The task talked about last ("it", "that work"): ${focus.last.title} [id ${focus.last.id}].` : '',
+    focus.last?.on_screen ? `ON THE SCREEN NOW, being explained: ${focus.last.title} [id ${focus.last.id}]. "This task", "this one", "it", "ఈ పని", "यह काम" mean this task.` : '',
+    focus.last && !focus.last.on_screen ? `The task talked about last ("it", "that work"): ${focus.last.title} [id ${focus.last.id}].` : '',
     pending ? `WAITING FOR A YES: "${pending.summary}". If the person agrees, call answer_pending with yes; if they refuse or change their mind, call answer_pending with no (then do what they ask instead, if anything).` : '',
   ].filter(Boolean).join('\n');
 }
+
+// The AI asking "shall I create it?" itself, which shows no Yes/No buttons and leads to a second confirmation.
+const OWN_CONFIRM = /\b(shall|should|can|may) i (go ahead|create|add|make|mark|move|send|change|update)\b|\bi('ll| will) (create|add|make|mark|move|send|change|update|stop|carry|note)\b|\banything else (you want|to add)\b|\bgo ahead\b.*\?|\bjust to confirm\b|\bdo you want me to (create|add|make|mark|send)\b|సృష్టించమంటారా|చేయమంటారా|బనా దూం|बना दूँ|बनाऊँ|कर दूँ|पुष्टि करें/i;
 
 const ANSWER_PENDING = {
   type: 'function',
@@ -198,7 +209,7 @@ async function turn(opts) {
     const script = heard ? detectScript(heard, { preferred: s.lang || profile.lang }) : null;
     const native = heardCode && heardCode !== 'en' ? heardCode : script && script !== 'en' ? script : null;
     const english = !native && heard && (heardCode === 'en' || (script === 'en' && heard.split(/\s+/).length > 2));
-    const lang = native || (english ? profile.lang || 'en' : null) || (!heard ? profile.lang || heardCode : null) || s.lang || profile.lang || 'en';
+    const lang = native || (english ? 'en' : null) || (!heard ? profile.lang || heardCode : null) || s.lang || profile.lang || 'en';
     s.lang = lang;
 
     const ctx = {
@@ -211,6 +222,24 @@ async function turn(opts) {
       },
     };
     const replyLang = () => s.lang || lang;
+
+    // The card on the screen being explained (or shown alone) is what "this task" means, if the person may see it.
+    if (s.focus.last?.on_screen) delete s.focus.last.on_screen;
+    if (opts.activeTask) {
+      try {
+        const got = await opts.call('GET', `/todos/${opts.activeTask}`);
+        const t = got.status < 400 && (got.data?.todo || got.data);
+        if (t && t.id) {
+          s.focus.last = { id: t.id, title: t.title, on_screen: true };
+          ctx.seenIds = new Set([Number(t.id)]);
+          // "This task ..." while a card is on the screen: that task, whatever the AI would pick from earlier.
+          if (mentionsThisTask(heard)) {
+            ctx.thisTask = Number(t.id);
+            if (s.pending && s.pending.todo_id && Number(s.pending.todo_id) !== ctx.thisTask) await cancelPending(s, 'cancelled');
+          }
+        }
+      } catch (_) { /* "this task" is asked about instead */ }
+    }
 
     let result = null;
     let userLine = heard;
@@ -276,14 +305,28 @@ async function turn(opts) {
     const toolList = decided ? tools.READ_TOOLS : [...tools.READ_TOOLS, ...tools.WRITE_TOOLS, ...(s.pending ? [ANSWER_PENDING] : [])];
     let raw = '';
     let proposedThisTurn = false;
+    let nudged = false;
     for (let step = 0; step < MAX_STEPS; step += 1) {
       const msg = await opts.chat({ messages, tools: toolList });
-      if (!msg.tool_calls || !msg.tool_calls.length) { raw = String(msg.content || '').trim(); break; }
+      if (!msg.tool_calls || !msg.tool_calls.length) {
+        raw = String(msg.content || '').trim();
+        if (!nudged && !decided && !proposedThisTurn && !s.pending && step + 1 < MAX_STEPS && OWN_CONFIRM.test(raw)) {
+          nudged = true;
+          messages.push({ role: 'assistant', content: raw });
+          messages.push({ role: 'system', content: 'You asked for a yes in your own words. Do not: if the person asked for a change and you have what it needs, call the change tool now (it reads the change back and shows the Yes/No buttons). Otherwise ask only for what is missing.' });
+          continue;
+        }
+        break;
+      }
       messages.push({ role: 'assistant', content: msg.content || null, tool_calls: msg.tool_calls });
       for (const callItem of msg.tool_calls) {
         const name = callItem.function?.name;
         let args = {};
         try { args = JSON.parse(callItem.function?.arguments || '{}'); } catch { /* nothing usable */ }
+        if (ctx.thisTask && name !== 'create_task' && (name === 'task_details' || tools.WRITE_NAMES.has(name))) {
+          args = { ...args, task_id: ctx.thisTask };
+          delete args.task;
+        }
         let out;
         if (process.env.VOICE_DEBUG === '1') console.log(`[voice] call ${name} ${JSON.stringify(args)}`);
         try {
@@ -306,7 +349,7 @@ async function turn(opts) {
               if (prep.todo_id && !ctx.show) await tools.showChanged(ctx, prep.todo_id, 'about');
               await audit({ userId: actor.id, sessionId: s.id, actionId: id, tool: name, todoId: prep.todo_id, args: prep.args, summary: prep.summary, heard, lang: replyLang(), status: 'proposed' });
               proposedThisTurn = true;
-              out = { status: 'waiting_for_yes', summary: prep.summary, say: 'Read this back in the person\'s language and ask yes or no. It is NOT done yet.' };
+              out = { status: 'waiting_for_yes', summary: prep.summary, say: 'Say this summary back in the person\'s language, as something you WILL do if they agree, and ask yes or no. It is NOT done or sent yet: never say it was done, sent or marked.' };
               if (prep.files) {
                 out.photos = prep.files.suggested
                   ? 'This task asks for proof. Tell the person to tap "Add photos or PDFs" on the screen and add them first, then say yes.'
@@ -336,7 +379,7 @@ async function turn(opts) {
     let reply = splitReply(raw, { fallback: replyLang(), preferred: s.lang });
     if (!reply.text) reply = { text: s.pending ? s.pending.summary : '', lang: replyLang() };
     // When the person set a language and did not speak another one, stay in it.
-    if (!native && profile.lang && reply.lang !== profile.lang && detectScript(reply.text) === 'en' && profile.lang !== 'en') reply.lang = profile.lang;
+    if (!heard && profile.lang && reply.lang !== profile.lang && detectScript(reply.text) === 'en' && profile.lang !== 'en') reply.lang = profile.lang;
     s.lang = reply.lang || s.lang;
 
     if (userLine) s.messages.push({ role: 'user', content: userLine });

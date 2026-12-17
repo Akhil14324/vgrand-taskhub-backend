@@ -144,6 +144,7 @@ router.post('/turn', authenticate, async (req, res, next) => {
       actor, sessionId: uuidish(b.session_id), turnId: uuidish(b.turn_id), text,
       // Opening (nothing said yet): greet in the language the screen is in.
       heardLang: heardLang || (!text && b.lang_hint ? normalizeLang(b.lang_hint) : null), event, attachmentIds: fileIdsOf(b.attachment_ids),
+      activeTask: parseInt(b.active_task, 10) || null, // the card being explained or shown alone: "this task"
       call: (method, path, body) => callApi(req.user.id, method, path, body),
       chat: ({ messages, tools }) => chatTools({ messages, tools, temperature: 0.2, maxTokens: 700 }),
     });
@@ -209,6 +210,28 @@ router.get('/history', authenticate, async (req, res, next) => {
 });
 
 // ---- read helpers for the assistant's tools (also fine for the app: only what the person may see) ----------
+
+// GET /api/voice/internal/task-info?ids=1,2 — for the cards: each visible task's department, the unfinished tasks it
+// waits for, and how many unfinished tasks wait for it.
+router.get('/internal/task-info', authenticate, async (req, res, next) => {
+  try {
+    const ids = String(req.query.ids || '').split(',').map((v) => parseInt(v, 10)).filter((v) => v > 0).slice(0, 40);
+    if (!ids.length) return res.json({ tasks: [] });
+    const { rows } = await db.query(
+      `SELECT t.id, d.name AS department,
+              (SELECT array_agg(p.title ORDER BY p.id) FROM todo_dependencies dd JOIN todos p ON p.id = dd.depends_on_id
+                WHERE dd.todo_id = t.id AND NOT p.is_done) AS waits_for,
+              (SELECT COUNT(*)::int FROM todo_dependencies dd JOIN todos w ON w.id = dd.todo_id
+                WHERE dd.depends_on_id = t.id AND NOT w.is_done) AS holds_up
+         FROM todos t LEFT JOIN departments d ON d.id = hierarchy_task_department(t.id)
+        WHERE t.id = ANY($1::int[]) AND hierarchy_can_see($2, t.business_id, t.site_id, t.project_id)`,
+      [ids, req.user.id]
+    );
+    res.json({ tasks: rows.map((r) => ({ id: r.id, department: r.department || null, waits_for: r.waits_for || [], holds_up: r.holds_up || 0 })) });
+  } catch (err) {
+    next(err);
+  }
+});
 
 // GET /api/voice/internal/tasks?words=&which=&person=
 router.get('/internal/tasks', authenticate, async (req, res, next) => {
