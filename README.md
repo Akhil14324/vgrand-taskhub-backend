@@ -124,6 +124,35 @@ A screen of its own in the app (route `Voice`, "Voice assistant" in the sidebar 
   - `VOICE_STT_PROVIDER` / `VOICE_TTS_PROVIDER` (`sarvam | openai | browser`) force a choice.
 - Rate limit: 300 voice requests per person per 15 minutes.
 
+## Socket.IO Event Contract
+
+Each socket joins `user:<id>` (personal room) on connect and `conv:<id>` rooms via `join_conversations`.
+
+**Client emits:**
+- `join_conversations` — `{ conversationIds: number[] }`
+- `send_message` — `{ conversationId, body?, attachmentUrl?, attachmentType?, clientTempId?, replyToId? }` (ack callback)
+- `typing_start` / `typing_stop` — `{ conversationId }`
+- `mark_read` — `{ conversationId, messageId }`
+- `react_to_message` — `{ messageId, emoji }` (ack)
+- `edit_message` — `{ messageId, body }` (ack)
+- `pin_message` — `{ conversationId, messageId }` (ack)
+- `forward_message` — `{ messageId, targetConversationId }` (ack)
+- `update_last_seen`
+
+**Server emits:**
+- `message:new` — `{ id, conversationId, senderId, senderName, body, attachmentUrl, attachmentType, replyToId, replyTo, meta, createdAt }` (`meta.kind === 'todos'` for shared to-do cards)
+- `message:read` — `{ conversationId, userId, lastReadMessageId }`
+- `message:reaction`, `message:edited`, `message:deleted`, `conversation:deleted`
+- `typing:update` — `{ conversationId, userId, userName, typing }`
+- `presence:update` — `{ userId, online }`; `presence:snapshot` — `{ userIds }` sent on connect
+- `conversation:updated` — `{ conversationId, messageId, lastMessagePreview, lastMessageAt }` (personal room)
+- `notification:new` — the stored notification row (personal room)
+- `automation:effect` — `{ kind: 'toast'|'alert'|'sound'|'vibrate'|'speak'|'open'|'open_todo'|'focus', ... }` (personal room; something an automation wants the open app to do) and `automation:run` — `{ id, profileId, status, error }` (a run finished; the Automations screen refreshes)
+- `todo:changed` — `{ todoId, action }` (personal rooms of everyone who can see the to-do: its members and, for a business to-do, the whole business and leadership)
+- `board:changed` — `{ boardId, what }` with `what` one of `created`, `board`, `columns`, `groups`, `views`, `members` (personal rooms of everyone who can see the board). Items on a board still announce themselves with `todo:changed`.
+
+## REST Endpoints
+
 ### Chat (`/api/chat`)
 
 | Method | Path | Description |
