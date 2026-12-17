@@ -133,7 +133,9 @@ router.post('/turn', authenticate, async (req, res, next) => {
 
     const actor = await loadActor(req.user.id);
     const out = await agent.turn({
-      actor, sessionId: uuidish(b.session_id), turnId: uuidish(b.turn_id), text, heardLang, event, attachmentIds: fileIdsOf(b.attachment_ids),
+      actor, sessionId: uuidish(b.session_id), turnId: uuidish(b.turn_id), text,
+      // Opening (nothing said yet): greet in the language the screen is in.
+      heardLang: heardLang || (!text && b.lang_hint ? normalizeLang(b.lang_hint) : null), event, attachmentIds: fileIdsOf(b.attachment_ids),
       call: (method, path, body) => callApi(req.user.id, method, path, body),
       chat: ({ messages, tools }) => chatTools({ messages, tools, temperature: 0.2, maxTokens: 700 }),
     });

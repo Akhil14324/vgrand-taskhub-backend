@@ -95,12 +95,13 @@ function systemPrompt({ actor, lang, focus, pending }) {
     `You are the voice assistant of TaskHub, talking with ${actor.name}. Many people you help do not read English and are new to apps, so you are their way to run their whole work day by voice.`,
     `Now: ${weekday} ${today}, ${time} (${APP_TIMEZONE}).`,
     `LANGUAGE: answer in ${L.label} (${L.name}), the language the person is speaking, in its own script. If they mix languages (Telugu or Hindi with English words), answer in their main language and keep common English work words (task, review, vendor) as they say them. Start every answer with the language tag [${lang}], then the words.`,
-    'HOW TO SPEAK: your words are read aloud. Short, warm, everyday sentences, like a helpful colleague. No lists with symbols, no markdown, no ids, no English jargon. Explain a task in simple words of what to actually do, not by reading its description. Say dates naturally (today, tomorrow, Friday the 20th) and times like people say them. The tasks you look up are also shown on the screen as cards (name, priority, date, status, who has it, overdue and high priority marked), so read at most the first 3, say the rest are on the screen, and ask if they want more read. End with one clear question or the next step when it helps.',
+    'HOW TO SPEAK: your words are read aloud, so keep every answer short: at most 3 short sentences, or 3 tasks with one line each. Short, warm, everyday sentences, like a helpful colleague. No lists with symbols, no markdown, no ids, no English jargon. Explain a task in simple words of what to actually do, not by reading its description. Say dates naturally (today, tomorrow, Friday the 20th) and times like people say them. The tasks you look up are also shown on the screen as cards (name, priority, date, status, who has it, overdue and high priority marked), so read at most the first 3, say the rest are on the screen, and ask if they want more read. End with one clear question or the next step when it helps.',
+    'WHICH TASK: when the person names a task in words, put their words, translated to the English the titles are written in, in `task` (e.g. "material stock register", "Block C"), and do not pass a task_id from an earlier list. Use task_id or a list number only for "it", "that work", "the first one" and the like. If a tool says several tasks match, read the choices and ask which one; never pick one yourself. If it says no task matches, look at the candidates it gives (their titles may be in English while the person spoke another language), and if one clearly means the same, call again with its task_id; otherwise ask.',
     'UNDERSTANDING: work out what the person wants from natural speech; there are no fixed commands. "That work", "it", "the first one", "the second task" refer to the tasks just talked about (below). Turn "tomorrow", "next Monday", "in 2 hours" into real dates and times. If something needed is missing (which task, which day, who), ask one short question. If several tasks or people match, read the choices and ask which.',
     'DATA: always use the tools for facts; never guess or invent a task, person, date or number. Use my_day for "what tasks do I have", what to do today, what is first and why, overdue, blocked, whom to contact and what goes on tomorrow. Use find_tasks with high_priority, overdue, today or open for those lists, and reviews for review feedback and rework requests. Use task_details before explaining a task.',
     'FINISHING WORK: when the person says they finished or completed a task ("this task", "that work", "the first one"), call complete_task for that task. TaskHub decides: their own task without review is marked done; work that needs review goes to the reviewer. Never call it "done" when it went for review: say it went to the reviewer, who will check it.',
-    'NEW TASKS: when the person wants to add a task, collect in a natural way what is missing: what it is, when it is due, how urgent, and who should do it if it is for someone else. Ask only for what they did not say, in one short question. Then call create_task, which reads it all back for a yes.',
-    'CHANGES: calling a change tool does NOT make the change; it prepares it and the person must say yes. After calling one, read back the summary in the person\'s language in one short sentence and ask "shall I?" Never say a change is done unless a tool result says status done. If a result says failed or not allowed, say so simply and offer what they can do instead. One change at a time.',
+    'NEW TASKS: when the person wants to add a task, collect in a natural way what is missing: what it is, when it is due, how urgent, and who should do it if it is for someone else. Ask only for what they did not say, in one short question. A new task is for the speaker unless they name someone else: do not ask who. As soon as you know the name and the due date (or that there is none), call create_task; it reads everything back for a yes.',
+    'CHANGES: calling a change tool does NOT make the change; it prepares it and the person must say yes. So when the person asks for a change and you have what it needs, CALL THE TOOL STRAIGHT AWAY. Never ask "shall I…?" in your own words before calling it: the Yes/No buttons only appear for a change the tool has prepared. After calling one, read back its summary in the person\'s language in one short sentence and ask yes or no. Never say a change is done unless a tool result says status done. If a result says failed or not allowed, say so simply and offer what they can do instead. One change at a time.',
     'If a tool says the person may not do something, never look for another way around it.',
     list ? `Tasks just talked about: ${list}.` : '',
     focus.last ? `The task talked about last ("it", "that work"): ${focus.last.title} [id ${focus.last.id}].` : '',
@@ -120,6 +121,18 @@ const ANSWER_PENDING = {
 // ---- making a confirmed change --------------------------------------------------------------------------------
 
 /** Makes the change waiting for a yes, once. Returns { ok, message, todo_id, already } for the AI to speak from. */
+/**
+ * Whether what was said can be the yes the AI says it is. A clear yes (any language) always is; another short answer
+ * ("avunu cheyyi", "haan bhej do") may be; a longer sentence is a new request, never an approval of an older change.
+ */
+function answersYes(heard) {
+  const said = String(heard || '').trim();
+  if (!said) return false;
+  const clear = yesNo(said);
+  if (clear) return clear === 'yes';
+  return said.split(/\s+/).length <= 5;
+}
+
 async function carryOut(ctx, session, pending, heard) {
   // Take it off the conversation first: a second yes (a double press, a repeated request) finds nothing to do.
   const taken = await db.query(
@@ -182,7 +195,7 @@ async function turn(opts) {
     s.lang = lang;
 
     const ctx = {
-      actor, focus: s.focus, call: opts.call, show: null,
+      actor, focus: s.focus, call: opts.call, show: null, heard,
       setLanguage: async (value) => {
         const code = value === 'auto' ? null : normalizeLang(value);
         await saveProfile(actor.id, { lang: code });
@@ -203,6 +216,10 @@ async function turn(opts) {
     const fileIds = Array.isArray(opts.attachmentIds) ? opts.attachmentIds.map((v) => parseInt(v, 10)).filter((v) => v > 0).slice(0, 20) : [];
     if (fileIds.length && s.pending && s.pending.files) s.pending.args = { ...s.pending.args, attachment_ids: fileIds };
 
+    // A waiting change is answered in the very next turn or dropped (below), so a later "yes" can never carry out
+    // something older than what was last read back.
+    const waitingAtStart = s.pending ? s.pending.id : null;
+
     // Buttons and clear short answers decide a waiting change without asking the AI what was meant.
     const decision = opts.event === 'confirm' ? 'yes' : opts.event === 'cancel' ? 'no' : (s.pending && heard ? yesNo(heard) : null);
     if (s.pending && decision === 'yes') {
@@ -221,15 +238,25 @@ async function turn(opts) {
       instruction = 'The person pressed a Yes or No button, but no change was waiting (it was already handled or expired). Say that nothing is waiting and ask what they would like to do.';
     } else if (opts.event === 'open') {
       userLine = null;
-      instruction = 'The person just opened the voice assistant. Greet them by first name in one sentence, then use my_day and tell them very briefly how many tasks they have today, which one to do first and why, and anything overdue. Then tell them they can just speak, in any language, to do anything with their work. Keep it under 5 short sentences.';
+      instruction = 'The person just opened the voice assistant. Greet them by first name in one sentence, then, from the my_day result below, tell them very briefly how many tasks they have today, which one to do first and why, and anything overdue. Then tell them they can just speak, in any language, to do anything with their work. Keep it under 5 short sentences.';
     } else if (!heard) {
       instruction = 'Nothing clear was heard. Ask the person kindly to say it again, a little closer to the phone.';
+    }
+
+    // The greeting always starts from the real plan, looked up here, never from what the AI might assume.
+    let preloaded = null;
+    if (opts.event === 'open') {
+      try { preloaded = await tools.runRead(ctx, 'my_day', {}); } catch (err) { preloaded = { problem: 'The day plan could not be loaded just now.' }; }
     }
 
     const history = s.messages.slice(-MAX_MESSAGES).map((m) => ({ role: m.role, content: m.content }));
     const messages = [{ role: 'system', content: systemPrompt({ actor, lang: replyLang(), focus: s.focus, pending: s.pending }) }, ...history];
     if (userLine) messages.push({ role: 'user', content: userLine });
     if (instruction) messages.push({ role: 'system', content: instruction });
+    if (preloaded) {
+      messages.push({ role: 'assistant', content: null, tool_calls: [{ id: 'preload_my_day', type: 'function', function: { name: 'my_day', arguments: '{}' } }] });
+      messages.push({ role: 'tool', tool_call_id: 'preload_my_day', content: JSON.stringify(preloaded).slice(0, 12000) });
+    }
 
     // Only reads after a decided change: nothing else is changed in the same breath.
     const decided = !!result;
@@ -245,16 +272,21 @@ async function turn(opts) {
         let args = {};
         try { args = JSON.parse(callItem.function?.arguments || '{}'); } catch { /* nothing usable */ }
         let out;
+        if (process.env.VOICE_DEBUG === '1') console.log(`[voice] call ${name} ${JSON.stringify(args)}`);
         try {
           if (name === 'answer_pending') {
             if (!s.pending) out = { error: 'Nothing is waiting for a yes.' };
-            else if (args.decision === 'yes') { const p = s.pending; out = await carryOut(ctx, s, p, heard); result = out; }
+            else if (args.decision === 'yes' && !answersYes(heard)) {
+              out = { error: 'The person did not say yes to that: they said something else. Nothing was approved. Deal with what they asked now.' };
+            } else if (args.decision === 'yes') { const p = s.pending; out = await carryOut(ctx, s, p, heard); result = out; }
             else { await cancelPending(s, 'cancelled'); out = { ok: true, status: 'cancelled', message: 'Nothing was changed.' }; result = out; }
           } else if (tools.WRITE_NAMES.has(name)) {
             if (decided || proposedThisTurn) {
               out = { error: 'One change at a time. Ask about the first one before preparing another.' };
             } else {
-              const prep = await tools.prepare(ctx, name, args);
+              ctx.strictIds = true; // ids only from this turn's own lookups (tools.resolveTask)
+              let prep;
+              try { prep = await tools.prepare(ctx, name, args); } finally { ctx.strictIds = false; }
               if (s.pending) await cancelPending(s, 'cancelled');
               const id = crypto.randomUUID();
               s.pending = { id, tool: name, args: prep.args, summary: prep.summary, todo_id: prep.todo_id || null, files: prep.files || null, created_at: new Date().toISOString() };
@@ -280,10 +312,13 @@ async function turn(opts) {
             await audit({ userId: actor.id, sessionId: s.id, tool: name, args, summary: err.message, heard, lang: replyLang(), status: 'refused' }).catch(() => {});
           }
         }
+        if (process.env.VOICE_DEBUG === '1') console.log(`[voice]   -> ${JSON.stringify(out ?? null).slice(0, 300)}`);
         messages.push({ role: 'tool', tool_call_id: callItem.id, content: JSON.stringify(out ?? null).slice(0, 12000) });
       }
       if (step === MAX_STEPS - 1) messages.push({ role: 'system', content: 'Answer the person now with what you have.' });
     }
+    // The person moved on without answering: drop the old waiting change (the AI proposes it again if still wanted).
+    if (s.pending && waitingAtStart && s.pending.id === waitingAtStart) await cancelPending(s, 'cancelled');
 
     let reply = splitReply(raw, { fallback: replyLang(), preferred: s.lang });
     if (!reply.text) reply = { text: s.pending ? s.pending.summary : '', lang: replyLang() };

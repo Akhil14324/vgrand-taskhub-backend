@@ -39,7 +39,7 @@ const READ_TOOLS = [
 
 const WRITE_TOOLS = [
   fn('create_task', 'Make a new task, for the speaker or for someone else. Before calling it you need the task name and the due date; if the person did not say when it is due or how urgent it is, ask both in one short question first (they may say there is no date: then pass no_date true). For someone else, also know who.', {
-    title: { type: 'string', description: 'short title, in the speaker\'s words translated to plain English unless they want it kept in their language' },
+    title: { type: 'string', description: 'short title in plain English (translate what the person said; titles in TaskHub are English so everyone can read them), unless they ask to keep their own words' },
     details: { type: 'string' }, person: { type: 'string', description: 'who it is for (name); empty = the speaker' },
     company: { type: 'string', description: 'the company (business) it is work for, when it is company work; empty = a personal to-do' },
     due_date: DATE('due date'), due_time: TIME('due time'), no_date: { type: 'boolean', description: 'the person said it has no due date' },
@@ -142,7 +142,14 @@ async function apiData(ctx, method, path, body) {
 }
 
 /** Remember a list read out, so "the second one" means something next turn. */
+/** Task ids a tool showed the AI during this turn: the only ids a change may name directly (see resolveTask). */
+function seen(ctx, ids) {
+  if (!ctx.seenIds) ctx.seenIds = new Set();
+  ids.filter(Boolean).forEach((id) => ctx.seenIds.add(Number(id)));
+}
+
 function remember(ctx, list) {
+  seen(ctx, list.map((t) => t.id));
   ctx.focus.list = list.slice(0, 12).map((t, i) => ({ ref: i + 1, id: t.id, title: t.title }));
   if (list.length === 1) ctx.focus.last = { id: list[0].id, title: list[0].title };
 }
@@ -159,9 +166,47 @@ async function loadTask(ctx, id) {
  * The task a person means: an id, a place in the last list, "it" (the last task talked about), or words of its title.
  * Throws a VoiceError with `choices` when several tasks fit, or `not_found`.
  */
+// Words that say what to do, not which task.
+const NOT_TASK_WORDS = new Set(('the a an and or of to for in on at my me it is as be has been this that task tasks work job '
+  + 'mark done finish finished complete completed send review make set add note change move put please now today tomorrow '
+  + 'urgent high low normal priority yes no its with from').split(' '));
+const spokenWords = (text) => String(text || '').toLowerCase().split(/[^\p{L}\p{N}]+/u).filter((w) => w.length > 1 && !NOT_TASK_WORDS.has(w));
+
+/**
+ * The AI may fill in a full title from the conversation when the person said something vaguer ("the Block C task").
+ * For a change, the person's own words decide: if the words they said that are in the chosen title fit other open
+ * tasks just as well, they have to say which. Words in another language than the titles share nothing and are left
+ * to the AI (which got the candidates from resolveTask).
+ */
+async function checkSpokenFit(ctx, t) {
+  if (!ctx.strictIds || !t) return t;
+  const title = String(t.title || '').toLowerCase();
+  const said = [...new Set(spokenWords(ctx.heard))].filter((w) => title.includes(w));
+  if (!said.length) return t;
+  const data = await apiData(ctx, 'GET', `/voice/internal/tasks?words=${encodeURIComponent(said.join(' '))}&which=mine_first`);
+  const alike = (data.tasks || []).filter((x) => !x.is_done && said.every((w) => String(x.title || '').toLowerCase().includes(w)));
+  if (alike.length > 1 && alike.some((x) => x.id === t.id)) {
+    const choices = alike.slice(0, 5).map((x, i) => ({ ...slim(x, i + 1), task_id: x.id }));
+    remember(ctx, choices);
+    throw new VoiceError(`What the person said ("${said.join(' ')}") fits several tasks. Do not choose: read the choices and ask which one.`, { code: 'several', choices });
+  }
+  return t;
+}
+
 async function resolveTask(ctx, a) {
+  return checkSpokenFit(ctx, await findTask(ctx, a));
+}
+
+async function findTask(ctx, a) {
   const id = parseInt(a.task_id, 10);
-  if (id > 0) {
+  // A change may name a task by id only when a tool showed that id in this same turn. An id remembered from earlier
+  // turns can be the wrong task (the AI reaching back to the last one talked about), so then the person's own words,
+  // a list number or "it" decide, resolved here.
+  const idOk = id > 0 && (!ctx.strictIds || (ctx.seenIds && ctx.seenIds.has(id)));
+  if (id > 0 && !idOk && !s(a.task, 200)) {
+    throw new VoiceError('Do not ask the person. Call find_tasks now with the words they used for the task (translated to English), then call this again with the task_id it returns, or pass those words in `task`.', { code: 'look_up_first' });
+  }
+  if (idOk) {
     const t = await loadTask(ctx, id);
     if (t) return t;
   }
@@ -185,11 +230,16 @@ async function resolveTask(ctx, a) {
     return { t, score: hits + (title === ref.toLowerCase() ? 5 : 0) + (t.mine ? 0.5 : 0) + (t.is_done ? -1 : 0) };
   }).filter((x) => x.score >= 1).sort((x, y) => y.score - x.score);
   if (!scored.length) {
-    throw new VoiceError(`No task matches "${ref}". Tell the person and offer their open tasks.`, { code: 'not_found' });
+    // Words in another language (or script) than the titles: give the AI the person's open tasks to match by meaning.
+    const open = ((await apiData(ctx, 'GET', '/voice/internal/tasks?which=open')).tasks || []).slice(0, 20);
+    seen(ctx, open.map((t) => t.id));
+    throw new VoiceError(`No task title has the words "${ref}". If one of the candidates clearly means the same task, call again with its task_id; otherwise ask the person which task.`, {
+      code: 'not_found', choices: open.map((t) => ({ task_id: t.id, title: t.title, due: ymd(t.due_date) })),
+    });
   }
   const top = scored.filter((x) => x.score >= scored[0].score - 0.25);
   if (top.length > 1) {
-    const choices = top.slice(0, 5).map((x, i) => slim(x.t, i + 1));
+    const choices = top.slice(0, 5).map((x, i) => ({ ...slim(x.t, i + 1), task_id: x.t.id }));
     remember(ctx, choices);
     throw new VoiceError('Several tasks match. Read the choices and ask which one.', { code: 'several', choices });
   }
@@ -294,6 +344,7 @@ async function findTasks(ctx, a) {
 async function taskDetails(ctx, a) {
   const t = await resolveTask(ctx, a);
   ctx.focus.last = { id: t.id, title: t.title };
+  seen(ctx, [t.id]);
   const steps = (t.subtasks || []).slice(0, 10).map((c) => ({ title: c.title, done: !!c.is_done }));
   const w = t.workflow || {};
   const review = t.last_review || null;

@@ -134,3 +134,22 @@ test('sameWork matches the same words, not just one shared word', () => {
   assert.ok(tools.sameWork('Order steel rods', 'order  steel rods!'));
   assert.ok(!tools.sameWork('Order steel rods', 'Order cement'));
 });
+
+test('a change asks which task when the person\'s own words fit several, even if the AI named one', async () => {
+  const app = fakeApp({ tasks: [task(34, 'Prepare Block C site inspection report'), task(36, 'Pour concrete for Block C slab'), task(12, 'Call electrician')] });
+  const ctx = { ...ctxOf(app), heard: 'Mark the Block C task as done', strictIds: true };
+  await assert.rejects(tools.prepare(ctx, 'complete_task', { task: 'Prepare Block C site inspection report' }), (err) => err.code === 'several' && err.choices.length === 2);
+  // Words that pick one task out go through.
+  const one = await tools.prepare({ ...ctxOf(app), heard: 'the inspection report is finished', strictIds: true }, 'complete_task', { task: 'Prepare Block C site inspection report' });
+  assert.equal(one.todo_id, 34);
+  // Words in another language than the titles are left to the AI.
+  const te = await tools.prepare({ ...ctxOf(app), heard: 'ఎలక్ట్రీషియన్ పని అయిపోయింది', strictIds: true }, 'complete_task', { task: 'electrician' });
+  assert.equal(te.todo_id, 12);
+  assert.equal(app.writes.length, 0);
+});
+
+test('a change may not reach back to a task id no tool showed in this turn', async () => {
+  const app = fakeApp({ tasks: [task(37, 'Update material stock register')] });
+  const ctx = { ...ctxOf(app), heard: 'that is done', strictIds: true };
+  await assert.rejects(tools.prepare(ctx, 'complete_task', { task_id: 37 }), (err) => err.code === 'look_up_first');
+});
