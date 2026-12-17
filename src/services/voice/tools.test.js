@@ -92,3 +92,45 @@ test('"it" means the task talked about last', async () => {
   assert.equal(out.todo_id, 10);
   assert.equal(out.args.progress, 50);
 });
+
+test('a new task needs a due date (or a clear "no date") before it is read back', async () => {
+  const app = fakeApp();
+  await assert.rejects(tools.prepare(ctxOf(app), 'create_task', { title: 'Order steel' }), (e) => e.code === 'missing');
+  const out = await tools.prepare(ctxOf(app), 'create_task', { title: 'Order steel', no_date: true });
+  assert.match(out.summary, /no date/);
+  assert.equal(app.writes.length, 0);
+});
+
+test('the same task asked for twice is not made again without a yes that it is new work', async () => {
+  const app = fakeApp({ tasks: [task(8, 'Order steel rods', { assignee_id: 1 })] });
+  const ctx = ctxOf(app);
+  await assert.rejects(tools.prepare(ctx, 'create_task', { title: 'order steel rods', due_date: '2026-12-20' }), (e) => e.code === 'duplicate');
+  assert.equal(ctx.show.items[0].id, 8);
+  const out = await tools.prepare(ctx, 'create_task', { title: 'order steel rods', due_date: '2026-12-20', even_if_similar: true });
+  assert.match(out.summary, /Order steel rods|order steel rods/);
+  // Someone else's task with the same name is not a duplicate of mine.
+  const other = fakeApp({ tasks: [task(9, 'Order steel rods', { assignee_id: 4 })] });
+  await tools.prepare(ctxOf(other), 'create_task', { title: 'Order steel rods', due_date: '2026-12-20' });
+});
+
+test('work going to a reviewer offers photos, and asks for them when the task wants proof', async () => {
+  const app = fakeApp({ tasks: [task(5, 'Site cleaning', { needs_review: true, notes: 'Send a photo of the cleaned floor', assigned_by_name: 'Nagarjuna' })] });
+  const out = await tools.prepare(ctxOf(app), 'complete_task', { task_id: 5 });
+  assert.deepEqual(out.files, { todo_id: 5, suggested: true });
+  assert.match(out.summary, /Nagarjuna/);
+  assert.ok(!tools.proofHint({ title: 'Call the plumber' }));
+  assert.ok(tools.proofHint({ title: 'బిల్ పంపండి' }));
+});
+
+test('priority and description changes read back plainly', async () => {
+  const app = fakeApp({ tasks: [task(5, 'Site cleaning', { priority: 3, notes: 'Floor 2' })] });
+  const out = await tools.prepare(ctxOf(app), 'edit_task', { task_id: 5, priority: 1, add_to_details: 'Also the stairs' });
+  assert.equal(out.args.notes, 'Floor 2\nAlso the stairs');
+  assert.match(out.summary, /from normal to urgent/);
+  await assert.rejects(tools.prepare(ctxOf(app), 'edit_task', { task_id: 5, priority: 3 }), (e) => e.code === 'noop');
+});
+
+test('sameWork matches the same words, not just one shared word', () => {
+  assert.ok(tools.sameWork('Order steel rods', 'order  steel rods!'));
+  assert.ok(!tools.sameWork('Order steel rods', 'Order cement'));
+});

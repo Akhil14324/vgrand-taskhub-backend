@@ -114,12 +114,37 @@ A screen of its own in the app (route `Voice`, "Voice assistant" in the sidebar 
 - **Tools (`services/voice/tools.js`)** call the app's own API as the speaker (`services/automation/internalApi.js`), so every permission, rule, notification and timeline entry is the app's own, nothing is stored twice, and every change shows in every module at once. Reads: `my_day` (from `GET /me/plan`: first task and why, overdue, due today, carried from yesterday, blocked and by what, whom to contact, vendor follow-ups, what goes on tomorrow), `find_tasks`, `task_details`, `notifications`, `reviews`, `vendor_followups`, `department_goals`, `find_person`, `set_language`. Changes: `create_task` (personal, or company work with `assign_to`), `edit_task`, `assign_task`, `change_status`, `post_progress`, `complete_task` (work that needs review is sent to the reviewer), `change_deadline` (a request to whoever gave the task when the speaker may not change it), `set_reminder`, `log_vendor_contact`, `send_for_review`, `report_blocker`, `ask_for_help`, `stop_for_today`.
 - **Safety:** a change is never made in the turn it is asked for. `prepare` checks the task, the person and `todo.permissions` and returns a sentence; it is read back and made only after a yes (spoken: short yes/no words in each language are read locally, anything longer goes to the AI; or the Yes / No buttons). Several matching tasks or people → the choices are read out. The pending change is taken off the conversation atomically before it runs, and each turn carries a `turn_id` whose answer is kept, so a double press or a retried request does nothing twice. Success is said only from the server's own answer. Every change is in `voice_audit_log` (proposed → running → done / failed, or cancelled, refused, expired; `GET /api/voice/history`).
 - **Context:** `voice_sessions` keeps the last 12 lines said, the tasks just read out ("the first one", "the second task") and the task talked about last ("that work", "it").
+- **On screen as well as spoken:** every turn returns `show` (`kind`: plan, tasks, task, reviews, created, changed, about) with task cards: name, priority, deadline, status, who has it, who gave it, and `overdue` / `high` flags; the plan's first task carries the reasons. "What tasks do I have?" uses the day plan (`/me/plan`), so the order is the same as My Work.
+- **Finishing work:** "I completed this task" resolves the task from the conversation. An own task without review is toggled done; a task that needs review goes to `POST /reviews` (the reviewer is notified) and is never reported as done. For work going to a reviewer the pending change carries `files: { todo_id, suggested }`: the screen offers "Add photos or PDFs" (the app's own `?for=review` evidence upload), `suggested` when the task or the last feedback asks for a photo, bill or document, and the uploaded ids go with the yes as `attachment_ids` (checked by `/reviews`).
+- **New tasks:** the due date is asked for when missing (or `no_date`), and an open task with the same words for the same person is not made again without the person saying it is new work (`even_if_similar`). "For me" in a company is assigned to the speaker. Description edits can replace or add (`add_to_details`); priority changes read back from/to (urgent, high, normal, low).
 - **Other endpoints:** `GET /api/voice/status`, `PUT /api/voice/profile { lang | 'auto', speech_rate, consent }` (consent to the microphone is recorded), `POST /api/voice/speak { text, lang }` (repeat; 204 = the device speaks), `GET /api/voice/internal/tasks|people|companies` (lookups for the tools; only what the person may see).
 - **Set-up (environment):** `OPENAI_API_KEY` (the AI that understands and answers; already used by the app) plus a speech service:
   - `SARVAM_API_KEY` (recommended): Sarvam AI, built for Indian languages. Hearing with `saaras:v4` (`language_code=unknown` detects the language; `codemix` keeps English words), speaking with `bulbul:v3` in 11 Indian languages. Dec 2026 prices: about Rs 0.49 per minute heard and Rs 3 per 1,000 characters spoken (Rs 2 on `bulbul:v4-flash`). Optional `SARVAM_STT_MODEL`, `SARVAM_TTS_MODEL`, `VOICE_SPEAKER` (default `priya`).
   - Without Sarvam, hearing falls back to OpenAI `whisper-1` (Rs ~0.5 per minute, names the language it heard) and the device speaks the answers. OpenAI's own speech voice (`gpt-4o-mini-tts`) is not used: it has no Telugu and OpenAI retires it on 6 Jan 2027. Device voices are good on Android Chrome (Google voices for Telugu, Hindi, Tamil, Kannada) but often missing on Windows; the screen says so when a language has no voice.
   - `VOICE_STT_PROVIDER` / `VOICE_TTS_PROVIDER` (`sarvam | openai | browser`) force a choice.
 - Rate limit: 300 voice requests per person per 15 minutes.
+
+### Smart execution order of a department's Workflow view (no migration)
+
+`GET /api/departments/plan?ids=1,2,3` takes the department's top-level tasks shown on screen (max 300) and works out
+the order for them and every step under them that the viewer may see (`services/departmentPlan.js`). It runs the same
+prioritiser as `GET /api/me/plan` (`utils/prioritize.js`) and then `utils/executionOrder.js` (pure, tested in
+`executionOrder.test.js`). Nothing is stored; every request works it out again.
+
+Response: `{ today, computed_at, items: { [id]: info }, first, parallel, counts, steps }`.
+
+- `step` / `step_end`: the execution step from the dependencies (1 = waits for nothing open). Tasks on the same step
+  can run at the same time. A task with open steps of its own spans from its first to its last step.
+- `rank`: 1 = do first. Only work that can be done now gets one: ready, not stopped for today, and not just waiting
+  for a vendor's answer. Carried-in work (+8) and a due vendor follow-up (+5) are added to the prioritiser's score.
+- `indicator`: `{ key, label, tone }`. Keys: `do_first`, `do_now`, `continue_today`, `ready`, `important_later`,
+  `scheduled`, `continues`, `waiting_vendor`, `awaiting_approval`, `blocked`, `has_steps`, `completed`. Tones are
+  label-palette names.
+- `action`: what to do. For blocked work it is what clears the way, never "start it".
+- Also: `why`, `responsible`, `contact`, `when`, `blocking`, `after`, `actions`, `vendor`, `carried`, `continues`,
+  `override` and `can_override` (as for `PUT /todos/:id/order`).
+- `first`: `{ kind: 'task', id }`, or `{ kind: 'unblock', id, action }` when nothing can start.
+- `parallel`: other step-1 work, best first.
 
 ## Socket.IO Event Contract
 

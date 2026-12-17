@@ -93,6 +93,13 @@ async function withAudio(body, wantSpeech, rate) {
   return spoken ? { ...body, audio: { mime: spoken.mime, base64: spoken.audio.toString('base64') } } : body;
 }
 
+// Attachment ids sent with a turn: a JSON array, a comma list (form fields are text) or repeated fields.
+function fileIdsOf(v) {
+  let list = v;
+  if (typeof v === 'string') { try { list = JSON.parse(v); } catch { list = v.split(','); } }
+  return [].concat(list || []).map((x) => parseInt(x, 10)).filter((x) => x > 0).slice(0, 20);
+}
+
 // POST /api/voice/turn
 router.post('/turn', authenticate, async (req, res, next) => {
   let lang = 'en';
@@ -126,7 +133,7 @@ router.post('/turn', authenticate, async (req, res, next) => {
 
     const actor = await loadActor(req.user.id);
     const out = await agent.turn({
-      actor, sessionId: uuidish(b.session_id), turnId: uuidish(b.turn_id), text, heardLang, event,
+      actor, sessionId: uuidish(b.session_id), turnId: uuidish(b.turn_id), text, heardLang, event, attachmentIds: fileIdsOf(b.attachment_ids),
       call: (method, path, body) => callApi(req.user.id, method, path, body),
       chat: ({ messages, tools }) => chatTools({ messages, tools, temperature: 0.2, maxTokens: 700 }),
     });
@@ -172,8 +179,12 @@ router.get('/internal/tasks', authenticate, async (req, res, next) => {
     const p = (v) => { params.push(v); return `$${params.length + 4}`; };
     const where = [];
     const personId = parseInt(req.query.person, 10) || null;
-    const me = p(personId || actor.id);
-    const mine = `(t.assignee_id = ${me} OR (t.assignee_id IS NULL AND EXISTS (SELECT 1 FROM todo_members vm WHERE vm.todo_id = t.id AND vm.user_id = ${me})))`;
+    // Added only when a filter uses it: a parameter the query never mentions has no type and Postgres refuses it.
+    let meRef = null;
+    const mineSql = () => {
+      if (!meRef) meRef = p(personId || actor.id);
+      return `(t.assignee_id = ${meRef} OR (t.assignee_id IS NULL AND EXISTS (SELECT 1 FROM todo_members vm WHERE vm.todo_id = t.id AND vm.user_id = ${meRef})))`;
+    };
     const which = String(req.query.which || 'open');
     const words = String(req.query.words || '').toLowerCase().split(/\s+/).map((w) => w.trim()).filter((w) => w.length > 1).slice(0, 8);
     if (words.length) {
@@ -183,19 +194,21 @@ router.get('/internal/tasks', authenticate, async (req, res, next) => {
     const due = 'COALESCE(t.due_date, t.deadline_date)';
     switch (which) {
       case 'mine_first': where.push(`(NOT t.is_done OR t.updated_at > NOW() - INTERVAL '14 days')`); break;
-      case 'overdue': where.push(`NOT t.is_done AND ${due} < ${p(today)}::date AND ${mine}`); break;
-      case 'today': where.push(`NOT t.is_done AND ${due} = ${p(today)}::date AND ${mine}`); break;
-      case 'tomorrow': where.push(`NOT t.is_done AND ${due} = ${p(today)}::date + 1 AND ${mine}`); break;
-      case 'this_week': where.push(`NOT t.is_done AND ${due} BETWEEN ${p(today)}::date AND ${p(today)}::date + 7 AND ${mine}`); break;
-      case 'blocked': where.push(`NOT t.is_done AND (t.status = 'blocked' OR EXISTS (SELECT 1 FROM todo_blockers vb WHERE vb.todo_id = t.id AND vb.resolved_at IS NULL)) AND ${mine}`); break;
-      case 'in_review': where.push(`NOT t.is_done AND t.status = 'in_review' AND ${mine}`); break;
-      case 'done_recently': where.push(`t.is_done AND t.done_at > NOW() - INTERVAL '7 days' AND ${mine}`); break;
+      case 'overdue': where.push(`NOT t.is_done AND ${due} < ${p(today)}::date AND ${mineSql()}`); break;
+      case 'today': where.push(`NOT t.is_done AND ${due} = ${p(today)}::date AND ${mineSql()}`); break;
+      case 'tomorrow': where.push(`NOT t.is_done AND ${due} = ${p(today)}::date + 1 AND ${mineSql()}`); break;
+      case 'this_week': where.push(`NOT t.is_done AND ${due} BETWEEN ${p(today)}::date AND ${p(today)}::date + 7 AND ${mineSql()}`); break;
+      case 'blocked': where.push(`NOT t.is_done AND (t.status = 'blocked' OR EXISTS (SELECT 1 FROM todo_blockers vb WHERE vb.todo_id = t.id AND vb.resolved_at IS NULL)) AND ${mineSql()}`); break;
+      case 'in_review': where.push(`NOT t.is_done AND t.status = 'in_review' AND ${mineSql()}`); break;
+      case 'done_recently': where.push(`t.is_done AND t.done_at > NOW() - INTERVAL '7 days' AND ${mineSql()}`); break;
+      case 'high_priority': where.push(`NOT t.is_done AND t.priority IS NOT NULL AND t.priority <= 2 AND ${mineSql()}`); break;
+      case 'similar_open': where.push(`NOT t.is_done AND t.created_at > NOW() - INTERVAL '30 days'`); break;
       case 'given_by_me': where.push(`NOT t.is_done AND t.created_by = ${p(actor.id)} AND t.assignee_id IS NOT NULL AND t.assignee_id <> ${p(actor.id)}`); break;
-      default: where.push(`NOT t.is_done AND ${mine}`);
+      default: where.push(`NOT t.is_done AND ${mineSql()}`);
     }
     const rows = await listTodos(actor.id, {
       actor, where: where.join(' AND ') || 'TRUE', params,
-      tail: `ORDER BY ${which === 'mine_first' ? `${mine} DESC, ` : ''}${due} NULLS LAST, t.priority, t.id DESC LIMIT 40`,
+      tail: `ORDER BY ${which === 'mine_first' ? `${mineSql()} DESC, ` : ''}${due} NULLS LAST, t.priority, t.id DESC LIMIT 40`,
     });
     const myId = personId || actor.id;
     res.json({
@@ -204,6 +217,8 @@ router.get('/internal/tasks', authenticate, async (req, res, next) => {
         id: t.id, title: t.title, status: t.status, is_done: !!t.is_done, due_date: t.due_date, due_time: t.due_time,
         deadline_date: t.deadline_date, priority: t.priority, assignee_name: t.assignee_name || null,
         business_name: t.business_name || null, dep_state: t.dep_state || null, mine: t.assignee_id === myId,
+        assignee_id: t.assignee_id || null, created_by: t.created_by || null, created_at: t.created_at || null,
+        given_by: t.assigned_by_name || t.created_by_name || null, needs_review: !!t.needs_review,
       })),
     });
   } catch (err) {

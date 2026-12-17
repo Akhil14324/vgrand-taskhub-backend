@@ -95,9 +95,11 @@ function systemPrompt({ actor, lang, focus, pending }) {
     `You are the voice assistant of TaskHub, talking with ${actor.name}. Many people you help do not read English and are new to apps, so you are their way to run their whole work day by voice.`,
     `Now: ${weekday} ${today}, ${time} (${APP_TIMEZONE}).`,
     `LANGUAGE: answer in ${L.label} (${L.name}), the language the person is speaking, in its own script. If they mix languages (Telugu or Hindi with English words), answer in their main language and keep common English work words (task, review, vendor) as they say them. Start every answer with the language tag [${lang}], then the words.`,
-    'HOW TO SPEAK: your words are read aloud. Short, warm, everyday sentences, like a helpful colleague. No lists with symbols, no markdown, no ids, no English jargon. Explain a task in simple words of what to actually do, not by reading its description. Say dates naturally (today, tomorrow, Friday the 20th) and times like people say them. Read at most 3 tasks at a time, then ask if they want more. End with one clear question or the next step when it helps.',
+    'HOW TO SPEAK: your words are read aloud. Short, warm, everyday sentences, like a helpful colleague. No lists with symbols, no markdown, no ids, no English jargon. Explain a task in simple words of what to actually do, not by reading its description. Say dates naturally (today, tomorrow, Friday the 20th) and times like people say them. The tasks you look up are also shown on the screen as cards (name, priority, date, status, who has it, overdue and high priority marked), so read at most the first 3, say the rest are on the screen, and ask if they want more read. End with one clear question or the next step when it helps.',
     'UNDERSTANDING: work out what the person wants from natural speech; there are no fixed commands. "That work", "it", "the first one", "the second task" refer to the tasks just talked about (below). Turn "tomorrow", "next Monday", "in 2 hours" into real dates and times. If something needed is missing (which task, which day, who), ask one short question. If several tasks or people match, read the choices and ask which.',
-    'DATA: always use the tools for facts; never guess or invent a task, person, date or number. Use my_day for what to do today, what is first, overdue, blocked, whom to contact and what goes on tomorrow. Use task_details before explaining a task.',
+    'DATA: always use the tools for facts; never guess or invent a task, person, date or number. Use my_day for "what tasks do I have", what to do today, what is first and why, overdue, blocked, whom to contact and what goes on tomorrow. Use find_tasks with high_priority, overdue, today or open for those lists, and reviews for review feedback and rework requests. Use task_details before explaining a task.',
+    'FINISHING WORK: when the person says they finished or completed a task ("this task", "that work", "the first one"), call complete_task for that task. TaskHub decides: their own task without review is marked done; work that needs review goes to the reviewer. Never call it "done" when it went for review: say it went to the reviewer, who will check it.',
+    'NEW TASKS: when the person wants to add a task, collect in a natural way what is missing: what it is, when it is due, how urgent, and who should do it if it is for someone else. Ask only for what they did not say, in one short question. Then call create_task, which reads it all back for a yes.',
     'CHANGES: calling a change tool does NOT make the change; it prepares it and the person must say yes. After calling one, read back the summary in the person\'s language in one short sentence and ask "shall I?" Never say a change is done unless a tool result says status done. If a result says failed or not allowed, say so simply and offer what they can do instead. One change at a time.',
     'If a tool says the person may not do something, never look for another way around it.',
     list ? `Tasks just talked about: ${list}.` : '',
@@ -134,7 +136,8 @@ async function carryOut(ctx, session, pending, heard) {
   }
   try {
     const out = await tools.perform(ctx, pending.tool, pending.args);
-    await auditMove(pending.id, 'running', 'done', { ...out, heard_yes: heard || null });
+    await auditMove(pending.id, 'running', 'done', { ...out, heard_yes: heard || null, attachment_ids: pending.args?.attachment_ids || undefined });
+    if (out.todo_id) await tools.showChanged(ctx, out.todo_id, pending.tool === 'create_task' ? 'created' : 'changed');
     if (out.todo_id) {
       const known = (session.focus.list || []).find((t) => t.id === out.todo_id) || (session.focus.last?.id === out.todo_id ? session.focus.last : null);
       session.focus.last = { id: out.todo_id, title: known ? known.title : pending.args?.title || pending.summary };
@@ -179,7 +182,7 @@ async function turn(opts) {
     s.lang = lang;
 
     const ctx = {
-      actor, focus: s.focus, call: opts.call,
+      actor, focus: s.focus, call: opts.call, show: null,
       setLanguage: async (value) => {
         const code = value === 'auto' ? null : normalizeLang(value);
         await saveProfile(actor.id, { lang: code });
@@ -195,6 +198,10 @@ async function turn(opts) {
 
     // A pending change older than allowed is dropped before anything else.
     if (s.pending && Date.now() - new Date(s.pending.created_at).getTime() > PENDING_MINUTES * 60000) await cancelPending(s, 'expired');
+
+    // Photos and PDFs the person uploaded on the screen for work going to a reviewer go with it (a spoken yes too).
+    const fileIds = Array.isArray(opts.attachmentIds) ? opts.attachmentIds.map((v) => parseInt(v, 10)).filter((v) => v > 0).slice(0, 20) : [];
+    if (fileIds.length && s.pending && s.pending.files) s.pending.args = { ...s.pending.args, attachment_ids: fileIds };
 
     // Buttons and clear short answers decide a waiting change without asking the AI what was meant.
     const decision = opts.event === 'confirm' ? 'yes' : opts.event === 'cancel' ? 'no' : (s.pending && heard ? yesNo(heard) : null);
@@ -250,10 +257,16 @@ async function turn(opts) {
               const prep = await tools.prepare(ctx, name, args);
               if (s.pending) await cancelPending(s, 'cancelled');
               const id = crypto.randomUUID();
-              s.pending = { id, tool: name, args: prep.args, summary: prep.summary, todo_id: prep.todo_id || null, created_at: new Date().toISOString() };
+              s.pending = { id, tool: name, args: prep.args, summary: prep.summary, todo_id: prep.todo_id || null, files: prep.files || null, created_at: new Date().toISOString() };
+              if (prep.todo_id && !ctx.show) await tools.showChanged(ctx, prep.todo_id, 'about');
               await audit({ userId: actor.id, sessionId: s.id, actionId: id, tool: name, todoId: prep.todo_id, args: prep.args, summary: prep.summary, heard, lang: replyLang(), status: 'proposed' });
               proposedThisTurn = true;
               out = { status: 'waiting_for_yes', summary: prep.summary, say: 'Read this back in the person\'s language and ask yes or no. It is NOT done yet.' };
+              if (prep.files) {
+                out.photos = prep.files.suggested
+                  ? 'This task asks for proof. Tell the person to tap "Add photos or PDFs" on the screen and add them first, then say yes.'
+                  : 'Mention in a few words that they can add photos or PDFs with the button on the screen before saying yes, if they have any.';
+              }
             }
           } else if (tools.READ_NAMES.has(name)) {
             out = await tools.runRead(ctx, name, args);
@@ -287,7 +300,8 @@ async function turn(opts) {
       reply,
       heard: heard || null,
       lang: s.lang,
-      pending: s.pending ? { id: s.pending.id, summary: s.pending.summary } : null,
+      pending: s.pending ? { id: s.pending.id, summary: s.pending.summary, tool: s.pending.tool, files: s.pending.files || null } : null,
+      show: ctx.show || null,
       result: result ? { ok: !!result.ok, status: result.status || (result.ok ? 'done' : 'failed'), todo_id: result.todo_id || null } : null,
       focus: (s.focus.list || []).slice(0, 8),
     };

@@ -20,10 +20,10 @@ const DATE = (what) => ({ type: 'string', description: `${what}, YYYY-MM-DD` });
 const TIME = (what) => ({ type: 'string', description: `${what}, HH:MM 24 hours` });
 
 const READ_TOOLS = [
-  fn('my_day', 'The person\'s work today, worked out from real priorities, deadlines and dependencies: what to do first and why, overdue, due today, carried over from yesterday, blocked and what blocks it, whom to contact, vendor follow-ups due, and what goes on tomorrow. Use it for "what should I do", "which task first", "what is pending", "what is overdue".'),
+  fn('my_day', 'The person\'s tasks (assigned to them and their own), in the order to do them, worked out from real priorities, deadlines and dependencies. Use it for "what tasks do I have", "what should I do", "which task first", "what is pending", "what is overdue". It gives: what to do first and why, worked out from real priorities, deadlines and dependencies: what to do first and why, overdue, due today, carried over from yesterday, blocked and what blocks it, whom to contact, vendor follow-ups due, and what goes on tomorrow. Use it for "what should I do", "which task first", "what is pending", "what is overdue".'),
   fn('find_tasks', 'Find tasks the person can see.', {
     words: { type: 'string', description: 'words in the title or notes (in the language titles are written in)' },
-    which: { type: 'string', enum: ['open', 'overdue', 'today', 'tomorrow', 'this_week', 'blocked', 'in_review', 'done_recently', 'given_by_me'] },
+    which: { type: 'string', enum: ['open', 'high_priority', 'overdue', 'today', 'tomorrow', 'this_week', 'blocked', 'in_review', 'done_recently', 'given_by_me'], description: 'open = all pending work; given_by_me = tasks the person assigned to others' },
     person: { type: 'string', description: 'name of the person the task is with (default: the speaker for most lists)' },
   }),
   fn('task_details', 'Everything about one task: what it asks for, steps, status, dates, who gave it, who to contact, what it waits for, blockers, last review feedback, where work stopped.', TASK),
@@ -38,18 +38,20 @@ const READ_TOOLS = [
 ];
 
 const WRITE_TOOLS = [
-  fn('create_task', 'Make a new task, for the speaker or for someone else.', {
+  fn('create_task', 'Make a new task, for the speaker or for someone else. Before calling it you need the task name and the due date; if the person did not say when it is due or how urgent it is, ask both in one short question first (they may say there is no date: then pass no_date true). For someone else, also know who.', {
     title: { type: 'string', description: 'short title, in the speaker\'s words translated to plain English unless they want it kept in their language' },
     details: { type: 'string' }, person: { type: 'string', description: 'who it is for (name); empty = the speaker' },
     company: { type: 'string', description: 'the company (business) it is work for, when it is company work; empty = a personal to-do' },
-    due_date: DATE('due date'), due_time: TIME('due time'), priority: { type: 'integer', description: '1 most urgent to 4' },
+    due_date: DATE('due date'), due_time: TIME('due time'), no_date: { type: 'boolean', description: 'the person said it has no due date' },
+    priority: { type: 'integer', description: '1 urgent, 2 high, 3 normal, 4 low' },
     reminder_date: DATE('remind on'), reminder_time: TIME('remind at'),
+    even_if_similar: { type: 'boolean', description: 'only after the person confirmed it is new work although a similar open task exists' },
   }, ['title']),
-  fn('edit_task', 'Change a task\'s title, description or priority.', { ...TASK, title: { type: 'string' }, details: { type: 'string' }, priority: { type: 'integer' } }),
+  fn('edit_task', 'Change a task\'s title, description or priority.', { ...TASK, title: { type: 'string' }, details: { type: 'string', description: 'the new full description' }, add_to_details: { type: 'string', description: 'words to add at the end of the description, keeping what is there' }, priority: { type: 'integer', description: '1 urgent, 2 high, 3 normal, 4 low' } }),
   fn('assign_task', 'Give a task to someone.', { ...TASK, person: { type: 'string' } }, ['person']),
   fn('change_status', 'Set a task as not started, working on it, or on hold.', { ...TASK, status: { type: 'string', enum: ['not_started', 'in_progress', 'on_hold'] }, note: { type: 'string' } }, ['status']),
   fn('post_progress', 'Post a progress update on a task (what was done, optional percent).', { ...TASK, note: { type: 'string' }, percent: { type: 'integer' } }, ['note']),
-  fn('complete_task', 'Mark a task as finished. Tasks that need review go for review instead.', TASK),
+  fn('complete_task', 'The person finished a task ("I completed it", "done"). Their own task with no review is marked done; a task that needs review is sent to its reviewer instead (they are told), exactly like the app does.', { ...TASK, note: { type: 'string', description: 'what they did, for the reviewer' } }),
   fn('change_deadline', 'Move a task\'s date. When the person may not change it, this sends a request to whoever gave the task.', { ...TASK, due_date: DATE('new date'), due_time: TIME('new time'), reason: { type: 'string' } }, ['due_date']),
   fn('set_reminder', 'Remind the person at a time: about a task, or a new reminder by itself.', {
     ...TASK, about: { type: 'string', description: 'what to remind about, when it is not an existing task' },
@@ -104,6 +106,33 @@ function slim(t, ref) {
   };
   if (t.dep_state === 'blocked') out.waiting_for_other_tasks = true;
   return out;
+}
+
+const PRIORITY_NAMES = { 1: 'urgent', 2: 'high', 3: 'normal', 4: 'low' };
+
+/** A task as the voice screen shows it (name, priority, deadline, status, who has it), with what to highlight. */
+function card(t, extra = {}) {
+  const today = todayInAppZone();
+  const due = ymd(t.due_date) || ymd(t.deadline_date);
+  const done = !!t.is_done;
+  return {
+    id: t.id, title: t.title,
+    priority: t.priority || null, priority_name: PRIORITY_NAMES[t.priority] || null,
+    due, due_time: t.due_time ? String(t.due_time).slice(0, 5) : null,
+    status: done ? 'done' : t.status || 'todo',
+    assignee: t.assignee_name || null,
+    given_by: t.assigned_by_name || t.created_by_name || t.given_by || null,
+    company: t.business_name || null,
+    overdue: !done && !!due && due < today,
+    due_today: !done && due === today,
+    high: !done && !!t.priority && t.priority <= 2,
+    ...extra,
+  };
+}
+
+/** What the screen should show with this answer (the last thing looked up or changed). */
+function show(ctx, kind, title, items, extra = {}) {
+  ctx.show = { kind, title, items: items.slice(0, 12), ...extra };
 }
 
 async function apiData(ctx, method, path, body) {
@@ -182,6 +211,27 @@ async function resolvePerson(ctx, name) {
 }
 
 const perms = (t) => t.permissions || {};
+
+const normTitle = (v) => String(v || '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+/** Same work said twice: equal titles, or nearly all the same words. */
+function sameWork(a, b) {
+  const x = normTitle(a); const y = normTitle(b);
+  if (!x || !y) return false;
+  if (x === y) return true;
+  const A = new Set(x.split(' ').filter((w) => w.length > 1)); const B = new Set(y.split(' ').filter((w) => w.length > 1));
+  if (!A.size || !B.size) return false;
+  const both = [...A].filter((w) => B.has(w)).length;
+  return both / Math.max(A.size, B.size) >= 0.8;
+}
+
+// Work whose description asks for proof: the person is guided to add photos or PDFs before it goes for review.
+const PROOF_WORDS = /photo|picture|pic\b|image|proof|evidence|screenshot|document|pdf|bill|receipt|invoice|scan|attach|ఫోటో|ఫొటో|బిల్|రసీదు|फोटो|फ़ोटो|तस्वीर|बिल|रसीद|சான்று|புகைப்பட|ಫೋಟೋ/i;
+function proofHint(t) {
+  const text = [t.title, t.notes, t.last_review?.decision_note].filter(Boolean).join(' ');
+  return PROOF_WORDS.test(text);
+}
+/** For work that goes to a reviewer: the screen offers "Add photos or PDFs" before the yes. */
+const filesFor = (t) => ({ todo_id: t.id, suggested: proofHint(t) });
 const label = (t) => `"${t.title}"`;
 
 // ---- reading ------------------------------------------------------------------------------------------------
@@ -203,6 +253,9 @@ async function myDay(ctx) {
   const overdue = (plan.items || []).filter((t) => t.plan?.urgency === 'overdue');
   const first = plan.first ? byId.get(plan.first.id) : null;
   const tomorrow = addDays(today, 1);
+  show(ctx, 'plan', 'Your tasks, in the order to do them', ordered.map((t, i) => card(t, {
+    ref: i + 1, why: i === 0 && first && first.id === t.id ? (t.plan?.why || []).slice(0, 2) : undefined, blocked: t.dep_state === 'blocked' || undefined,
+  })), { first_id: first ? first.id : null, first_why: first ? (first.plan?.why || []).slice(0, 3) : [], open_count: (plan.items || []).length, overdue_count: overdue.length });
   const goesOnTomorrow = (plan.items || []).filter((t) => (t.carry || []).some((c) => ymd(c.to_day) === tomorrow)
     || (t.status === 'in_progress' && ymd(t.due_date) && ymd(t.due_date) <= today));
   return {
@@ -233,7 +286,9 @@ async function findTasks(ctx, a) {
   const data = await apiData(ctx, 'GET', `/voice/internal/tasks?${q}`);
   const list = (data.tasks || []).slice(0, 10);
   remember(ctx, list);
-  return { count: data.total ?? list.length, tasks: list.map((t, i) => slim(t, i + 1)), person: person ? person.name : undefined };
+  const titles = { open: 'Pending tasks', high_priority: 'High-priority tasks', overdue: 'Overdue tasks', today: 'Due today', tomorrow: 'Due tomorrow', this_week: 'Due this week', blocked: 'Stuck tasks', in_review: 'Waiting for review', done_recently: 'Finished lately', given_by_me: 'Tasks you assigned' };
+  show(ctx, 'tasks', `${titles[a.which || 'open'] || 'Tasks'}${person && person.id !== ctx.actor.id ? ` · ${person.name}` : ''}`, list.map((t, i) => card(t, { ref: i + 1 })));
+  return { count: data.total ?? list.length, tasks: list.map((t, i) => ({ ...slim(t, i + 1), given_by: t.given_by || undefined })), person: person ? person.name : undefined };
 }
 
 async function taskDetails(ctx, a) {
@@ -243,6 +298,7 @@ async function taskDetails(ctx, a) {
   const w = t.workflow || {};
   const review = t.last_review || null;
   const carry = (t.carry || [])[0] || null;
+  show(ctx, 'task', 'Task', [card(t, { notes: s(t.notes, 600) || null, steps, feedback: review && review.decision_note ? review.decision_note : null })]);
   return {
     ...slim(t),
     what_it_asks: s(t.notes, 1500) || null,
@@ -273,6 +329,12 @@ async function reviews(ctx) {
   const sentBack = [...(data.changes_requested || []), ...(data.rejected || [])].filter((x) => x.submitted_by === ctx.actor.id);
   const list = [...sentBack, ...(data.submitted || []), ...(data.pending || [])];
   remember(ctx, list.map((x) => ({ id: x.todo_id, title: x.task_title || x.title })));
+  const rc = (x, state) => ({ id: x.todo_id, title: x.task_title || x.title, status: state, assignee: x.submitter_name || null, given_by: x.reviewer_name || null, feedback: x.decision_note || null, rework: state === 'sent_back' });
+  show(ctx, 'reviews', 'Reviews', [
+    ...sentBack.slice(0, 5).map((x) => rc(x, 'sent_back')),
+    ...(data.submitted || []).slice(0, 5).map((x) => rc(x, 'in_review')),
+    ...(data.pending || []).slice(0, 5).map((x) => rc(x, 'to_review')),
+  ]);
   return {
     sent_back_for_changes: sentBack.slice(0, 5).map(r),
     waiting_for_reviewer: (data.submitted || []).slice(0, 5).map(r),
@@ -349,8 +411,25 @@ async function prepare(ctx, name, a) {
     case 'create_task': {
       const title = s(a.title, 300);
       if (!title) throw new VoiceError('What is the task? Ask for it.', { code: 'missing' });
+      if (!isDate(a.due_date) && !a.no_date) {
+        throw new VoiceError('The due date is missing. Ask when it is due (and how urgent, if not said). If they say there is no date, call again with no_date true.', { code: 'missing' });
+      }
       const person = a.person ? await resolvePerson(ctx, a.person) : null;
       const forOther = person && person.id !== ctx.actor.id;
+      if (!a.even_if_similar) {
+        // The same task asked for twice (said again, or already made earlier) is not made again without a clear yes.
+        const words = normTitle(title).split(' ').filter((w) => w.length > 2).slice(0, 6);
+        if (words.length) {
+          const found = (await apiData(ctx, 'GET', `/voice/internal/tasks?which=similar_open&words=${encodeURIComponent(words.join(' '))}`)).tasks || [];
+          const target = forOther ? person.id : ctx.actor.id;
+          const same = found.filter((t) => sameWork(t.title, title) && (t.assignee_id === target || (!t.assignee_id && t.created_by === ctx.actor.id)));
+          if (same.length) {
+            show(ctx, 'tasks', 'Already in TaskHub', same.slice(0, 3).map((t) => card(t)));
+            remember(ctx, same.slice(0, 3));
+            throw new VoiceError(`An open task like this already exists: ${same.slice(0, 3).map((t) => `"${t.title}"${t.assignee_name ? ` with ${t.assignee_name}` : ''}${ymd(t.due_date) ? `, due ${ymd(t.due_date)}` : ''}`).join('; ')}. Ask whether this is the same work (then nothing new is made) or new work; only if new, call create_task again with even_if_similar true.`, { code: 'duplicate' });
+          }
+        }
+      }
       let company = null;
       if (a.company) {
         const found = (await apiData(ctx, 'GET', '/voice/internal/companies')).companies || [];
@@ -377,9 +456,19 @@ async function prepare(ctx, name, a) {
       const t = await resolveTask(ctx, a);
       openOnly(t);
       if (!perms(t).can_edit) refuse(`The person cannot change ${label(t)}; only whoever gave it can.`);
-      const out = { title: s(a.title, 300) || undefined, notes: a.details !== undefined ? s(a.details, 4000) : undefined, priority: [1, 2, 3, 4].includes(Number(a.priority)) ? Number(a.priority) : undefined };
+      const add = s(a.add_to_details, 2000);
+      const out = {
+        title: s(a.title, 300) || undefined,
+        notes: add ? `${s(t.notes, 6000)}${t.notes ? '\n' : ''}${add}` : a.details !== undefined && a.details !== null ? s(a.details, 4000) : undefined,
+        priority: [1, 2, 3, 4].includes(Number(a.priority)) ? Number(a.priority) : undefined,
+      };
       if (!out.title && out.notes === undefined && !out.priority) throw new VoiceError('What should change? Ask.', { code: 'missing' });
-      const what = [out.title && `rename it to "${out.title}"`, out.notes !== undefined && 'replace its description', out.priority && `set priority ${out.priority}`].filter(Boolean).join(', ');
+      if (out.priority && out.priority === t.priority) throw new VoiceError(`${label(t)} is already ${PRIORITY_NAMES[t.priority]} priority.`, { code: 'noop' });
+      const what = [
+        out.title && `rename it to "${out.title}"`,
+        add ? `add to its description: "${add}"` : out.notes !== undefined && `set its description to "${s(out.notes, 160)}"`,
+        out.priority && `change priority${t.priority ? ` from ${PRIORITY_NAMES[t.priority]}` : ''} to ${PRIORITY_NAMES[out.priority]}`,
+      ].filter(Boolean).join(', ');
       return { todo_id: t.id, args: { id: t.id, ...out }, summary: `In ${label(t)}: ${what}` };
     }
     case 'assign_task': {
@@ -413,7 +502,14 @@ async function prepare(ctx, name, a) {
       if (t.status === 'in_review') throw new VoiceError(`${label(t)} is already waiting for review; the reviewer finishes it.`, { code: 'in_review' });
       if (!perms(t).can_change_status && !perms(t).can_edit) refuse(`The person cannot finish ${label(t)}.`);
       // Work that needs a review is finished by sending it to the reviewer, exactly as the app's own button does.
-      if (t.needs_review) return { todo_id: t.id, args: { id: t.id, review: true }, summary: `Send ${label(t)} to the reviewer as finished (it is completed when they approve it)` };
+      if (t.needs_review) {
+        const reviewer = t.reviewer_name || t.assigned_by_name || null;
+        return {
+          todo_id: t.id, files: filesFor(t),
+          args: { id: t.id, review: true, note: s(a.note, 1000) || undefined },
+          summary: `Send ${label(t)} as finished to ${reviewer ? `${reviewer} for review` : 'its reviewer'} (it is completed when they approve it)`,
+        };
+      }
       return { todo_id: t.id, args: { id: t.id }, summary: `Mark ${label(t)} as finished` };
     }
     case 'change_deadline': {
@@ -468,7 +564,7 @@ async function prepare(ctx, name, a) {
       openOnly(t);
       if (t.status === 'in_review') throw new VoiceError(`${label(t)} is already with a reviewer.`, { code: 'noop' });
       const reviewer = a.reviewer ? await resolvePerson(ctx, a.reviewer) : null;
-      return { todo_id: t.id, args: { todo_id: t.id, reviewer_id: reviewer ? reviewer.id : undefined, note: s(a.note, 1000) || undefined }, summary: `Send ${label(t)} for review${reviewer ? ` to ${reviewer.name}` : ' to its usual reviewer'}` };
+      return { todo_id: t.id, files: filesFor(t), args: { todo_id: t.id, reviewer_id: reviewer ? reviewer.id : undefined, note: s(a.note, 1000) || undefined }, summary: `Send ${label(t)} for review${reviewer ? ` to ${reviewer.name}` : ' to its usual reviewer'}` };
     }
     case 'report_blocker': {
       const t = await resolveTask(ctx, a);
@@ -514,7 +610,7 @@ async function perform(ctx, name, a) {
       const body = { title: a.title, notes: a.notes, due_date: a.due_date, due_time: a.due_time, priority: a.priority };
       // Company work is assigned inside the company (a member's task there may go to its managers as a proposal);
       // a personal to-do is handed over.
-      if (a.business_id) Object.assign(body, { business_id: a.business_id, assign_to: a.person_id });
+      if (a.business_id) Object.assign(body, { business_id: a.business_id, assign_to: a.person_id || ctx.actor.id }); // "for me" is mine, not unassigned
       else body.delegate_to = a.person_id;
       const out = await apiData(ctx, 'POST', '/todos', body);
       const id = out.todo?.id || out.id;
@@ -541,8 +637,9 @@ async function perform(ctx, name, a) {
       if (!before) throw new VoiceError('The task is no longer there.');
       if (before.is_done) return { todo_id: a.id, message: 'It was already finished' };
       if (a.review || before.needs_review) {
-        await apiData(ctx, 'POST', '/reviews', { todo_id: a.id });
-        return { todo_id: a.id, message: 'Sent to the reviewer; it is finished when they approve it' };
+        const out = await apiData(ctx, 'POST', '/reviews', { todo_id: a.id, note: a.note, attachment_ids: a.attachment_ids });
+        const who = out?.review?.reviewer_name || out?.reviewer_name || null;
+        return { todo_id: a.id, message: `Sent to ${who || 'the reviewer'} for review${a.attachment_ids?.length ? ` with ${a.attachment_ids.length} file(s)` : ''}; ${who || 'they'} will be notified, and it is finished when they approve it` };
       }
       const out = await apiData(ctx, 'POST', `/todos/${a.id}/toggle`);
       const t = out.todo || out;
@@ -576,8 +673,8 @@ async function perform(ctx, name, a) {
       return { todo_id: id, message: 'Recorded' };
     }
     case 'send_for_review':
-      await apiData(ctx, 'POST', '/reviews', { todo_id: a.todo_id, reviewer_id: a.reviewer_id, note: a.note });
-      return { todo_id: a.todo_id, message: 'Sent for review' };
+      await apiData(ctx, 'POST', '/reviews', { todo_id: a.todo_id, reviewer_id: a.reviewer_id, note: a.note, attachment_ids: a.attachment_ids });
+      return { todo_id: a.todo_id, message: `Sent for review${a.attachment_ids?.length ? ` with ${a.attachment_ids.length} file(s)` : ''}` };
     case 'report_blocker': {
       const { id, ...body } = a;
       await apiData(ctx, 'POST', `/todos/${id}/blockers`, body);
@@ -598,7 +695,15 @@ async function perform(ctx, name, a) {
   }
 }
 
+/** After a confirmed change: the task as TaskHub now has it, for the screen. */
+async function showChanged(ctx, id, kind = 'changed') {
+  const t = id ? await loadTask(ctx, id).catch(() => null) : null;
+  if (t) show(ctx, kind, kind === 'created' ? 'New task' : 'Updated', [card(t)]);
+  return t;
+}
+
 module.exports = {
+  showChanged, card, sameWork, proofHint,
   READ_TOOLS, WRITE_TOOLS, READ_NAMES, WRITE_NAMES, VoiceError,
   runRead, prepare, perform, resolveTask, resolvePerson, slim,
 };
