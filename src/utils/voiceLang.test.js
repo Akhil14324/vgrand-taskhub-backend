@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { normalizeLang, detectScript, yesNo, looksEmpty, splitReply } = require('./voiceLang');
+const { normalizeLang, detectScript, yesNo, looksEmpty, splitReply, listKind } = require('./voiceLang');
 
 test('normalizeLang reads codes, BCP-47 tags and names', () => {
   assert.equal(normalizeLang('te-IN'), 'te');
@@ -75,4 +75,16 @@ test('playback commands are understood in several languages, and real requests a
   assert.equal(navCommand('बस'), 'stop');
   assert.equal(navCommand('what is next for me today'), null);
   assert.equal(navCommand('stop the cement order task'), null);
+});
+
+test('listKind: the kind of task list asked for, in any language; nothing for a general question', () => {
+  const cases = [
+    ["What are today's tasks?", 'today'], ['ఈ రోజు పనులు ఏమిటి?', 'today'], ['आज के काम क्या हैं?', 'today'], ['இன்று என் வேலை என்ன?', 'today'],
+    ['Show my pending tasks', 'open'], ['मेरे pending काम दिखाओ', 'open'], ['నా పెండింగ్ పనులు', 'open'],
+    ['Show my assigned tasks', 'assigned_to_me'], ['నాకు అసైన్ చేసిన పనులు', 'assigned_to_me'],
+    ['Which tasks did I assign to others?', null], ['tasks I assigned', 'given_by_me'],
+    ['my overdue tasks', 'overdue'], ['నా ముఖ్యమైన పనులు ఏవి?', 'high_priority'],
+    ['What are my tasks?', null], ['what should I do today', null], ['నా పనులు ఏమిటి?', null],
+  ];
+  for (const [text, kind] of cases) assert.equal(listKind(text), kind, text);
 });

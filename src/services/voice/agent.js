@@ -5,7 +5,7 @@
 const crypto = require('crypto');
 const db = require('../../db');
 const { todayInAppZone, APP_TIMEZONE } = require('../../utils/recurrence');
-const { LANGS, normalizeLang, detectScript, yesNo, splitReply } = require('../../utils/voiceLang');
+const { LANGS, normalizeLang, detectScript, yesNo, splitReply, listKind } = require('../../utils/voiceLang');
 const tools = require('./tools');
 
 const MAX_MESSAGES = 12;     // kept between turns (what was said, both ways)
@@ -98,7 +98,7 @@ function systemPrompt({ actor, lang, focus, pending }) {
     'HOW TO SPEAK: your words are read aloud, so keep every answer short: at most 3 short sentences, or 3 tasks with one line each. Short, warm, everyday sentences, like a helpful colleague. No lists with symbols, no markdown, no ids, no English jargon. Explain a task in simple words of what to actually do, not by reading its description. Say dates naturally (today, tomorrow, Friday the 20th) and times like people say them. The tasks you look up are also shown on the screen as cards. After my_day or find_tasks the app itself explains each listed task aloud, one by one, highlighting its card: so then say ONLY a one or two sentence overview (how many tasks, how many are late, which one comes first) and that you will go through them one by one. Do not read the tasks yourself and do not ask a question then. Otherwise end with one clear question or the next step when it helps.',
     'WHICH TASK: when the person names a task in words, put their words, translated to the English the titles are written in, in `task` (e.g. "material stock register", "Block C"), and do not pass a task_id from an earlier list. Use task_id or a list number only for "it", "that work", "the first one" and the like. If a tool says several tasks match, read the choices and ask which one; never pick one yourself. If it says no task matches, look at the candidates it gives (their titles may be in English while the person spoke another language), and if one clearly means the same, call again with its task_id; otherwise ask.',
     'UNDERSTANDING: work out what the person wants from natural speech; there are no fixed commands. "That work", "it", "the first one", "the second task" refer to the tasks just talked about (below). Turn "tomorrow", "next Monday", "in 2 hours" into real dates and times. If something needed is missing (which task, which day, who), ask one short question. If several tasks or people match, read the choices and ask which.',
-    'DATA: always use the tools for facts; never guess or invent a task, person, date or number. Use my_day for "what tasks do I have", what to do today, what is first and why, overdue, blocked, whom to contact and what goes on tomorrow. Use find_tasks with high_priority, overdue, today or open for those lists, and reviews for review feedback and rework requests. Use task_details before explaining a task.',
+    'DATA: always use the tools for facts; never guess or invent a task, person, date or number. Show only the tasks that were asked for. Use my_day only for a general "what are my tasks", "what should I do", "what first and why", "whom to contact". When a kind of task is named, call find_tasks with that `which` instead: tasks for today -> today; pending / not done -> open; assigned to me / given to me -> assigned_to_me; tasks I assigned -> given_by_me; overdue / late -> overdue; urgent / important -> high_priority; tomorrow, this week, stuck, in review likewise. Use reviews for review feedback and rework requests. Use task_details before explaining a task.',
     'FINISHING WORK: when the person says they finished or completed a task ("this task", "that work", "the first one"), call complete_task for that task. TaskHub decides: their own task without review is marked done; work that needs review goes to the reviewer. Never call it "done" when it went for review: say it went to the reviewer, who will check it.',
     'NEW TASKS: when the person wants to add a task, collect in a natural way what is missing: what it is, when it is due, how urgent, and who should do it if it is for someone else. Ask only for what they did not say, in one short question. A new task is for the speaker unless they name someone else: do not ask who. As soon as you know the name and the due date (or that there is none), call create_task; it reads everything back for a yes.',
     'CHANGES: calling a change tool does NOT make the change; it prepares it and the person must say yes. So when the person asks for a change and you have what it needs, CALL THE TOOL STRAIGHT AWAY. Never ask "shall I…?" in your own words before calling it: the Yes/No buttons only appear for a change the tool has prepared. After calling one, read back its summary in the person\'s language in one short sentence and ask yes or no. Never say a change is done unless a tool result says status done. If a result says failed or not allowed, say so simply and offer what they can do instead. One change at a time.',
@@ -202,7 +202,7 @@ async function turn(opts) {
     s.lang = lang;
 
     const ctx = {
-      actor, focus: s.focus, call: opts.call, show: null, heard,
+      actor, focus: s.focus, call: opts.call, show: null, heard, listKind: listKind(heard),
       setLanguage: async (value) => {
         const code = value === 'auto' ? null : normalizeLang(value);
         await saveProfile(actor.id, { lang: code });
@@ -251,9 +251,15 @@ async function turn(opts) {
     }
 
     // The greeting always starts from the real plan, looked up here, never from what the AI might assume.
+    // A named kind of list ("today's tasks", "pending tasks"...) is looked up fresh too, so the screen always shows
+    // exactly that list, never an answer from earlier in the conversation.
     let preloaded = null;
+    let preloadCall = { name: 'my_day', args: {} };
     if (opts.event === 'open') {
       try { preloaded = await tools.runRead(ctx, 'my_day', {}); } catch (err) { preloaded = { problem: 'The day plan could not be loaded just now.' }; }
+    } else if (heard && ctx.listKind && !result) {
+      preloadCall = { name: 'find_tasks', args: { which: ctx.listKind } };
+      try { preloaded = await tools.runRead(ctx, 'find_tasks', preloadCall.args); } catch (err) { preloaded = { problem: 'The tasks could not be loaded just now.' }; }
     }
 
     const history = s.messages.slice(-MAX_MESSAGES).map((m) => ({ role: m.role, content: m.content }));
@@ -261,8 +267,8 @@ async function turn(opts) {
     if (userLine) messages.push({ role: 'user', content: userLine });
     if (instruction) messages.push({ role: 'system', content: instruction });
     if (preloaded) {
-      messages.push({ role: 'assistant', content: null, tool_calls: [{ id: 'preload_my_day', type: 'function', function: { name: 'my_day', arguments: '{}' } }] });
-      messages.push({ role: 'tool', tool_call_id: 'preload_my_day', content: JSON.stringify(preloaded).slice(0, 12000) });
+      messages.push({ role: 'assistant', content: null, tool_calls: [{ id: `preload_${preloadCall.name}`, type: 'function', function: { name: preloadCall.name, arguments: JSON.stringify(preloadCall.args) } }] });
+      messages.push({ role: 'tool', tool_call_id: `preload_${preloadCall.name}`, content: JSON.stringify(preloaded).slice(0, 12000) });
     }
 
     // Only reads after a decided change: nothing else is changed in the same breath.

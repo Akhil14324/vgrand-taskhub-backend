@@ -243,12 +243,14 @@ router.get('/internal/tasks', authenticate, async (req, res, next) => {
       case 'done_recently': where.push(`t.is_done AND t.done_at > NOW() - INTERVAL '7 days' AND ${mineSql()}`); break;
       case 'high_priority': where.push(`NOT t.is_done AND t.priority IS NOT NULL AND t.priority <= 2 AND ${mineSql()}`); break;
       case 'similar_open': where.push(`NOT t.is_done AND t.created_at > NOW() - INTERVAL '30 days'`); break;
+      case 'assigned_to_me': where.push(`NOT t.is_done AND t.assignee_id = ${p(personId || actor.id)} AND t.created_by IS DISTINCT FROM t.assignee_id`); break;
       case 'given_by_me': where.push(`NOT t.is_done AND t.created_by = ${p(actor.id)} AND t.assignee_id IS NOT NULL AND t.assignee_id <> ${p(actor.id)}`); break;
       default: where.push(`NOT t.is_done AND ${mineSql()}`);
     }
     const rows = await listTodos(actor.id, {
       actor, where: where.join(' AND ') || 'TRUE', params,
-      tail: `ORDER BY ${which === 'mine_first' ? `${mineSql()} DESC, ` : ''}${due} NULLS LAST, t.priority, t.id DESC LIMIT 40`,
+      // A kind of task list ("today's", "pending", "assigned"...) comes in priority order; then by deadline.
+      tail: `ORDER BY ${which === 'mine_first' ? `${mineSql()} DESC, ${due} NULLS LAST, t.priority` : `t.priority NULLS LAST, ${due} NULLS LAST`}, t.id DESC LIMIT 40`,
     });
     const myId = personId || actor.id;
     // What each open task still waits for: its unfinished prerequisite tasks and open blockers (real records, so

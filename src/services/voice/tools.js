@@ -20,10 +20,10 @@ const DATE = (what) => ({ type: 'string', description: `${what}, YYYY-MM-DD` });
 const TIME = (what) => ({ type: 'string', description: `${what}, HH:MM 24 hours` });
 
 const READ_TOOLS = [
-  fn('my_day', 'The person\'s tasks (assigned to them and their own), in the order to do them, worked out from real priorities, deadlines and dependencies. Use it for "what tasks do I have", "what should I do", "which task first", "what is pending", "what is overdue". It gives: what to do first and why, worked out from real priorities, deadlines and dependencies: what to do first and why, overdue, due today, carried over from yesterday, blocked and what blocks it, whom to contact, vendor follow-ups due, and what goes on tomorrow. Use it for "what should I do", "which task first", "what is pending", "what is overdue".'),
+  fn('my_day', 'The person\'s whole work plan (all their open tasks), in the order to do them, worked out from real priorities, deadlines and dependencies. Use it ONLY for a general "what are my tasks", "what should I do", "plan my day", "which task first", "whom should I call": it gives what to do first and why, overdue, due today, carried over, blocked and what blocks it, whom to contact, vendor follow-ups and what goes on tomorrow. For a specific kind of task (today\'s, pending, overdue, assigned, high priority, this week...) use find_tasks with that `which` instead, so only those tasks are shown.'),
   fn('find_tasks', 'Find tasks the person can see.', {
     words: { type: 'string', description: 'words in the title or notes (in the language titles are written in)' },
-    which: { type: 'string', enum: ['open', 'high_priority', 'overdue', 'today', 'tomorrow', 'this_week', 'blocked', 'in_review', 'done_recently', 'given_by_me'], description: 'open = all pending work; given_by_me = tasks the person assigned to others' },
+    which: { type: 'string', enum: ['open', 'assigned_to_me', 'high_priority', 'overdue', 'today', 'tomorrow', 'this_week', 'blocked', 'in_review', 'done_recently', 'given_by_me'], description: 'Pick exactly what was asked, so only those tasks are shown: open = pending / not finished work; assigned_to_me = tasks someone else assigned to the person ("my assigned tasks", "tasks given to me"); given_by_me = tasks the person assigned to others ("tasks I assigned/gave"); today = due today ("today\'s tasks"); overdue = late; high_priority = urgent or important.' },
     person: { type: 'string', description: 'name of the person the task is with (default: the speaker for most lists)' },
   }),
   fn('task_details', 'Everything about one task: what it asks for, steps, status, dates, who gave it, who to contact, what it waits for, blockers, last review feedback, where work stopped.', TASK),
@@ -374,7 +374,9 @@ async function findTasks(ctx, a) {
   const data = await apiData(ctx, 'GET', `/voice/internal/tasks?${q}`);
   const list = (data.tasks || []).slice(0, 10);
   remember(ctx, list);
-  const titles = { open: 'Pending tasks', high_priority: 'High-priority tasks', overdue: 'Overdue tasks', today: 'Due today', tomorrow: 'Due tomorrow', this_week: 'Due this week', blocked: 'Stuck tasks', in_review: 'Waiting for review', done_recently: 'Finished lately', given_by_me: 'Tasks you assigned' };
+  // Priority order, and work that still waits for other work after the work that can be done now.
+  list.sort((x, y) => Number(!!x.waits_for?.length) - Number(!!y.waits_for?.length));
+  const titles = { open: 'Pending tasks', assigned_to_me: 'Assigned to you', high_priority: 'High-priority tasks', overdue: 'Overdue tasks', today: 'Due today', tomorrow: 'Due tomorrow', this_week: 'Due this week', blocked: 'Stuck tasks', in_review: 'Waiting for review', done_recently: 'Finished lately', given_by_me: 'Tasks you assigned' };
   show(ctx, 'tasks', `${titles[a.which || 'open'] || 'Tasks'}${person && person.id !== ctx.actor.id ? ` · ${person.name}` : ''}`, list.map((t, i) => card(t, { ref: i + 1 })));
   walk(ctx, 'tasks', list.map((t) => walkFacts(t)));
   // Spoken over by the walk-through: the AI gives only an overview (see the prompt), never the list itself.
@@ -479,6 +481,10 @@ async function findPerson(ctx, a) {
 }
 
 async function runRead(ctx, name, args) {
+  // A named kind of list ("today's tasks", "pending tasks"...): only those tasks, whichever list tool the AI chose.
+  if (ctx.listKind && (name === 'my_day' || (name === 'find_tasks' && !args?.words && !args?.person))) {
+    return findTasks(ctx, { ...(args || {}), which: ctx.listKind });
+  }
   switch (name) {
     case 'my_day': return myDay(ctx);
     case 'find_tasks': return findTasks(ctx, args);

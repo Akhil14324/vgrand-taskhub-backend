@@ -203,4 +203,24 @@ const PHRASES = {
 /** A fixed phrase in a language, English when there is no translation. */
 const phrase = (key, lang) => (PHRASES[key] && (PHRASES[key][lang] || PHRASES[key].en)) || '';
 
-module.exports = { LANGS, CODES, normalizeLang, detectScript, yesNo, navCommand, looksEmpty, splitReply, phrase, PHRASES };
+// Which kind of task list was asked for, from the words themselves (any supported language, native script or
+// English letters), so "today's tasks" shows only today's tasks whatever the AI would have picked. Needs a word for
+// task or work: "what should I do today" stays the whole day plan.
+const TASK_WORD = /\b(tasks?|works?|to-?dos?|jobs?|kaam|kam|pani|panulu|panlu|velai|kelasa)\b|పని|పనులు|పనుల|काम|कार्य|टास्क|வேலை|பணி|ಕೆಲಸ|ಕಾರ್ಯ/i;
+const KINDS = [
+  ['given_by_me', /\bi (have )?(assigned|gave|given)\b|\b(assigned|given) by me\b|నేను (ఇచ్చిన|అసైన్)|मैंने .*(दिए|दिया|असाइन|सौंपे)/i],
+  ['assigned_to_me', /\bassigned\b|\bgiven to me\b|అసైన్|కేటాయించిన|నాకు ఇచ్చిన|असाइन|सौंपे|मुझे दिए|ஒதுக்கப்பட்ட|ನಿಯೋಜಿಸಿದ/i],
+  ['overdue', /\b(overdue|late|delayed)\b|ఆలస్య|బాకీ పడిన|बकाया|देरी|लेट|தாமத|ತಡ/i],
+  ['today', /\btoday'?s?\b|\b(aaj|eeroju|ivala)\b|ఈ ?రోజు|ఇవాళ|आज|இன்று|ಇಂದು/i],
+  ['tomorrow', /\btomorrow'?s?\b|\b(repu)\b|రేపు|நாளை|ನಾಳೆ/i],
+  ['high_priority', /\b(urgent|important|high[- ]priority|critical)\b|ముఖ్యమైన|అత్యవసర|ज़रूरी|जरूरी|महत्वपूर्ण|अर्जेंट|முக்கிய|அவசர|ಮುಖ್ಯ|ತುರ್ತು/i],
+  ['open', /\b(pending|not done|unfinished|incomplete|open)\b|పెండింగ్|మిగిలిన|లంబిత|लंबित|पेंडिंग|बाकी|अधूरे|நிலுவை|ಬಾಕಿ/i],
+];
+function listKind(text) {
+  const t = String(text || '');
+  if (!t || !TASK_WORD.test(t)) return null;
+  for (const [kind, re] of KINDS) if (re.test(t)) return kind;
+  return null;
+}
+
+module.exports = { LANGS, CODES, normalizeLang, detectScript, yesNo, navCommand, listKind, looksEmpty, splitReply, phrase, PHRASES };
