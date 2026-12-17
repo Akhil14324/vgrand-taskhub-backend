@@ -186,14 +186,16 @@ router.post('/explain', authenticate, async (req, res, next) => {
   }
 });
 
-// POST /api/voice/speak — { text, lang }: the answer again ("repeat"), as audio.
+// POST /api/voice/speak — { text, lang, slow? }: an answer (or one task's explanation, slower) as audio.
 router.post('/speak', authenticate, async (req, res, next) => {
   try {
     const text = String(req.body.text || '').trim().slice(0, 3000);
     const lang = normalizeLang(req.body.lang) || 'en';
     if (!text) return res.status(400).json({ error: 'Nothing to say' });
     const profile = await agent.loadProfile(req.user.id);
-    const spoken = await speech.speak(text, lang, { rate: Number(profile.speech_rate) || 1 });
+    // `slow`: a task explained on its own in the walk-through, read slower than an ordinary answer.
+    const rate = (Number(profile.speech_rate) || 1) * (req.body.slow === true || req.body.slow === 'true' ? 0.8 : 1);
+    const spoken = await speech.speak(text, lang, { rate });
     if (!spoken) return res.status(204).end();
     res.set('Content-Type', spoken.mime).set('Cache-Control', 'no-store').send(spoken.audio);
   } catch (err) {
