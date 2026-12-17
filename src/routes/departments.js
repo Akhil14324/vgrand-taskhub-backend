@@ -21,6 +21,7 @@ const board = require('../utils/departmentBoard');
  *                                         "none"), assignee_id, status (todo|progress|review|completed|active|overdue),
  *                                         priority (1-4), due (overdue|today|week|month|none), q (search)
  *   GET    /tasks/:todoId                 one task's classification
+ *   GET    /steps?ids=1,2                 every step (sub-task at any depth) under those tasks that I may see, flat
  *   PUT    /tasks/:todoId                 { business_id?, department_id? }
  *   POST   /classify                      { ids, business_id?, department_id? }       bulk
  *   POST   /approve                       { ids }                                     accept the suggestions
@@ -169,6 +170,11 @@ router.get('/tasks', route(async (req, res) => {
   const { filters, error } = board.readFilters(req.query);
   if (error) return res.status(400).json({ error });
   res.json(await departments.overview(req.actor, filters));
+}));
+
+router.get('/steps', route(async (req, res) => {
+  const ids = String(req.query.ids || '').split(',').map((v) => parseInt(v, 10)).filter((n) => n > 0);
+  res.json(await departments.stepsUnder(req.actor, ids));
 }));
 
 router.get('/tasks/:todoId(\\d+)', route(async (req, res) => {

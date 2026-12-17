@@ -460,7 +460,9 @@ async function updateTodo(actor, existing, input, d = real) {
     await d.logEvent({ ...evt, kind: 'deadline_changed', from: existing.deadline_date, to: deadline });
   }
   if (priority !== existing.priority) {
-    await d.logEvent({ ...evt, kind: 'priority_changed', from: `P${existing.priority}`, to: `P${priority}` });
+    // A manager says why (workflow, migration 104): the reason is kept on the activity entry and shown with it.
+    const why = typeof input.priority_reason === 'string' ? input.priority_reason.replace(/\s+/g, ' ').trim().slice(0, 300) : '';
+    await d.logEvent({ ...evt, kind: 'priority_changed', from: `P${existing.priority}`, to: `P${priority}`, ...(why ? { note: why } : {}) });
   }
   if (title !== existing.title || (notes || '') !== (existing.notes || '')) {
     await d.logEvent({ ...evt, kind: 'edited', note: title !== existing.title ? 'Title changed' : 'Description changed' });

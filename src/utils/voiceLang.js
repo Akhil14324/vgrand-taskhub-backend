@@ -1,0 +1,174 @@
+// Languages of the voice assistant (routes/voice.js): which ones it speaks, how to tell them apart from the
+// script of what was heard, and a quick, local "yes / no" reader for confirmations. Pure; tested in voiceLang.test.js.
+
+/** Every language the assistant speaks. `bcp` goes to speech services, `name` is in that language. */
+const LANGS = {
+  en: { bcp: 'en-IN', label: 'English', name: 'English' },
+  te: { bcp: 'te-IN', label: 'Telugu', name: 'తెలుగు' },
+  hi: { bcp: 'hi-IN', label: 'Hindi', name: 'हिन्दी' },
+  ta: { bcp: 'ta-IN', label: 'Tamil', name: 'தமிழ்' },
+  kn: { bcp: 'kn-IN', label: 'Kannada', name: 'ಕನ್ನಡ' },
+  ml: { bcp: 'ml-IN', label: 'Malayalam', name: 'മലയാളം' },
+  mr: { bcp: 'mr-IN', label: 'Marathi', name: 'मराठी' },
+  bn: { bcp: 'bn-IN', label: 'Bengali', name: 'বাংলা' },
+  gu: { bcp: 'gu-IN', label: 'Gujarati', name: 'ગુજરાતી' },
+  pa: { bcp: 'pa-IN', label: 'Punjabi', name: 'ਪੰਜਾਬੀ' },
+  od: { bcp: 'od-IN', label: 'Odia', name: 'ଓଡ଼ିଆ' },
+};
+const CODES = Object.keys(LANGS);
+
+// Unicode blocks of the Indian scripts. Devanagari is shared by Hindi and Marathi: it reads as Hindi unless the
+// person chose Marathi.
+const SCRIPTS = [
+  ['te', 0x0c00, 0x0c7f], ['kn', 0x0c80, 0x0cff], ['ta', 0x0b80, 0x0bff], ['ml', 0x0d00, 0x0d7f],
+  ['hi', 0x0900, 0x097f], ['bn', 0x0980, 0x09ff], ['pa', 0x0a00, 0x0a7f], ['gu', 0x0a80, 0x0aff], ['od', 0x0b00, 0x0b7f],
+];
+
+/** 'te', 'te-IN', 'Telugu', 'తెలుగు' -> 'te'; anything else -> null. */
+function normalizeLang(value) {
+  const v = String(value || '').trim().toLowerCase();
+  if (!v) return null;
+  const head = v.split(/[-_]/)[0];
+  if (head === 'or') return 'od'; // ISO 639-1 for Odia; the speech services use od-IN
+  if (LANGS[head]) return head;
+  for (const [code, l] of Object.entries(LANGS)) {
+    if (l.label.toLowerCase() === v || l.name.toLowerCase() === v) return code;
+  }
+  // whisper-1 names the language in English ("telugu")
+  const byLabel = Object.entries(LANGS).find(([, l]) => l.label.toLowerCase() === head);
+  return byLabel ? byLabel[0] : null;
+}
+
+/** The language a piece of text is written in, from its letters: the script with the most letters wins. */
+function detectScript(text, { preferred } = {}) {
+  const counts = {};
+  let latin = 0;
+  for (const ch of String(text || '')) {
+    const cp = ch.codePointAt(0);
+    if ((cp >= 0x41 && cp <= 0x5a) || (cp >= 0x61 && cp <= 0x7a)) { latin += 1; continue; }
+    const hit = SCRIPTS.find(([, lo, hi]) => cp >= lo && cp <= hi);
+    if (hit) counts[hit[0]] = (counts[hit[0]] || 0) + 1;
+  }
+  const best = Object.entries(counts).sort((a, b) => b[1] - a[1])[0];
+  if (best && best[1] >= Math.max(2, latin * 0.25)) {
+    // Marathi is written in Devanagari too.
+    if (best[0] === 'hi' && preferred === 'mr') return 'mr';
+    return best[0];
+  }
+  return latin ? 'en' : null;
+}
+
+// Short answers to "Shall I?" in the languages people mix at work (native script and the way it is typed in
+// English letters). Anything longer or unclear goes to the AI, which asks again.
+const YES = [
+  'yes', 'yeah', 'yep', 'yup', 'ok', 'okay', 'sure', 'correct', 'right', 'confirm', 'confirmed', 'go ahead', 'do it', 'proceed', 'done', 'fine',
+  'avunu', 'aunu', 'avnu', 'sare', 'sari', 'saree', 'cheyyi', 'cheyyandi', 'cheyandi', 'cheyyu', 'kaanivvu', 'kanivvu', 'ok cheyyi',
+  'అవును', 'సరే', 'చెయ్యి', 'చేయండి', 'చెయ్యండి', 'కానివ్వు', 'ఓకే', 'అలాగే', 'alage',
+  'haan', 'han', 'haa', 'ha', 'ji', 'haan ji', 'ji haan', 'theek hai', 'thik hai', 'theek', 'kar do', 'kardo', 'karo', 'chalega', 'bilkul',
+  'हाँ', 'हां', 'हा', 'जी', 'हाँ जी', 'जी हाँ', 'ठीक है', 'कर दो', 'करो', 'बिल्कुल', 'चलेगा',
+  'aama', 'aamam', 'seri', 'sari', 'pannunga', 'pannu', 'ஆமா', 'ஆமாம்', 'சரி', 'பண்ணுங்க', 'செய்யுங்கள்',
+  'houdu', 'haudu', 'sari', 'madi', 'maadi', 'ಹೌದು', 'ಸರಿ', 'ಮಾಡಿ',
+  'atey', 'athe', 'ശരി', 'അതെ', 'ho', 'हो', 'হ্যাঁ', 'ঠিক আছে', 'હા', 'ਹਾਂ', 'ହଁ',
+];
+const NO = [
+  'no', 'nope', 'nah', 'cancel', 'stop', 'wait', 'dont', "don't", 'do not', 'not now', 'leave it', 'never mind', 'nevermind', 'wrong',
+  'vaddu', 'vadhu', 'kaadu', 'kadu', 'aagu', 'aapu', 'aapandi', 'వద్దు', 'కాదు', 'ఆగు', 'ఆపు', 'ఆపండి', 'వద్దండి',
+  'nahi', 'nahin', 'na', 'mat karo', 'ruko', 'rehne do', 'rahne do', 'नहीं', 'ना', 'मत करो', 'रुको', 'रहने दो', 'नही',
+  'illa', 'illai', 'venda', 'vendam', 'இல்லை', 'வேண்டாம்', 'இல்ல',
+  'beda', 'illa', 'ಬೇಡ', 'ಇಲ್ಲ', 'വേണ്ട', 'ഇല്ല', 'नको', 'না', 'ના', 'ਨਹੀਂ', 'ନା',
+];
+
+const clean = (text) => String(text || '').toLowerCase()
+  .replace(/[.,!?।॥"'`]+/g, ' ')
+  .replace(/\s+/g, ' ')
+  .trim();
+
+const YES_SET = new Set(YES.map(clean));
+const NO_SET = new Set(NO.map(clean));
+const POLITE = new Set(['please', 'plz', 'pls', 'ji', 'andi', 'garu', 'sir', 'madam', 'ma\'am', 'అండి', 'గారు', 'जी', 'ங்க']);
+
+/**
+ * 'yes' | 'no' | null for a reply to a confirmation question. Only short answers count (up to 4 words): a sentence
+ * with more in it ("yes but move it to Friday") is for the AI to read.
+ */
+function yesNo(text) {
+  const c = clean(text);
+  if (!c) return null;
+  if (YES_SET.has(c)) return 'yes';
+  if (NO_SET.has(c)) return 'no';
+  const words = c.split(' ').filter((w) => !POLITE.has(w));
+  if (!words.length || words.length > 4) return null;
+  const joined = words.join(' ');
+  if (YES_SET.has(joined)) return 'yes';
+  if (NO_SET.has(joined)) return 'no';
+  let yes = 0;
+  let no = 0;
+  for (let i = 0; i < words.length; i += 1) {
+    const two = i + 1 < words.length ? `${words[i]} ${words[i + 1]}` : null;
+    if (two && NO_SET.has(two)) { no += 1; i += 1; continue; }
+    if (two && YES_SET.has(two)) { yes += 1; i += 1; continue; }
+    if (NO_SET.has(words[i])) no += 1;
+    else if (YES_SET.has(words[i])) yes += 1;
+    else return null; // a word we do not know: let the AI read it
+  }
+  if (yes && !no) return 'yes';
+  if (no && !yes) return 'no';
+  return null;
+}
+
+// What speech recognisers make up from silence or noise. A turn that is only this is treated as "not heard".
+const HALLUCINATIONS = [
+  'thank you', 'thanks for watching', 'thank you for watching', 'please subscribe', 'subscribe', 'bye', 'you',
+  'music', 'applause', 'silence', 'అందరికీ ధన్యవాదాలు', 'ధన్యవాదాలు', 'धन्यवाद', 'शुक्रिया',
+];
+const HALLUCINATION_SET = new Set(HALLUCINATIONS.map(clean));
+
+/** True when a transcript is empty, noise, or one of the phrases recognisers invent from silence. */
+function looksEmpty(text) {
+  const c = clean(String(text || '').replace(/\[[^\]]*\]|\([^)]*\)/g, ' '));
+  if (!c) return true;
+  if (!/[\p{L}\p{N}]/u.test(c)) return true;
+  return HALLUCINATION_SET.has(c);
+}
+
+/** The reply as spoken: the AI starts it with [te] (its language); falls back to the script it is written in. */
+function splitReply(raw, { fallback = 'en', preferred } = {}) {
+  let text = String(raw || '').trim();
+  let lang = null;
+  const m = text.match(/^\[([a-zA-Z]{2,3}(?:-[A-Za-z]{2})?)\]\s*/);
+  if (m) {
+    lang = normalizeLang(m[1]);
+    text = text.slice(m[0].length);
+  }
+  // Nothing to read aloud: markdown marks, ids in brackets.
+  text = text.replace(/[*_#`>]+/g, '').replace(/\s*\(\s*(?:id|#)\s*:?\s*\d+\s*\)/gi, '').replace(/\n{2,}/g, '\n').trim();
+  const fromScript = detectScript(text, { preferred });
+  // The tag wins unless the words are plainly in another script (the model tagged English and answered in Telugu).
+  if (!lang || (fromScript && fromScript !== 'en' && fromScript !== lang)) lang = fromScript || lang;
+  return { text, lang: lang || fallback };
+}
+
+// Said without asking the AI: when nothing clear was heard, or the AI is not reachable.
+const PHRASES = {
+  not_heard: {
+    en: 'Sorry, I could not hear that clearly. Please say it again, a little closer to the phone.',
+    te: 'క్షమించండి, నాకు సరిగ్గా వినిపించలేదు. ఫోన్ దగ్గరగా ఉండి ఇంకోసారి చెప్పండి.',
+    hi: 'माफ़ कीजिए, मुझे ठीक से सुनाई नहीं दिया. फ़ोन के थोड़ा पास आकर फिर से बोलिए.',
+    ta: 'மன்னிக்கவும், எனக்கு சரியாகக் கேட்கவில்லை. போனுக்கு அருகில் வந்து மீண்டும் சொல்லுங்கள்.',
+    kn: 'ಕ್ಷಮಿಸಿ, ನನಗೆ ಸರಿಯಾಗಿ ಕೇಳಿಸಲಿಲ್ಲ. ಫೋನ್ ಹತ್ತಿರ ಬಂದು ಮತ್ತೊಮ್ಮೆ ಹೇಳಿ.',
+    ml: 'ക്ഷമിക്കണം, എനിക്ക് വ്യക്തമായി കേട്ടില്ല. ഫോണിനടുത്ത് വന്ന് ഒന്നുകൂടി പറയൂ.',
+    mr: 'माफ करा, मला नीट ऐकू आलं नाही. फोनच्या जवळ येऊन पुन्हा सांगा.',
+  },
+  busy: {
+    en: 'Sorry, I cannot reach TaskHub right now. Please try again in a moment.',
+    te: 'క్షమించండి, ఇప్పుడు TaskHub అందుబాటులో లేదు. కొద్దిసేపటి తర్వాత మళ్లీ ప్రయత్నించండి.',
+    hi: 'माफ़ कीजिए, अभी TaskHub से जुड़ नहीं पा रहा. थोड़ी देर बाद फिर कोशिश कीजिए.',
+    ta: 'மன்னிக்கவும், இப்போது TaskHub கிடைக்கவில்லை. சிறிது நேரம் கழித்து மீண்டும் முயற்சிக்கவும்.',
+    kn: 'ಕ್ಷಮಿಸಿ, ಈಗ TaskHub ಸಿಗುತ್ತಿಲ್ಲ. ಸ್ವಲ್ಪ ಸಮಯದ ನಂತರ ಮತ್ತೆ ಪ್ರಯತ್ನಿಸಿ.',
+  },
+};
+
+/** A fixed phrase in a language, English when there is no translation. */
+const phrase = (key, lang) => (PHRASES[key] && (PHRASES[key][lang] || PHRASES[key].en)) || '';
+
+module.exports = { LANGS, CODES, normalizeLang, detectScript, yesNo, looksEmpty, splitReply, phrase, PHRASES };

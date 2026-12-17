@@ -1,0 +1,246 @@
+const express = require('express');
+const multer = require('multer');
+const db = require('../db');
+const { authenticate } = require('../middleware/auth');
+const { loadActor } = require('../utils/org');
+const { listTodos } = require('../services/todoQueries');
+const { todayInAppZone } = require('../utils/recurrence');
+const { chatTools, configured } = require('../utils/openai');
+const { callApi } = require('../services/automation/internalApi');
+const { LANGS, normalizeLang, looksEmpty, phrase } = require('../utils/voiceLang');
+const speech = require('../services/voice/speech');
+const agent = require('../services/voice/agent');
+
+/**
+ * /api/voice: the Voice Assistant (full voice control). See README "Voice assistant".
+ *   GET  /status            is it switched on, which voice services, the languages, my saved language
+ *   PUT  /profile           { lang: 'te' | 'auto' ..., speech_rate, consent: true }
+ *   POST /turn              multipart "audio" (what was said) or JSON { text }, plus session_id, turn_id, event
+ *                           (open | confirm | cancel), speak (default true). Answers { reply: { text, lang },
+ *                           audio?: { mime, base64 }, pending, result, heard, session_id }.
+ *   POST /speak             { text, lang } -> audio/mpeg, or 204 when the device should speak it itself ("repeat")
+ *   GET  /history           my voice changes (the audit trail)
+ * The assistant's tools reach the app through its own API as the person speaking, so it can see and change exactly
+ * what they can in the app, and nothing else. Two small read helpers for those tools live here too (/internal/*).
+ */
+const router = express.Router();
+const audioUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 12 * 1024 * 1024 } }).single('audio');
+
+const enabled = () => configured() && !!speech.sttProvider();
+const uuidish = (v) => (typeof v === 'string' && /^[0-9a-f-]{36}$/i.test(v) ? v : null);
+
+// Names the recogniser should spell right (people, companies, departments, vendors), cached for 5 minutes.
+let hintCache = { at: 0, words: [] };
+async function hints() {
+  if (Date.now() - hintCache.at < 5 * 60000) return hintCache.words;
+  const rows = (await db.query(
+    `SELECT name FROM users WHERE status <> 'inactive'
+     UNION SELECT name FROM businesses
+     UNION SELECT name FROM departments WHERE archived_at IS NULL
+     LIMIT 300`
+  ).catch(() => ({ rows: [] }))).rows;
+  hintCache = { at: Date.now(), words: rows.map((r) => r.name).filter(Boolean) };
+  return hintCache.words;
+}
+
+router.get('/status', authenticate, async (req, res, next) => {
+  try {
+    const profile = await agent.loadProfile(req.user.id);
+    res.json({
+      enabled: enabled(),
+      ai: configured(),
+      ...speech.status(),
+      languages: Object.entries(LANGS).map(([code, l]) => ({ code, bcp: l.bcp, label: l.label, name: l.name })),
+      profile: { lang: profile.lang || null, speech_rate: Number(profile.speech_rate) || 1, consent: !!profile.consent_at },
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.put('/profile', authenticate, async (req, res, next) => {
+  try {
+    const patch = {};
+    if (req.body.lang !== undefined) {
+      const code = req.body.lang === 'auto' || req.body.lang === null ? null : normalizeLang(req.body.lang);
+      if (req.body.lang && req.body.lang !== 'auto' && !code) return res.status(400).json({ error: 'That language is not supported' });
+      patch.lang = code;
+    }
+    if (req.body.speech_rate !== undefined) {
+      const r = Number(req.body.speech_rate);
+      if (!(r >= 0.6 && r <= 1.5)) return res.status(400).json({ error: 'Speed is between 0.6 and 1.5' });
+      patch.speech_rate = r;
+    }
+    if (req.body.consent === true) patch.consent_at = new Date().toISOString();
+    if (req.body.consent === false) patch.consent_at = null;
+    const p = await agent.saveProfile(req.user.id, patch);
+    res.json({ profile: { lang: p.lang || null, speech_rate: Number(p.speech_rate) || 1, consent: !!p.consent_at } });
+  } catch (err) {
+    next(err);
+  }
+});
+
+function readAudio(req, res) {
+  return new Promise((resolve, reject) => {
+    if (!req.is('multipart/form-data')) return resolve(null);
+    audioUpload(req, res, (err) => (err ? reject(Object.assign(err, { status: 400, expose: true })) : resolve(req.file || null)));
+  });
+}
+
+async function withAudio(body, wantSpeech, rate) {
+  if (!wantSpeech || !body.reply?.text) return body;
+  const spoken = await speech.speak(body.reply.text, body.reply.lang, { rate });
+  return spoken ? { ...body, audio: { mime: spoken.mime, base64: spoken.audio.toString('base64') } } : body;
+}
+
+// POST /api/voice/turn
+router.post('/turn', authenticate, async (req, res, next) => {
+  let lang = 'en';
+  try {
+    const file = await readAudio(req, res);
+    const b = req.body || {};
+    const profile = await agent.loadProfile(req.user.id);
+    lang = profile.lang || normalizeLang(b.lang_hint) || 'en';
+    const wantSpeech = b.speak !== false && b.speak !== 'false';
+    const rate = Number(profile.speech_rate) || 1;
+    const event = ['open', 'confirm', 'cancel'].includes(b.event) ? b.event : null;
+    if (!configured()) return res.status(503).json({ error: 'The voice assistant is not switched on yet. Ask the owner to add the AI key on the server.', code: 'off' });
+
+    let text = typeof b.text === 'string' ? b.text.trim().slice(0, 2000) : '';
+    let heardLang = null;
+    if (file) {
+      if (file.size < 1200) text = '';
+      else {
+        const heard = await speech.hear(file.buffer, {
+          mime: (file.mimetype || 'audio/webm').split(';')[0], filename: file.originalname || 'speech.webm', lang: profile.lang, hints: await hints(),
+        });
+        text = heard.text;
+        heardLang = heard.lang;
+      }
+    }
+    // Silence or noise: say so in their language at once, without asking the AI anything.
+    if (!event && looksEmpty(text)) {
+      const sayLang = profile.lang || heardLang || lang;
+      return res.json(await withAudio({ reply: { text: phrase('not_heard', sayLang), lang: sayLang }, heard: null, not_heard: true, session_id: uuidish(b.session_id) }, wantSpeech, rate));
+    }
+
+    const actor = await loadActor(req.user.id);
+    const out = await agent.turn({
+      actor, sessionId: uuidish(b.session_id), turnId: uuidish(b.turn_id), text, heardLang, event,
+      call: (method, path, body) => callApi(req.user.id, method, path, body),
+      chat: ({ messages, tools }) => chatTools({ messages, tools, temperature: 0.2, maxTokens: 700 }),
+    });
+    res.json(await withAudio(out, wantSpeech, rate));
+  } catch (err) {
+    if (err.status && err.status < 500) return res.status(err.status).json({ error: err.message, reply: { text: phrase('not_heard', lang), lang } });
+    if (err.status) return res.status(err.status).json({ error: err.message, reply: { text: phrase('busy', lang), lang } });
+    next(err);
+  }
+});
+
+// POST /api/voice/speak — { text, lang }: the answer again ("repeat"), as audio.
+router.post('/speak', authenticate, async (req, res, next) => {
+  try {
+    const text = String(req.body.text || '').trim().slice(0, 3000);
+    const lang = normalizeLang(req.body.lang) || 'en';
+    if (!text) return res.status(400).json({ error: 'Nothing to say' });
+    const profile = await agent.loadProfile(req.user.id);
+    const spoken = await speech.speak(text, lang, { rate: Number(profile.speech_rate) || 1 });
+    if (!spoken) return res.status(204).end();
+    res.set('Content-Type', spoken.mime).set('Cache-Control', 'no-store').send(spoken.audio);
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.get('/history', authenticate, async (req, res, next) => {
+  try {
+    res.json({ actions: await agent.history(req.user.id, parseInt(req.query.limit, 10) || 30) });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// ---- read helpers for the assistant's tools (also fine for the app: only what the person may see) ----------
+
+// GET /api/voice/internal/tasks?words=&which=&person=
+router.get('/internal/tasks', authenticate, async (req, res, next) => {
+  try {
+    const actor = await loadActor(req.user.id);
+    const today = todayInAppZone();
+    const params = [];
+    const p = (v) => { params.push(v); return `$${params.length + 4}`; };
+    const where = [];
+    const personId = parseInt(req.query.person, 10) || null;
+    const me = p(personId || actor.id);
+    const mine = `(t.assignee_id = ${me} OR (t.assignee_id IS NULL AND EXISTS (SELECT 1 FROM todo_members vm WHERE vm.todo_id = t.id AND vm.user_id = ${me})))`;
+    const which = String(req.query.which || 'open');
+    const words = String(req.query.words || '').toLowerCase().split(/\s+/).map((w) => w.trim()).filter((w) => w.length > 1).slice(0, 8);
+    if (words.length) {
+      const like = p(words.map((w) => `%${w}%`));
+      where.push(`(t.title ILIKE ANY(${like}::text[]) OR t.notes ILIKE ANY(${like}::text[]))`);
+    }
+    const due = 'COALESCE(t.due_date, t.deadline_date)';
+    switch (which) {
+      case 'mine_first': where.push(`(NOT t.is_done OR t.updated_at > NOW() - INTERVAL '14 days')`); break;
+      case 'overdue': where.push(`NOT t.is_done AND ${due} < ${p(today)}::date AND ${mine}`); break;
+      case 'today': where.push(`NOT t.is_done AND ${due} = ${p(today)}::date AND ${mine}`); break;
+      case 'tomorrow': where.push(`NOT t.is_done AND ${due} = ${p(today)}::date + 1 AND ${mine}`); break;
+      case 'this_week': where.push(`NOT t.is_done AND ${due} BETWEEN ${p(today)}::date AND ${p(today)}::date + 7 AND ${mine}`); break;
+      case 'blocked': where.push(`NOT t.is_done AND (t.status = 'blocked' OR EXISTS (SELECT 1 FROM todo_blockers vb WHERE vb.todo_id = t.id AND vb.resolved_at IS NULL)) AND ${mine}`); break;
+      case 'in_review': where.push(`NOT t.is_done AND t.status = 'in_review' AND ${mine}`); break;
+      case 'done_recently': where.push(`t.is_done AND t.done_at > NOW() - INTERVAL '7 days' AND ${mine}`); break;
+      case 'given_by_me': where.push(`NOT t.is_done AND t.created_by = ${p(actor.id)} AND t.assignee_id IS NOT NULL AND t.assignee_id <> ${p(actor.id)}`); break;
+      default: where.push(`NOT t.is_done AND ${mine}`);
+    }
+    const rows = await listTodos(actor.id, {
+      actor, where: where.join(' AND ') || 'TRUE', params,
+      tail: `ORDER BY ${which === 'mine_first' ? `${mine} DESC, ` : ''}${due} NULLS LAST, t.priority, t.id DESC LIMIT 40`,
+    });
+    const myId = personId || actor.id;
+    res.json({
+      total: rows.length,
+      tasks: rows.map((t) => ({
+        id: t.id, title: t.title, status: t.status, is_done: !!t.is_done, due_date: t.due_date, due_time: t.due_time,
+        deadline_date: t.deadline_date, priority: t.priority, assignee_name: t.assignee_name || null,
+        business_name: t.business_name || null, dep_state: t.dep_state || null, mine: t.assignee_id === myId,
+      })),
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// GET /api/voice/internal/companies  the companies the person is part of
+router.get('/internal/companies', authenticate, async (req, res, next) => {
+  try {
+    const rows = (await db.query(
+      `SELECT b.id, b.name FROM user_businesses ub JOIN businesses b ON b.id = ub.business_id WHERE ub.user_id = $1 ORDER BY b.name`, [req.user.id]
+    )).rows;
+    res.json({ companies: rows });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// GET /api/voice/internal/people?q=  colleagues by name (the same people the app's directory lists)
+router.get('/internal/people', authenticate, async (req, res, next) => {
+  try {
+    const q = String(req.query.q || '').trim().slice(0, 60);
+    if (!q) return res.json({ people: [] });
+    const first = q.split(/\s+/)[0];
+    const rows = (await db.query(
+      `SELECT u.id, u.name, u.username,
+              (SELECT b.name FROM user_businesses ub JOIN businesses b ON b.id = ub.business_id WHERE ub.user_id = u.id ORDER BY ub.business_id LIMIT 1) AS company
+         FROM users u
+        WHERE u.status <> 'inactive' AND (u.name ILIKE $1 OR u.username ILIKE $1 OR u.name ILIKE $2)
+        ORDER BY (LOWER(u.name) = LOWER($3) OR LOWER(u.username) = LOWER($3)) DESC, u.name LIMIT 8`,
+      [`%${q}%`, `${first}%`, q]
+    )).rows;
+    res.json({ people: rows });
+  } catch (err) {
+    next(err);
+  }
+});
+
+module.exports = router;

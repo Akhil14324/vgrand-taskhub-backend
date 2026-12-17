@@ -188,6 +188,41 @@ async function releaseDependents(todoId, actor) {
       body: row.title,
     }, [actor.id]);
   }
+  await announceReady(todoId, actor);
+}
+
+/**
+ * Workflow (migration 104): the tasks that depended on `todoId` and now have nothing open left to wait for are
+ * Ready to start. Their owner is told once (and everyone on them sees the activity entry). Tasks still waiting for
+ * something else stay quiet, so a chain of ten steps sends one message per step, not ten.
+ */
+async function announceReady(todoId, actor) {
+  const ready = (await db.query(
+    `SELECT t.id, t.title, t.assignee_id, t.created_by, f.title AS finished_title
+       FROM todo_dependencies d
+       JOIN todos t ON t.id = d.todo_id
+       JOIN todos f ON f.id = d.depends_on_id
+      WHERE d.depends_on_id = $1 AND NOT t.is_done
+        AND NOT EXISTS (SELECT 1 FROM todo_dependencies o JOIN todos p ON p.id = o.depends_on_id
+                         WHERE o.todo_id = t.id AND NOT p.is_done)`,
+    [todoId]
+  )).rows;
+  for (const t of ready) {
+    await logEvent({
+      todoId: t.id, userId: actor.id, subjectId: t.assignee_id, kind: 'ready',
+      note: `Ready to start: "${t.finished_title}" is done`, meta: { auto: true, after_todo_id: todoId },
+    });
+    const to = t.assignee_id || t.created_by;
+    if (to && to !== actor.id) {
+      await notify([to], {
+        type: 'todo_ready',
+        title: 'Ready to start',
+        body: `${t.title}: "${t.finished_title}" is done, nothing else is in the way.`,
+        data: { todoId: t.id },
+      });
+    }
+  }
+  return ready.map((t) => t.id);
 }
 
 /** Tell people a to-do they share is blocked / unblocked. */
@@ -207,4 +242,5 @@ module.exports = {
   notifyMembers,
   assignTodo,
   releaseDependents,
+  announceReady,
 };

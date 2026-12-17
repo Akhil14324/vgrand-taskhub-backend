@@ -1,0 +1,310 @@
+// The voice assistant's conversation (routes/voice.js). One turn = what the person said -> the AI works out what
+// they want, looks things up through the tools, and answers in their language. A change is never made in the turn
+// it is asked for: it is held as `pending`, read back, and made only after a yes (spoken, or the Yes button). The
+// answer after a change is built from what the server actually returned, never assumed.
+const crypto = require('crypto');
+const db = require('../../db');
+const { todayInAppZone, APP_TIMEZONE } = require('../../utils/recurrence');
+const { LANGS, normalizeLang, detectScript, yesNo, splitReply } = require('../../utils/voiceLang');
+const tools = require('./tools');
+
+const MAX_MESSAGES = 12;     // kept between turns (what was said, both ways)
+const MAX_TURNS_CACHED = 12; // answers kept for turns sent twice
+const PENDING_MINUTES = 10;  // a change waiting for a yes expires
+const MAX_STEPS = 6;         // tool rounds per turn
+
+// ---- storage ------------------------------------------------------------------------------------------------
+
+async function loadSession(userId, sessionId) {
+  if (sessionId && /^[0-9a-f-]{36}$/i.test(sessionId)) {
+    const row = (await db.query('SELECT * FROM voice_sessions WHERE id = $1 AND user_id = $2', [sessionId, userId])).rows[0];
+    if (row) return row;
+  }
+  const id = crypto.randomUUID();
+  return (await db.query('INSERT INTO voice_sessions (id, user_id) VALUES ($1, $2) RETURNING *', [id, userId])).rows[0];
+}
+
+async function saveSession(s) {
+  await db.query(
+    `UPDATE voice_sessions SET lang = $2, messages = $3::jsonb, focus = $4::jsonb, pending = $5::jsonb, turns = $6::jsonb, updated_at = NOW() WHERE id = $1`,
+    [s.id, s.lang || null, JSON.stringify(s.messages || []), JSON.stringify(s.focus || {}), s.pending ? JSON.stringify(s.pending) : null, JSON.stringify(s.turns || [])]
+  );
+}
+
+async function loadProfile(userId) {
+  return (await db.query('SELECT lang, speech_rate, consent_at FROM voice_profiles WHERE user_id = $1', [userId])).rows[0] || { lang: null, speech_rate: 1, consent_at: null };
+}
+
+async function saveProfile(userId, patch) {
+  const cur = await loadProfile(userId);
+  const next = { ...cur, ...patch };
+  await db.query(
+    `INSERT INTO voice_profiles (user_id, lang, speech_rate, consent_at, updated_at) VALUES ($1, $2, $3, $4, NOW())
+     ON CONFLICT (user_id) DO UPDATE SET lang = EXCLUDED.lang, speech_rate = EXCLUDED.speech_rate, consent_at = EXCLUDED.consent_at, updated_at = NOW()`,
+    [userId, next.lang || null, Number(next.speech_rate) || 1, next.consent_at || null]
+  );
+  return next;
+}
+
+async function audit(entry) {
+  await db.query(
+    `INSERT INTO voice_audit_log (user_id, session_id, action_id, tool, todo_id, args, summary, heard, lang, status, result)
+     VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10, $11::jsonb)`,
+    [entry.userId, entry.sessionId || null, entry.actionId || crypto.randomUUID(), entry.tool, entry.todoId || null,
+      JSON.stringify(entry.args || {}), entry.summary || null, entry.heard || null, entry.lang || null, entry.status,
+      entry.result ? JSON.stringify(entry.result) : null]
+  );
+}
+
+/** Moves an audit row on, only from the state it is expected to be in. Returns true when it moved. */
+async function auditMove(actionId, from, to, result) {
+  const out = await db.query(
+    `UPDATE voice_audit_log SET status = $3, result = COALESCE($4::jsonb, result), decided_at = NOW() WHERE action_id = $1 AND status = $2`,
+    [actionId, from, to, result ? JSON.stringify(result) : null]
+  );
+  return out.rowCount === 1;
+}
+
+// One turn at a time per conversation (a second press waits for the first).
+const locks = new Map();
+async function withLock(key, work) {
+  const prev = locks.get(key) || Promise.resolve();
+  let release;
+  const mine = new Promise((r) => { release = r; });
+  const chain = prev.then(() => mine);
+  locks.set(key, chain);
+  await prev;
+  try { return await work(); } finally { release(); if (locks.get(key) === chain) locks.delete(key); }
+}
+
+// ---- the prompt ---------------------------------------------------------------------------------------------
+
+function nowParts() {
+  const today = todayInAppZone();
+  const d = new Date();
+  const time = d.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit', hour12: false, timeZone: APP_TIMEZONE });
+  const weekday = new Date(`${today}T12:00:00Z`).toLocaleDateString('en-US', { weekday: 'long', timeZone: 'UTC' });
+  return { today, time, weekday };
+}
+
+function systemPrompt({ actor, lang, focus, pending }) {
+  const { today, time, weekday } = nowParts();
+  const L = LANGS[lang] || LANGS.en;
+  const list = (focus.list || []).map((t) => `${t.ref}. ${t.title} [id ${t.id}]`).join('; ');
+  return [
+    `You are the voice assistant of TaskHub, talking with ${actor.name}. Many people you help do not read English and are new to apps, so you are their way to run their whole work day by voice.`,
+    `Now: ${weekday} ${today}, ${time} (${APP_TIMEZONE}).`,
+    `LANGUAGE: answer in ${L.label} (${L.name}), the language the person is speaking, in its own script. If they mix languages (Telugu or Hindi with English words), answer in their main language and keep common English work words (task, review, vendor) as they say them. Start every answer with the language tag [${lang}], then the words.`,
+    'HOW TO SPEAK: your words are read aloud. Short, warm, everyday sentences, like a helpful colleague. No lists with symbols, no markdown, no ids, no English jargon. Explain a task in simple words of what to actually do, not by reading its description. Say dates naturally (today, tomorrow, Friday the 20th) and times like people say them. Read at most 3 tasks at a time, then ask if they want more. End with one clear question or the next step when it helps.',
+    'UNDERSTANDING: work out what the person wants from natural speech; there are no fixed commands. "That work", "it", "the first one", "the second task" refer to the tasks just talked about (below). Turn "tomorrow", "next Monday", "in 2 hours" into real dates and times. If something needed is missing (which task, which day, who), ask one short question. If several tasks or people match, read the choices and ask which.',
+    'DATA: always use the tools for facts; never guess or invent a task, person, date or number. Use my_day for what to do today, what is first, overdue, blocked, whom to contact and what goes on tomorrow. Use task_details before explaining a task.',
+    'CHANGES: calling a change tool does NOT make the change; it prepares it and the person must say yes. After calling one, read back the summary in the person\'s language in one short sentence and ask "shall I?" Never say a change is done unless a tool result says status done. If a result says failed or not allowed, say so simply and offer what they can do instead. One change at a time.',
+    'If a tool says the person may not do something, never look for another way around it.',
+    list ? `Tasks just talked about: ${list}.` : '',
+    focus.last ? `The task talked about last ("it", "that work"): ${focus.last.title} [id ${focus.last.id}].` : '',
+    pending ? `WAITING FOR A YES: "${pending.summary}". If the person agrees, call answer_pending with yes; if they refuse or change their mind, call answer_pending with no (then do what they ask instead, if anything).` : '',
+  ].filter(Boolean).join('\n');
+}
+
+const ANSWER_PENDING = {
+  type: 'function',
+  function: {
+    name: 'answer_pending',
+    description: 'The person answered the question about the change waiting for a yes.',
+    parameters: { type: 'object', properties: { decision: { type: 'string', enum: ['yes', 'no'] } }, required: ['decision'] },
+  },
+};
+
+// ---- making a confirmed change --------------------------------------------------------------------------------
+
+/** Makes the change waiting for a yes, once. Returns { ok, message, todo_id, already } for the AI to speak from. */
+async function carryOut(ctx, session, pending, heard) {
+  // Take it off the conversation first: a second yes (a double press, a repeated request) finds nothing to do.
+  const taken = await db.query(
+    `UPDATE voice_sessions SET pending = NULL, updated_at = NOW() WHERE id = $1 AND pending->>'id' = $2 RETURNING id`,
+    [session.id, pending.id]
+  );
+  session.pending = null;
+  if (!taken.rowCount || !(await auditMove(pending.id, 'proposed', 'running'))) {
+    return { ok: false, already: true, message: 'This change was already handled; nothing more was done.' };
+  }
+  if (Date.now() - new Date(pending.created_at).getTime() > PENDING_MINUTES * 60000) {
+    await auditMove(pending.id, 'running', 'expired');
+    return { ok: false, message: 'This was asked too long ago and was not done. Ask the person to say it again.' };
+  }
+  try {
+    const out = await tools.perform(ctx, pending.tool, pending.args);
+    await auditMove(pending.id, 'running', 'done', { ...out, heard_yes: heard || null });
+    if (out.todo_id) {
+      const known = (session.focus.list || []).find((t) => t.id === out.todo_id) || (session.focus.last?.id === out.todo_id ? session.focus.last : null);
+      session.focus.last = { id: out.todo_id, title: known ? known.title : pending.args?.title || pending.summary };
+    }
+    return { ok: true, status: 'done', message: out.message, todo_id: out.todo_id };
+  } catch (err) {
+    await auditMove(pending.id, 'running', 'failed', { error: err.message });
+    return { ok: false, status: 'failed', message: err.expose || err.status ? err.message : 'TaskHub could not make this change just now.' };
+  }
+}
+
+async function cancelPending(session, reason = 'cancelled') {
+  const p = session.pending;
+  if (!p) return;
+  session.pending = null;
+  await auditMove(p.id, 'proposed', reason);
+}
+
+// ---- one turn -----------------------------------------------------------------------------------------------
+
+/**
+ * @param opts { actor, sessionId, turnId, text, heardLang, event: 'open' | 'confirm' | 'cancel' | null, call, chat }
+ *  `call(method, path, body)` reaches the app's API as the person; `chat({ messages, tools })` is the AI.
+ * @returns { session_id, reply: { text, lang }, pending, result, heard, lang }
+ */
+async function turn(opts) {
+  const { actor } = opts;
+  const session = await loadSession(actor.id, opts.sessionId);
+  return withLock(session.id, async () => {
+    const s = (await db.query('SELECT * FROM voice_sessions WHERE id = $1', [session.id])).rows[0];
+    s.focus = s.focus || {};
+    s.messages = s.messages || [];
+    s.turns = s.turns || [];
+    // The same turn sent again (a retry after a dropped connection) gets the same answer and does nothing twice.
+    if (opts.turnId) {
+      const seen = s.turns.find((t) => t.id === opts.turnId);
+      if (seen) return { ...seen.response, repeated: true };
+    }
+    const profile = await loadProfile(actor.id);
+    const heard = String(opts.text || '').trim();
+    const lang = profile.lang || normalizeLang(opts.heardLang) || detectScript(heard, { preferred: s.lang }) || s.lang || 'en';
+    s.lang = lang;
+
+    const ctx = {
+      actor, focus: s.focus, call: opts.call,
+      setLanguage: async (value) => {
+        const code = value === 'auto' ? null : normalizeLang(value);
+        await saveProfile(actor.id, { lang: code });
+        if (code) s.lang = code;
+        return { saved: code ? LANGS[code].label : 'automatic', note: code ? `From now on answer in ${LANGS[code].label}.` : 'Follow the language the person speaks.' };
+      },
+    };
+    const replyLang = () => s.lang || lang;
+
+    let result = null;
+    let userLine = heard;
+    let instruction = null;
+
+    // A pending change older than allowed is dropped before anything else.
+    if (s.pending && Date.now() - new Date(s.pending.created_at).getTime() > PENDING_MINUTES * 60000) await cancelPending(s, 'expired');
+
+    // Buttons and clear short answers decide a waiting change without asking the AI what was meant.
+    const decision = opts.event === 'confirm' ? 'yes' : opts.event === 'cancel' ? 'no' : (s.pending && heard ? yesNo(heard) : null);
+    if (s.pending && decision === 'yes') {
+      const p = s.pending;
+      result = await carryOut(ctx, s, p, heard || '(Yes button)');
+      instruction = `The person said yes to: "${p.summary}". Outcome from TaskHub: ${JSON.stringify(result)}. Tell them the outcome in one or two short sentences (only say it is done if ok is true), then offer the natural next step.`;
+      if (!heard) userLine = '(pressed Yes)';
+    } else if (s.pending && decision === 'no') {
+      const p = s.pending;
+      await cancelPending(s, 'cancelled');
+      result = { ok: true, status: 'cancelled', message: 'Nothing was changed.' };
+      instruction = `The person said no to: "${p.summary}". Nothing was changed. Say so briefly and ask what they want instead.`;
+      if (!heard) userLine = '(pressed No)';
+    } else if (opts.event === 'confirm' || opts.event === 'cancel') {
+      userLine = null;
+      instruction = 'The person pressed a Yes or No button, but no change was waiting (it was already handled or expired). Say that nothing is waiting and ask what they would like to do.';
+    } else if (opts.event === 'open') {
+      userLine = null;
+      instruction = 'The person just opened the voice assistant. Greet them by first name in one sentence, then use my_day and tell them very briefly how many tasks they have today, which one to do first and why, and anything overdue. Then tell them they can just speak, in any language, to do anything with their work. Keep it under 5 short sentences.';
+    } else if (!heard) {
+      instruction = 'Nothing clear was heard. Ask the person kindly to say it again, a little closer to the phone.';
+    }
+
+    const history = s.messages.slice(-MAX_MESSAGES).map((m) => ({ role: m.role, content: m.content }));
+    const messages = [{ role: 'system', content: systemPrompt({ actor, lang: replyLang(), focus: s.focus, pending: s.pending }) }, ...history];
+    if (userLine) messages.push({ role: 'user', content: userLine });
+    if (instruction) messages.push({ role: 'system', content: instruction });
+
+    // Only reads after a decided change: nothing else is changed in the same breath.
+    const decided = !!result;
+    const toolList = decided ? tools.READ_TOOLS : [...tools.READ_TOOLS, ...tools.WRITE_TOOLS, ...(s.pending ? [ANSWER_PENDING] : [])];
+    let raw = '';
+    let proposedThisTurn = false;
+    for (let step = 0; step < MAX_STEPS; step += 1) {
+      const msg = await opts.chat({ messages, tools: toolList });
+      if (!msg.tool_calls || !msg.tool_calls.length) { raw = String(msg.content || '').trim(); break; }
+      messages.push({ role: 'assistant', content: msg.content || null, tool_calls: msg.tool_calls });
+      for (const callItem of msg.tool_calls) {
+        const name = callItem.function?.name;
+        let args = {};
+        try { args = JSON.parse(callItem.function?.arguments || '{}'); } catch { /* nothing usable */ }
+        let out;
+        try {
+          if (name === 'answer_pending') {
+            if (!s.pending) out = { error: 'Nothing is waiting for a yes.' };
+            else if (args.decision === 'yes') { const p = s.pending; out = await carryOut(ctx, s, p, heard); result = out; }
+            else { await cancelPending(s, 'cancelled'); out = { ok: true, status: 'cancelled', message: 'Nothing was changed.' }; result = out; }
+          } else if (tools.WRITE_NAMES.has(name)) {
+            if (decided || proposedThisTurn) {
+              out = { error: 'One change at a time. Ask about the first one before preparing another.' };
+            } else {
+              const prep = await tools.prepare(ctx, name, args);
+              if (s.pending) await cancelPending(s, 'cancelled');
+              const id = crypto.randomUUID();
+              s.pending = { id, tool: name, args: prep.args, summary: prep.summary, todo_id: prep.todo_id || null, created_at: new Date().toISOString() };
+              await audit({ userId: actor.id, sessionId: s.id, actionId: id, tool: name, todoId: prep.todo_id, args: prep.args, summary: prep.summary, heard, lang: replyLang(), status: 'proposed' });
+              proposedThisTurn = true;
+              out = { status: 'waiting_for_yes', summary: prep.summary, say: 'Read this back in the person\'s language and ask yes or no. It is NOT done yet.' };
+            }
+          } else if (tools.READ_NAMES.has(name)) {
+            out = await tools.runRead(ctx, name, args);
+          } else {
+            out = { error: 'Unknown tool' };
+          }
+        } catch (err) {
+          if (!err.expose) console.error(`[voice] ${name} failed:`, err.message);
+          out = { problem: err.expose ? err.message : 'TaskHub could not do that just now.', code: err.code || undefined, choices: err.choices || undefined };
+          if (err.code === 'not_allowed' && tools.WRITE_NAMES.has(name)) {
+            await audit({ userId: actor.id, sessionId: s.id, tool: name, args, summary: err.message, heard, lang: replyLang(), status: 'refused' }).catch(() => {});
+          }
+        }
+        messages.push({ role: 'tool', tool_call_id: callItem.id, content: JSON.stringify(out ?? null).slice(0, 12000) });
+      }
+      if (step === MAX_STEPS - 1) messages.push({ role: 'system', content: 'Answer the person now with what you have.' });
+    }
+
+    let reply = splitReply(raw, { fallback: replyLang(), preferred: s.lang });
+    if (!reply.text) reply = { text: s.pending ? s.pending.summary : '', lang: replyLang() };
+    // When the person set a language, stay in it.
+    if (profile.lang && reply.lang !== profile.lang && detectScript(reply.text) === 'en' && profile.lang !== 'en') reply.lang = profile.lang;
+    s.lang = profile.lang || reply.lang || s.lang;
+
+    if (userLine) s.messages.push({ role: 'user', content: userLine });
+    if (reply.text) s.messages.push({ role: 'assistant', content: `[${reply.lang}] ${reply.text}` });
+    s.messages = s.messages.slice(-MAX_MESSAGES);
+
+    const response = {
+      session_id: s.id,
+      reply,
+      heard: heard || null,
+      lang: s.lang,
+      pending: s.pending ? { id: s.pending.id, summary: s.pending.summary } : null,
+      result: result ? { ok: !!result.ok, status: result.status || (result.ok ? 'done' : 'failed'), todo_id: result.todo_id || null } : null,
+      focus: (s.focus.list || []).slice(0, 8),
+    };
+    if (opts.turnId) s.turns = [...s.turns, { id: opts.turnId, response }].slice(-MAX_TURNS_CACHED);
+    await saveSession(s);
+    return response;
+  });
+}
+
+/** The person's recent voice changes (audit), newest first. */
+async function history(userId, limit = 30) {
+  return (await db.query(
+    `SELECT a.id, a.tool, a.todo_id, t.title AS todo_title, a.summary, a.heard, a.lang, a.status, a.result, a.created_at, a.decided_at
+       FROM voice_audit_log a LEFT JOIN todos t ON t.id = a.todo_id
+      WHERE a.user_id = $1 ORDER BY a.id DESC LIMIT $2`,
+    [userId, Math.min(100, Math.max(1, limit))]
+  )).rows;
+}
+
+module.exports = { turn, history, loadProfile, saveProfile, loadSession, systemPrompt };

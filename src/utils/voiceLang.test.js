@@ -1,0 +1,63 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { normalizeLang, detectScript, yesNo, looksEmpty, splitReply } = require('./voiceLang');
+
+test('normalizeLang reads codes, BCP-47 tags and names', () => {
+  assert.equal(normalizeLang('te-IN'), 'te');
+  assert.equal(normalizeLang('Telugu'), 'te');
+  assert.equal(normalizeLang('हिन्दी'), 'hi');
+  assert.equal(normalizeLang('tamil'), 'ta');
+  assert.equal(normalizeLang('or'), 'od');
+  assert.equal(normalizeLang('xx'), null);
+  assert.equal(normalizeLang(''), null);
+});
+
+test('detectScript tells the Indian scripts apart', () => {
+  assert.equal(detectScript('ఈరోజు నా పనులు ఏమిటి'), 'te');
+  assert.equal(detectScript('आज मेरे काम क्या हैं'), 'hi');
+  assert.equal(detectScript('आज माझी कामे', { preferred: 'mr' }), 'mr');
+  assert.equal(detectScript('இன்று என் வேலை என்ன'), 'ta');
+  assert.equal(detectScript('ಇವತ್ತು ನನ್ನ ಕೆಲಸ ಏನು'), 'kn');
+  assert.equal(detectScript('what are my tasks today'), 'en');
+  // Mixed: a Telugu sentence with English task words is still Telugu.
+  assert.equal(detectScript('నా vendor follow-up task ఏమైంది'), 'te');
+  assert.equal(detectScript('12 3'), null);
+});
+
+test('yesNo understands short answers in several languages', () => {
+  for (const y of ['yes', 'Yes please', 'avunu', 'అవును', 'సరే అండి', 'haan ji', 'हाँ', 'ठीक है', 'சரி', 'ಹೌದು', 'ok', 'go ahead.']) {
+    assert.equal(yesNo(y), 'yes', y);
+  }
+  for (const n of ['no', 'వద్దు', 'vaddu', 'नहीं', 'mat karo', 'வேண்டாம்', 'ಬೇಡ', 'cancel', 'no no']) {
+    assert.equal(yesNo(n), 'no', n);
+  }
+});
+
+test('yesNo leaves anything longer or mixed to the AI', () => {
+  assert.equal(yesNo('yes but move it to Friday'), null);
+  assert.equal(yesNo('yes no'), null);
+  assert.equal(yesNo('what is the first task'), null);
+  assert.equal(yesNo(''), null);
+  // "kaani" is "but" in Telugu, not a yes.
+  assert.equal(yesNo('kaani'), null);
+});
+
+test('looksEmpty catches silence and recogniser inventions', () => {
+  assert.equal(looksEmpty(''), true);
+  assert.equal(looksEmpty('...'), true);
+  assert.equal(looksEmpty('Thank you.'), true);
+  assert.equal(looksEmpty('[music]'), true);
+  assert.equal(looksEmpty('ధన్యవాదాలు'), true);
+  assert.equal(looksEmpty('what is my first task'), false);
+  assert.equal(looksEmpty('అవును'), false);
+});
+
+test('splitReply takes the language tag and cleans the text for speaking', () => {
+  assert.deepEqual(splitReply('[te] మీకు ఈరోజు **3** పనులు ఉన్నాయి (id 42).'), { text: 'మీకు ఈరోజు 3 పనులు ఉన్నాయి.', lang: 'te' });
+  assert.deepEqual(splitReply('[en] You have 3 tasks.'), { text: 'You have 3 tasks.', lang: 'en' });
+  // Tag says English but the words are Hindi: the words win.
+  assert.equal(splitReply('[en] आपके पास तीन काम हैं').lang, 'hi');
+  // No tag: from the script, else the fallback.
+  assert.equal(splitReply('ఇది పూర్తయింది').lang, 'te');
+  assert.equal(splitReply('', { fallback: 'hi' }).lang, 'hi');
+});
