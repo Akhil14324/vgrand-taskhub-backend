@@ -130,6 +130,39 @@ function card(t, extra = {}) {
   };
 }
 
+/**
+ * What is known about a task for its spoken explanation in the walk-through (services/voice/explain.js): what to do,
+ * when, why it matters and what it waits for. Read-only facts; nothing here is written back.
+ */
+function walkFacts(t, extra = {}) {
+  const c = card(t);
+  const waits = t.depends_on ? t.depends_on.filter((d) => !d.is_done).map((d) => d.title).slice(0, 2) : (t.waits_for || []).slice(0, 3);
+  const blockers = t.depends_on || !t.waits_for ? (t.blockers || []).filter((b) => !b.resolved_at)
+    .map((b) => b.note || b.blocked_by_user_name || b.blocked_by_todo_title).filter(Boolean).slice(0, 2) : [];
+  const out = {
+    id: t.id, title: t.title,
+    what: s(t.notes, 280) || undefined,
+    due: c.due || undefined, due_time: c.due_time || undefined,
+    overdue: c.overdue || undefined, due_today: c.due_today || undefined,
+    priority: c.priority_name || undefined, status: c.status,
+    given_by: c.given_by || undefined, company: c.company || undefined,
+    why: (t.plan?.why || []).slice(0, 2),
+    holds_up: (t.plan?.blocking || []).slice(0, 2).map((b) => b.title),
+    next_step: t.plan?.actions?.[0]?.text || (typeof t.plan?.actions?.[0] === 'string' ? t.plan.actions[0] : undefined),
+    contact: t.plan?.contact ? `${t.plan.contact.name}${t.plan.contact.phone ? ` ${t.plan.contact.phone}` : ''}` : undefined,
+    waits_for: [...waits, ...blockers],
+    blocked: t.dep_state === 'blocked' || blockers.length > 0 || (!t.depends_on && (t.waits_for || []).length > 0) || undefined,
+    ...extra,
+  };
+  for (const k of ['why', 'holds_up', 'waits_for']) if (!out[k].length) delete out[k];
+  return out;
+}
+
+/** The list the app walks through aloud, task by task, after this answer (cards in the same order). */
+function walk(ctx, kind, tasks, today) {
+  ctx.walk = tasks.length ? { kind, today: today || todayInAppZone(), tasks: tasks.slice(0, 12) } : null;
+}
+
 /** What the screen should show with this answer (the last thing looked up or changed). */
 function show(ctx, kind, title, items, extra = {}) {
   ctx.show = { kind, title, items: items.slice(0, 12), ...extra };
@@ -291,7 +324,10 @@ async function myDay(ctx) {
   const today = plan.today || todayInAppZone();
   const byId = new Map((plan.items || []).map((t) => [t.id, t]));
   const pick = (ids, n = 6) => (ids || []).map((i) => byId.get(i)).filter(Boolean).slice(0, n);
-  const ordered = (plan.order || []).map((i) => byId.get(i)).filter((t) => t && t.plan && t.plan.rank).slice(0, 8);
+  // Work that can start now first; tasks still waiting for other work go after it, never as "do this now".
+  const isBlocked = (t) => t.dep_state === 'blocked' || (t.blockers || []).some((b) => !b.resolved_at);
+  const ordered = (plan.order || []).map((i) => byId.get(i)).filter((t) => t && t.plan && t.plan.rank)
+    .sort((a, b) => Number(isBlocked(a)) - Number(isBlocked(b))).slice(0, 8);
   remember(ctx, ordered);
   const line = (t) => ({
     ...slim(t, ordered.findIndex((o) => o.id === t.id) + 1 || undefined),
@@ -306,6 +342,7 @@ async function myDay(ctx) {
   show(ctx, 'plan', 'Your tasks, in the order to do them', ordered.map((t, i) => card(t, {
     ref: i + 1, why: i === 0 && first && first.id === t.id ? (t.plan?.why || []).slice(0, 2) : undefined, blocked: t.dep_state === 'blocked' || undefined,
   })), { first_id: first ? first.id : null, first_why: first ? (first.plan?.why || []).slice(0, 3) : [], open_count: (plan.items || []).length, overdue_count: overdue.length });
+  walk(ctx, 'plan', ordered.map((t, i) => walkFacts(t, { first: (first && first.id === t.id) || (i === 0 && !first) || undefined })), today);
   const goesOnTomorrow = (plan.items || []).filter((t) => (t.carry || []).some((c) => ymd(c.to_day) === tomorrow)
     || (t.status === 'in_progress' && ymd(t.due_date) && ymd(t.due_date) <= today));
   return {
@@ -323,6 +360,7 @@ async function myDay(ctx) {
     goes_on_tomorrow: goesOnTomorrow.slice(0, 5).map((t) => slim(t)),
     upcoming_this_week: pick(plan.sections?.upcoming, 5).map((t) => slim(t)),
     note: 'ref numbers follow the in_order list: "the first task" = ref 1.',
+    screen: ordered.length ? 'The app now explains each task of in_order aloud, one by one. Say only a short overview (how many, how many late, which is first); do not describe the tasks and do not ask a question.' : undefined,
   };
 }
 
@@ -338,7 +376,14 @@ async function findTasks(ctx, a) {
   remember(ctx, list);
   const titles = { open: 'Pending tasks', high_priority: 'High-priority tasks', overdue: 'Overdue tasks', today: 'Due today', tomorrow: 'Due tomorrow', this_week: 'Due this week', blocked: 'Stuck tasks', in_review: 'Waiting for review', done_recently: 'Finished lately', given_by_me: 'Tasks you assigned' };
   show(ctx, 'tasks', `${titles[a.which || 'open'] || 'Tasks'}${person && person.id !== ctx.actor.id ? ` · ${person.name}` : ''}`, list.map((t, i) => card(t, { ref: i + 1 })));
-  return { count: data.total ?? list.length, tasks: list.map((t, i) => ({ ...slim(t, i + 1), given_by: t.given_by || undefined })), person: person ? person.name : undefined };
+  walk(ctx, 'tasks', list.map((t) => walkFacts(t)));
+  // Spoken over by the walk-through: the AI gives only an overview (see the prompt), never the list itself.
+  return {
+    count: data.total ?? list.length,
+    tasks: list.map((t, i) => ({ ...slim(t, i + 1), given_by: t.given_by || undefined, waits_for: t.waits_for?.length ? t.waits_for : undefined })),
+    person: person ? person.name : undefined,
+    screen: list.length ? 'The app now explains each of these tasks aloud, one by one. Say only one short overview sentence (how many, and which is first); do not describe the tasks and do not ask a question.' : undefined,
+  };
 }
 
 async function taskDetails(ctx, a) {
@@ -754,7 +799,7 @@ async function showChanged(ctx, id, kind = 'changed') {
 }
 
 module.exports = {
-  showChanged, card, sameWork, proofHint,
+  showChanged, card, sameWork, proofHint, walkFacts,
   READ_TOOLS, WRITE_TOOLS, READ_NAMES, WRITE_NAMES, VoiceError,
   runRead, prepare, perform, resolveTask, resolvePerson, slim,
 };

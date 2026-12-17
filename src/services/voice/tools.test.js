@@ -153,3 +153,14 @@ test('a change may not reach back to a task id no tool showed in this turn', asy
   const ctx = { ...ctxOf(app), heard: 'that is done', strictIds: true };
   await assert.rejects(tools.prepare(ctx, 'complete_task', { task_id: 37 }), (err) => err.code === 'look_up_first');
 });
+
+test('walk-through facts say what a task really waits for, and nothing when it waits for nothing', () => {
+  const waiting = tools.walkFacts({ id: 36, title: 'Pour concrete for Block C slab', priority: 2, waits_for: ['Collect cement quotation from Sri Balaji Traders'] });
+  assert.deepEqual(waiting.waits_for, ['Collect cement quotation from Sri Balaji Traders']);
+  assert.equal(waiting.blocked, true);
+  const free = tools.walkFacts({ id: 34, title: 'Prepare Block C site inspection report', priority: 2, waits_for: [] });
+  assert.equal(free.waits_for, undefined);
+  assert.equal(free.blocked, undefined);
+  const fromPlan = tools.walkFacts({ id: 36, title: 'Pour concrete', depends_on: [{ title: 'Cement quotation', is_done: false }, { title: 'Done one', is_done: true }], dep_state: 'blocked' });
+  assert.deepEqual(fromPlan.waits_for, ['Cement quotation']);
+});

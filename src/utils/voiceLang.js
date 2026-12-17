@@ -78,12 +78,44 @@ const NO = [
   'beda', 'illa', 'ಬೇಡ', 'ಇಲ್ಲ', 'വേണ്ട', 'ഇല്ല', 'नको', 'না', 'ના', 'ਨਹੀਂ', 'ନା',
 ];
 
+// Playback words while the tasks are being explained one by one ("next", "back", "pause"...), in the same languages.
+const NAV = {
+  next: ['next', 'next one', 'next task', 'skip', 'go on', 'continue', 'move on', 'tarvata', 'taruvata', 'next cheppu', 'తర్వాత', 'తరువాత', 'తర్వాతది', 'తరువాతి పని', 'తర్వాతి పని', 'ముందుకు',
+    'agla', 'agla kaam', 'aage', 'aage badho', 'अगला', 'अगला काम', 'आगे', 'आगे बढ़ो', 'aduthathu', 'அடுத்தது', 'அடுத்த வேலை', 'mundina', 'ಮುಂದಿನದು', 'ಮುಂದೆ'],
+  previous: ['previous', 'previous one', 'previous task', 'back', 'go back', 'last one', 'before', 'mundu', 'mundudi', 'venakki', 'ముందుది', 'ముందు పని', 'వెనక్కి', 'వెనుకటి', 'ఇంతకు ముందుది',
+    'pichla', 'peeche', 'pichhla kaam', 'पिछला', 'पिछला काम', 'पीछे', 'munthaiyathu', 'முந்தையது', 'பின்னால்', 'hindina', 'ಹಿಂದಿನದು', 'ಹಿಂದೆ'],
+  repeat: ['repeat', 'again', 'say again', 'say it again', 'once more', 'malli', 'malli cheppu', 'మళ్ళీ', 'మళ్లీ', 'మళ్ళీ చెప్పు', 'మళ్లీ చెప్పు', 'ఇంకోసారి',
+    'phir se', 'dobara', 'fir se', 'फिर से', 'दोबारा', 'फिर से बोलो', 'meendum', 'மீண்டும்', 'matte', 'ಮತ್ತೆ', 'ಇನ್ನೊಮ್ಮೆ'],
+  pause: ['pause', 'hold on', 'one minute', 'wait a minute', 'aagu', 'aagandi', 'okka nimisham', 'ఆగు', 'ఆగండి', 'ఒక్క నిమిషం', 'ఆపు కొంచెం',
+    'ruko', 'ek minute', 'thoda ruko', 'रुको', 'एक मिनट', 'थोड़ा रुको', 'nillu', 'நில்லுங்கள்', 'ஒரு நிமிடம்', 'nillisi', 'ಒಂದು ನಿಮಿಷ'],
+  resume: ['resume', 'play', 'carry on', 'keep going', 'go ahead', 'kaanivvu', 'konasaginchu', 'కొనసాగించు', 'చెప్పు', 'కానివ్వు',
+    'chalu karo', 'jaari rakho', 'bolo', 'चालू करो', 'जारी रखो', 'बोलो', 'thodarungal', 'தொடருங்கள்', 'munduvarisi', 'ಮುಂದುವರಿಸಿ'],
+  stop: ['stop', 'stop it', 'enough', 'that is enough', 'thats enough', 'chaalu', 'chalu', 'aapu', 'aapandi', 'చాలు', 'ఆపు', 'ఆపండి', 'ఇక చాలు',
+    'bas', 'band karo', 'bas karo', 'बस', 'बंद करो', 'बस करो', 'pothum', 'போதும்', 'நிறுத்து', 'saaku', 'ಸಾಕು', 'ನಿಲ್ಲಿಸು'],
+};
+
 const clean = (text) => String(text || '').toLowerCase()
   .replace(/[.,!?।॥"'`]+/g, ' ')
   .replace(/\s+/g, ' ')
   .trim();
 
 const YES_SET = new Set(YES.map(clean));
+const NAV_SETS = Object.entries(NAV).map(([cmd, list]) => [cmd, new Set(list.map(clean))]);
+
+/**
+ * A playback command ('next' | 'previous' | 'repeat' | 'pause' | 'resume' | 'stop') when the whole of what was said
+ * is one (up to 4 words, polite words aside); anything else is a real request for the assistant.
+ */
+function navCommand(text) {
+  const c = clean(text);
+  if (!c) return null;
+  const words = c.split(' ').filter((w) => !POLITE.has(w));
+  if (!words.length || words.length > 4) return null;
+  for (const joined of [c, words.join(' ')]) {
+    for (const [cmd, set] of NAV_SETS) if (set.has(joined)) return cmd;
+  }
+  return null;
+}
 const NO_SET = new Set(NO.map(clean));
 const POLITE = new Set(['please', 'plz', 'pls', 'ji', 'andi', 'garu', 'sir', 'madam', 'ma\'am', 'అండి', 'గారు', 'जी', 'ங்க']);
 
@@ -171,4 +203,4 @@ const PHRASES = {
 /** A fixed phrase in a language, English when there is no translation. */
 const phrase = (key, lang) => (PHRASES[key] && (PHRASES[key][lang] || PHRASES[key].en)) || '';
 
-module.exports = { LANGS, CODES, normalizeLang, detectScript, yesNo, looksEmpty, splitReply, phrase, PHRASES };
+module.exports = { LANGS, CODES, normalizeLang, detectScript, yesNo, navCommand, looksEmpty, splitReply, phrase, PHRASES };

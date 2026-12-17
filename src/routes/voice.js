@@ -7,7 +7,9 @@ const { listTodos } = require('../services/todoQueries');
 const { todayInAppZone } = require('../utils/recurrence');
 const { chatTools, configured } = require('../utils/openai');
 const { callApi } = require('../services/automation/internalApi');
-const { LANGS, normalizeLang, looksEmpty, phrase } = require('../utils/voiceLang');
+const { LANGS, normalizeLang, looksEmpty, phrase, navCommand } = require('../utils/voiceLang');
+const { explainTasks } = require('../services/voice/explain');
+const { chatJSON } = require('../utils/openai');
 const speech = require('../services/voice/speech');
 const agent = require('../services/voice/agent');
 
@@ -119,7 +121,8 @@ router.post('/turn', authenticate, async (req, res, next) => {
       if (file.size < 1200) text = '';
       else {
         const heard = await speech.hear(file.buffer, {
-          mime: (file.mimetype || 'audio/webm').split(';')[0], filename: file.originalname || 'speech.webm', lang: profile.lang, hints: await hints(),
+          // Always detect the language spoken: a chosen language must not make other speech be heard wrongly.
+          mime: (file.mimetype || 'audio/webm').split(';')[0], filename: file.originalname || 'speech.webm', lang: null, hints: await hints(),
         });
         text = heard.text;
         heardLang = heard.lang;
@@ -130,6 +133,11 @@ router.post('/turn', authenticate, async (req, res, next) => {
       const sayLang = profile.lang || heardLang || lang;
       return res.json(await withAudio({ reply: { text: phrase('not_heard', sayLang), lang: sayLang }, heard: null, not_heard: true, session_id: uuidish(b.session_id) }, wantSpeech, rate));
     }
+
+    // While tasks are being explained one by one, "next", "back", "pause", "repeat", "stop" (any language) steer the
+    // playback on the screen at once, without the AI. Anything longer is a real request.
+    const nav = b.walk === '1' || b.walk === true ? navCommand(text) : null;
+    if (nav && !event) return res.json({ nav, heard: text, lang: profile.lang || heardLang || lang, session_id: uuidish(b.session_id), reply: null });
 
     const actor = await loadActor(req.user.id);
     const out = await agent.turn({
@@ -143,6 +151,36 @@ router.post('/turn', authenticate, async (req, res, next) => {
   } catch (err) {
     if (err.status && err.status < 500) return res.status(err.status).json({ error: err.message, reply: { text: phrase('not_heard', lang), lang } });
     if (err.status) return res.status(err.status).json({ error: err.message, reply: { text: phrase('busy', lang), lang } });
+    next(err);
+  }
+});
+
+// POST /api/voice/explain — { session_id, walk_id, lang }: what to say about each task of the list just shown, one
+// explanation per task in the person's language, for the task-by-task walk-through. Kept per language with the
+// session, so going back, repeating or asking again costs nothing. Nothing about the tasks is changed.
+router.post('/explain', authenticate, async (req, res, next) => {
+  try {
+    const b = req.body || {};
+    const sessionId = uuidish(b.session_id);
+    if (!sessionId) return res.status(400).json({ error: 'No conversation' });
+    const row = (await db.query('SELECT focus FROM voice_sessions WHERE id = $1 AND user_id = $2', [sessionId, req.user.id])).rows[0];
+    const w = row && row.focus && row.focus.walk;
+    if (!w || (b.walk_id && w.id !== b.walk_id)) return res.status(404).json({ error: 'That list is no longer current' });
+    const profile = await agent.loadProfile(req.user.id);
+    const lang = normalizeLang(b.lang) || profile.lang || 'en'; // the language of the answer just given
+    let segments = w.segments && w.segments[lang];
+    if (!segments) {
+      if (!configured()) return res.status(503).json({ error: 'The voice assistant is not switched on yet.', code: 'off' });
+      segments = await explainTasks({ tasks: w.tasks, lang, today: w.today, chat: (o) => chatJSON(o) });
+      await db.query(
+        `UPDATE voice_sessions SET focus = jsonb_set(focus, '{walk,segments}', COALESCE(focus->'walk'->'segments', '{}'::jsonb) || $3::jsonb), updated_at = NOW()
+          WHERE id = $1 AND user_id = $2 AND focus->'walk'->>'id' = $4`,
+        [sessionId, req.user.id, JSON.stringify({ [lang]: segments }), w.id]
+      );
+    }
+    res.json({ walk_id: w.id, lang, segments });
+  } catch (err) {
+    if (err.status) return res.status(err.status).json({ error: err.message });
     next(err);
   }
 });
@@ -213,6 +251,22 @@ router.get('/internal/tasks', authenticate, async (req, res, next) => {
       tail: `ORDER BY ${which === 'mine_first' ? `${mineSql()} DESC, ` : ''}${due} NULLS LAST, t.priority, t.id DESC LIMIT 40`,
     });
     const myId = personId || actor.id;
+    // What each open task still waits for: its unfinished prerequisite tasks and open blockers (real records, so
+    // a spoken explanation never has to guess what comes first).
+    const ids = rows.filter((t) => !t.is_done).map((t) => t.id);
+    const waits = new Map();
+    if (ids.length) {
+      const dep = await db.query(
+        `SELECT d.todo_id, p.title FROM todo_dependencies d JOIN todos p ON p.id = d.depends_on_id
+          WHERE d.todo_id = ANY($1::int[]) AND NOT p.is_done ORDER BY d.todo_id, p.id`, [ids]);
+      const blk = await db.query(
+        `SELECT b.todo_id, COALESCE(b.note, bu.name, b.blocked_by_name, bt.title) AS what FROM todo_blockers b
+           LEFT JOIN users bu ON bu.id = b.blocked_by_user_id LEFT JOIN todos bt ON bt.id = b.blocked_by_todo_id
+          WHERE b.todo_id = ANY($1::int[]) AND b.resolved_at IS NULL ORDER BY b.id`, [ids]);
+      for (const r of [...dep.rows.map((x) => [x.todo_id, x.title]), ...blk.rows.map((x) => [x.todo_id, x.what])]) {
+        if (r[1]) waits.set(r[0], [...(waits.get(r[0]) || []), r[1]].slice(0, 3));
+      }
+    }
     res.json({
       total: rows.length,
       tasks: rows.map((t) => ({
@@ -221,6 +275,7 @@ router.get('/internal/tasks', authenticate, async (req, res, next) => {
         business_name: t.business_name || null, dep_state: t.dep_state || null, mine: t.assignee_id === myId,
         assignee_id: t.assignee_id || null, created_by: t.created_by || null, created_at: t.created_at || null,
         given_by: t.assigned_by_name || t.created_by_name || null, needs_review: !!t.needs_review,
+        notes: t.notes ? String(t.notes).slice(0, 280) : null, waits_for: waits.get(t.id) || [],
       })),
     });
   } catch (err) {

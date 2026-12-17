@@ -61,3 +61,18 @@ test('splitReply takes the language tag and cleans the text for speaking', () =>
   assert.equal(splitReply('ఇది పూర్తయింది').lang, 'te');
   assert.equal(splitReply('', { fallback: 'hi' }).lang, 'hi');
 });
+
+test('playback commands are understood in several languages, and real requests are not', () => {
+  const { navCommand } = require('./voiceLang');
+  assert.equal(navCommand('next'), 'next');
+  assert.equal(navCommand('తర్వాతి పని'), 'next');
+  assert.equal(navCommand('अगला काम'), 'next');
+  assert.equal(navCommand('go back'), 'previous');
+  assert.equal(navCommand('మళ్ళీ చెప్పు'), 'repeat');
+  assert.equal(navCommand('दोबारा'), 'repeat');
+  assert.equal(navCommand('pause please'), 'pause');
+  assert.equal(navCommand('బస్'), null);
+  assert.equal(navCommand('बस'), 'stop');
+  assert.equal(navCommand('what is next for me today'), null);
+  assert.equal(navCommand('stop the cement order task'), null);
+});

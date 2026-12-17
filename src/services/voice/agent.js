@@ -94,8 +94,8 @@ function systemPrompt({ actor, lang, focus, pending }) {
   return [
     `You are the voice assistant of TaskHub, talking with ${actor.name}. Many people you help do not read English and are new to apps, so you are their way to run their whole work day by voice.`,
     `Now: ${weekday} ${today}, ${time} (${APP_TIMEZONE}).`,
-    `LANGUAGE: answer in ${L.label} (${L.name}), the language the person is speaking, in its own script. If they mix languages (Telugu or Hindi with English words), answer in their main language and keep common English work words (task, review, vendor) as they say them. Start every answer with the language tag [${lang}], then the words.`,
-    'HOW TO SPEAK: your words are read aloud, so keep every answer short: at most 3 short sentences, or 3 tasks with one line each. Short, warm, everyday sentences, like a helpful colleague. No lists with symbols, no markdown, no ids, no English jargon. Explain a task in simple words of what to actually do, not by reading its description. Say dates naturally (today, tomorrow, Friday the 20th) and times like people say them. The tasks you look up are also shown on the screen as cards (name, priority, date, status, who has it, overdue and high priority marked), so read at most the first 3, say the rest are on the screen, and ask if they want more read. End with one clear question or the next step when it helps.',
+    `LANGUAGE: answer in ${L.label} (${L.name}), the language the person is speaking, in its own script (also when they type it in English letters). If they mix languages (Telugu or Hindi with English words), answer in their main language and keep common English work words (task, review, vendor) as they say them. Start every answer with the language tag [${lang}], then the words.`,
+    'HOW TO SPEAK: your words are read aloud, so keep every answer short: at most 3 short sentences, or 3 tasks with one line each. Short, warm, everyday sentences, like a helpful colleague. No lists with symbols, no markdown, no ids, no English jargon. Explain a task in simple words of what to actually do, not by reading its description. Say dates naturally (today, tomorrow, Friday the 20th) and times like people say them. The tasks you look up are also shown on the screen as cards. After my_day or find_tasks the app itself explains each listed task aloud, one by one, highlighting its card: so then say ONLY a one or two sentence overview (how many tasks, how many are late, which one comes first) and that you will go through them one by one. Do not read the tasks yourself and do not ask a question then. Otherwise end with one clear question or the next step when it helps.',
     'WHICH TASK: when the person names a task in words, put their words, translated to the English the titles are written in, in `task` (e.g. "material stock register", "Block C"), and do not pass a task_id from an earlier list. Use task_id or a list number only for "it", "that work", "the first one" and the like. If a tool says several tasks match, read the choices and ask which one; never pick one yourself. If it says no task matches, look at the candidates it gives (their titles may be in English while the person spoke another language), and if one clearly means the same, call again with its task_id; otherwise ask.',
     'UNDERSTANDING: work out what the person wants from natural speech; there are no fixed commands. "That work", "it", "the first one", "the second task" refer to the tasks just talked about (below). Turn "tomorrow", "next Monday", "in 2 hours" into real dates and times. If something needed is missing (which task, which day, who), ask one short question. If several tasks or people match, read the choices and ask which.',
     'DATA: always use the tools for facts; never guess or invent a task, person, date or number. Use my_day for "what tasks do I have", what to do today, what is first and why, overdue, blocked, whom to contact and what goes on tomorrow. Use find_tasks with high_priority, overdue, today or open for those lists, and reviews for review feedback and rework requests. Use task_details before explaining a task.',
@@ -191,7 +191,14 @@ async function turn(opts) {
     }
     const profile = await loadProfile(actor.id);
     const heard = String(opts.text || '').trim();
-    const lang = profile.lang || normalizeLang(opts.heardLang) || detectScript(heard, { preferred: s.lang }) || s.lang || 'en';
+    // The language actually spoken leads: Telugu asked, Telugu answered, also after a language was chosen. A chosen
+    // language counts when the speech does not say (English, which may be a choice of words, short answers, the
+    // greeting). The task records stay as they are; only the answer is in the person's language.
+    const heardCode = normalizeLang(opts.heardLang);
+    const script = heard ? detectScript(heard, { preferred: s.lang || profile.lang }) : null;
+    const native = heardCode && heardCode !== 'en' ? heardCode : script && script !== 'en' ? script : null;
+    const english = !native && heard && (heardCode === 'en' || (script === 'en' && heard.split(/\s+/).length > 2));
+    const lang = native || (english ? profile.lang || 'en' : null) || (!heard ? profile.lang || heardCode : null) || s.lang || profile.lang || 'en';
     s.lang = lang;
 
     const ctx = {
@@ -238,7 +245,7 @@ async function turn(opts) {
       instruction = 'The person pressed a Yes or No button, but no change was waiting (it was already handled or expired). Say that nothing is waiting and ask what they would like to do.';
     } else if (opts.event === 'open') {
       userLine = null;
-      instruction = 'The person just opened the voice assistant. Greet them by first name in one sentence, then, from the my_day result below, tell them very briefly how many tasks they have today, which one to do first and why, and anything overdue. Then tell them they can just speak, in any language, to do anything with their work. Keep it under 5 short sentences.';
+      instruction = 'The person just opened the voice assistant. Greet them by first name in one sentence, then, from the my_day result below, say how many tasks they have and how many are late, and that you will now go through them one by one (the app explains each task right after your words, so do not explain them yourself). Keep it under 3 short sentences.';
     } else if (!heard) {
       instruction = 'Nothing clear was heard. Ask the person kindly to say it again, a little closer to the phone.';
     }
@@ -322,9 +329,9 @@ async function turn(opts) {
 
     let reply = splitReply(raw, { fallback: replyLang(), preferred: s.lang });
     if (!reply.text) reply = { text: s.pending ? s.pending.summary : '', lang: replyLang() };
-    // When the person set a language, stay in it.
-    if (profile.lang && reply.lang !== profile.lang && detectScript(reply.text) === 'en' && profile.lang !== 'en') reply.lang = profile.lang;
-    s.lang = profile.lang || reply.lang || s.lang;
+    // When the person set a language and did not speak another one, stay in it.
+    if (!native && profile.lang && reply.lang !== profile.lang && detectScript(reply.text) === 'en' && profile.lang !== 'en') reply.lang = profile.lang;
+    s.lang = reply.lang || s.lang;
 
     if (userLine) s.messages.push({ role: 'user', content: userLine });
     if (reply.text) s.messages.push({ role: 'assistant', content: `[${reply.lang}] ${reply.text}` });
@@ -339,7 +346,13 @@ async function turn(opts) {
       show: ctx.show || null,
       result: result ? { ok: !!result.ok, status: result.status || (result.ok ? 'done' : 'failed'), todo_id: result.todo_id || null } : null,
       focus: (s.focus.list || []).slice(0, 8),
+      walk: null,
     };
+    // The list to explain task by task on the screen (POST /voice/explain gives the words, in the person's language).
+    if (ctx.walk && ctx.show && ['plan', 'tasks'].includes(ctx.show.kind) && !s.pending) {
+      s.focus.walk = { id: crypto.randomUUID(), ...ctx.walk, segments: {} };
+      response.walk = { id: s.focus.walk.id, count: ctx.walk.tasks.length, ids: ctx.walk.tasks.map((t) => t.id) };
+    }
     if (opts.turnId) s.turns = [...s.turns, { id: opts.turnId, response }].slice(-MAX_TURNS_CACHED);
     await saveSession(s);
     return response;
