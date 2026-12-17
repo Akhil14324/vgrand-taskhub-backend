@@ -118,7 +118,7 @@ function systemPrompt({ actor, lang, focus, pending }) {
 }
 
 // The AI asking "shall I create it?" itself, which shows no Yes/No buttons and leads to a second confirmation.
-const OWN_CONFIRM = /\b(shall|should|can|may) i (go ahead|create|add|make|mark|move|send|change|update)\b|\bi('ll| will) (create|add|make|mark|move|send|change|update|stop|carry|note)\b|\banything else (you want|to add)\b|\bgo ahead\b.*\?|\bjust to confirm\b|\bdo you want me to (create|add|make|mark|send)\b|సృష్టించమంటారా|చేయమంటారా|బనా దూం|बना दूँ|बनाऊँ|कर दूँ|पुष्टि करें/i;
+const OWN_CONFIRM = /\b(shall|should|can|may) i (go ahead|create|add|make|mark|move|send|change|update)\b|\bi('ll| will) (create|add|make|mark|move|send|change|update|stop|carry|note)\b|\banything else (you want|to add)\b|\bgo ahead\b.*\?|\bjust to confirm\b|\b(do|would) you (want|like) (me )?to (create|add|make|mark|send|move|change|stop)\b|సృష్టించమంటారా|చేయమంటారా|బనా దూం|बना दूँ|बनाऊँ|कर दूँ|पुष्टि करें/i;
 
 const ANSWER_PENDING = {
   type: 'function',
