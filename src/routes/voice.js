@@ -1,4 +1,6 @@
 const express = require('express');
+const { categorize } = require('../utils/workCategory');
+const { canStoreChoices } = require('../services/departmentWork');
 const multer = require('multer');
 const db = require('../db');
 const { authenticate } = require('../middleware/auth');
@@ -29,6 +31,7 @@ const tools = require('../services/voice/tools');
  * what they can in the app, and nothing else. Two small read helpers for those tools live here too (/internal/*).
  */
 const router = express.Router();
+const ZONE = String(require('../utils/recurrence').APP_TIMEZONE).replace(/'/g, "''");
 const audioUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 12 * 1024 * 1024 } }).single('audio');
 
 const enabled = () => configured() && !!speech.sttProvider();
@@ -274,7 +277,18 @@ router.get('/internal/task-info', authenticate, async (req, res, next) => {
         WHERE t.id = ANY($1::int[]) AND hierarchy_can_see($2, t.business_id, t.site_id, t.project_id)`,
       [ids, req.user.id]
     );
-    res.json({ tasks: rows.map((r) => ({ id: r.id, department: r.department || null, waits_for: r.waits_for || [], holds_up: r.holds_up || 0, comes_after: r.comes_after || [] })) });
+    // The work category of each (utils/workCategory.js): from the tasks above it.
+    const stored = await canStoreChoices();
+    const up = (await db.query(
+      `WITH RECURSIVE up AS (
+         SELECT id, parent_id, title FROM todos WHERE id = ANY($1::int[])
+         UNION SELECT p.id, p.parent_id, p.title FROM todos p JOIN up ON p.id = up.parent_id)
+       SELECT up.id, up.parent_id, up.title, ${stored ? 'w.category' : 'NULL'} AS chosen,
+              EXISTS (SELECT 1 FROM todos c WHERE c.parent_id = up.id) AS has_steps
+         FROM up ${stored ? 'LEFT JOIN task_work_categories w ON w.todo_id = up.id' : ''}`, [rows.map((r) => r.id)])).rows;
+    const stand = up.filter((t) => t.has_steps).map((t) => ({ id: -t.id, parent_id: t.id, title: '' }));
+    const categories = categorize([...up, ...stand]);
+    res.json({ tasks: rows.map((r) => ({ category: categories.get(r.id)?.category || null, id: r.id, department: r.department || null, waits_for: r.waits_for || [], holds_up: r.holds_up || 0, comes_after: r.comes_after || [] })) });
   } catch (err) {
     next(err);
   }
@@ -291,7 +305,13 @@ router.get('/internal/tasks', authenticate, async (req, res, next) => {
     const personId = parseInt(req.query.person, 10) || null;
     // Added only when a filter uses it: a parameter the query never mentions has no type and Postgres refuses it.
     let meRef = null;
+    // A question about a place ("pending in Hospital") is about everyone's work there, not only the speaker's.
+    const kind = String(req.query.kind || '');
+    const placeIds = String(req.query.ids || '').split(',').map((v) => parseInt(v, 10)).filter((v) => v > 0);
+    const place = AREA_OF[kind] && placeIds.length ? kind : null;
+    if (place) where.push(AREA_OF[place](p(placeIds)));
     const mineSql = () => {
+      if (place && !personId) return 'TRUE';
       if (!meRef) meRef = p(personId || actor.id);
       return `(t.assignee_id = ${meRef} OR (t.assignee_id IS NULL AND EXISTS (SELECT 1 FROM todo_members vm WHERE vm.todo_id = t.id AND vm.user_id = ${meRef})))`;
     };
@@ -310,6 +330,7 @@ router.get('/internal/tasks', authenticate, async (req, res, next) => {
       case 'this_week': where.push(`NOT t.is_done AND ${due} BETWEEN ${p(today)}::date AND ${p(today)}::date + 7 AND ${mineSql()}`); break;
       case 'blocked': where.push(`NOT t.is_done AND (t.status = 'blocked' OR EXISTS (SELECT 1 FROM todo_blockers vb WHERE vb.todo_id = t.id AND vb.resolved_at IS NULL)) AND ${mineSql()}`); break;
       case 'in_review': where.push(`NOT t.is_done AND t.status = 'in_review' AND ${mineSql()}`); break;
+      case 'done_yesterday': where.push(`t.is_done AND (t.done_at AT TIME ZONE '${ZONE}')::date = ${p(today)}::date - 1 AND (t.business_id IS NOT NULL OR ${mineSql()})`); break;
       case 'done_recently': where.push(`t.is_done AND t.done_at > NOW() - INTERVAL '7 days' AND ${mineSql()}`); break;
       case 'high_priority': where.push(`NOT t.is_done AND t.priority IS NOT NULL AND t.priority <= 2 AND ${mineSql()}`); break;
       case 'similar_open': where.push(`NOT t.is_done AND t.created_at > NOW() - INTERVAL '30 days'`); break;
@@ -318,9 +339,9 @@ router.get('/internal/tasks', authenticate, async (req, res, next) => {
       default: where.push(`NOT t.is_done AND ${mineSql()}`);
     }
     const rows = await listTodos(actor.id, {
-      actor, where: where.join(' AND ') || 'TRUE', params,
+      actor, where: where.join(' AND ') || 'TRUE', params, ...(place ? { watching: 'any', dumped: 'any' } : {}),
       // A kind of task list ("today's", "pending", "assigned"...) comes in priority order; then by deadline.
-      tail: `ORDER BY ${which === 'mine_first' ? `${mineSql()} DESC, ${due} NULLS LAST, t.priority` : `t.priority NULLS LAST, ${due} NULLS LAST`}, t.id DESC LIMIT 40`,
+      tail: `ORDER BY ${which === 'mine_first' ? `${mineSql()} DESC, ${due} NULLS LAST, t.priority` : `t.priority NULLS LAST, ${due} NULLS LAST`}, t.id DESC`,
     });
     const myId = personId || actor.id;
     // What each open task still waits for: its unfinished prerequisite tasks and open blockers (real records, so
@@ -355,6 +376,16 @@ router.get('/internal/tasks', authenticate, async (req, res, next) => {
   }
 });
 
+// Every task and step (any depth) of a place.
+const under = (start) => `t.id IN (WITH RECURSIVE w AS (${start} UNION SELECT c.id FROM todos c JOIN w ON c.parent_id = w.id) SELECT id FROM w)`;
+const AREA_OF = {
+  business: (p) => `t.business_id = ANY(${p}::int[])`,
+  department: (p) => `t.business_id IS NOT NULL AND hierarchy_task_department(t.id) = ANY(${p}::int[])`,
+  goal: (p) => under(`SELECT todo_id AS id FROM goal_tasks WHERE goal_id = ANY(${p}::int[])`),
+  board: (p) => under(`SELECT id FROM todos WHERE board_id = ANY(${p}::int[])`),
+  category: (p) => under(`SELECT id FROM todos WHERE id = ANY(${p}::int[])`),
+};
+
 // GET /api/voice/internal/places — the names a question can be about ("what is pending in Hospital?"): companies,
 // departments, active goals, the boards the person can open and work categories (open top-level company tasks with
 // steps, e.g. "HVAC"). Only names; the tasks themselves are always read through the app's own visibility rules.
@@ -376,7 +407,7 @@ router.get('/internal/places', authenticate, async (req, res, next) => {
           WHERE t.parent_id IS NULL AND NOT t.is_done AND t.business_id IS NOT NULL
             AND EXISTS (SELECT 1 FROM todos c WHERE c.parent_id = t.id)
             AND hierarchy_can_see($1, t.business_id, t.site_id, t.project_id)
-          ORDER BY t.updated_at DESC LIMIT 400`, [actor.id]
+          ORDER BY t.updated_at DESC`, [actor.id]
       ),
       boardsFor(actor).catch(() => []),
     ]);
@@ -405,11 +436,11 @@ const ROOTS = {
 router.get('/internal/scope-roots', authenticate, async (req, res, next) => {
   try {
     const where = ROOTS[String(req.query.kind || '')];
-    const ids = String(req.query.ids || '').split(',').map((v) => parseInt(v, 10)).filter((v) => v > 0).slice(0, 20);
+    const ids = String(req.query.ids || '').split(',').map((v) => parseInt(v, 10)).filter((v) => v > 0);
     if (!where || !ids.length) return res.json({ roots: [] });
     const { rows } = await db.query(
       `SELECT t.id FROM todos t WHERE ${where} AND NOT t.is_done
-        ORDER BY t.priority NULLS LAST, COALESCE(t.due_date, t.deadline_date) NULLS LAST, t.id LIMIT 300`, [ids]
+        ORDER BY t.priority NULLS LAST, COALESCE(t.due_date, t.deadline_date) NULLS LAST, t.id`, [ids]
     );
     res.json({ roots: rows.map((r) => r.id) });
   } catch (err) {
@@ -422,9 +453,9 @@ router.get('/internal/scope-roots', authenticate, async (req, res, next) => {
 router.get('/internal/task-rows', authenticate, async (req, res, next) => {
   try {
     const actor = await loadActor(req.user.id);
-    const ids = String(req.query.ids || '').split(',').map((v) => parseInt(v, 10)).filter((v) => v > 0).slice(0, 300);
+    const ids = String(req.query.ids || '').split(',').map((v) => parseInt(v, 10)).filter((v) => v > 0);
     if (!ids.length) return res.json({ tasks: [] });
-    const rows = await listTodos(actor.id, { actor, watching: 'any', where: 't.id = ANY($5::int[])', params: [ids], tail: 'LIMIT 300' });
+    const rows = await listTodos(actor.id, { actor, watching: 'any', where: 't.id = ANY($5::int[])', params: [ids] });
     const parentIds = [...new Set(rows.map((t) => t.parent_id).filter(Boolean))];
     const parents = parentIds.length ? new Map((await db.query('SELECT id, title FROM todos WHERE id = ANY($1::int[])', [parentIds])).rows.map((r) => [r.id, r.title])) : new Map();
     res.json({ tasks: rows.map((t) => ({ ...t, parent_title: t.parent_id ? parents.get(t.parent_id) || null : null })) });

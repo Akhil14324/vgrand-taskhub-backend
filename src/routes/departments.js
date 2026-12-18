@@ -8,6 +8,7 @@ const departments = require('../services/departments');
 const { departmentPlan } = require('../services/departmentPlan');
 const rules = require('../utils/classify');
 const board = require('../utils/departmentBoard');
+const { departmentWork, reconciliation, canStoreChoices } = require('../services/departmentWork');
 
 /**
  * /api/departments: Business & department classification (migration 079). The rules are in services/departments.js.
@@ -171,6 +172,39 @@ router.get('/tasks', route(async (req, res) => {
   const { filters, error } = board.readFilters(req.query);
   if (error) return res.status(400).json({ error });
   res.json(await departments.overview(req.actor, filters));
+}));
+
+// Every task and step of one department, by work category (services/departmentWork.js). department_id "none" =
+// the company's tasks that have no department yet.
+router.get('/work', route(async (req, res) => {
+  const businessId = int(req.query.business_id);
+  const departmentId = req.query.department_id === 'none' ? null : int(req.query.department_id);
+  if (!businessId || (!departmentId && req.query.department_id !== 'none')) return res.status(400).json({ error: 'Pick a department' });
+  res.json(await departmentWork(req.actor, { businessId, departmentId }));
+}));
+
+router.get('/reconciliation', route(async (req, res) => {
+  if (!departments.isAdmin(req.actor)) return res.status(403).json({ error: 'Only an administrator can see the reconciliation report' });
+  res.json(await reconciliation(req.actor));
+}));
+
+// A manager puts a task in a work category; an empty category goes back to the worked-out one.
+router.put('/tasks/:todoId(\\d+)/category', route(async (req, res) => {
+  const id = int(req.params.todoId);
+  const found = await departments.classificationOf(req.actor, id);
+  if (!found) return res.status(404).json({ error: 'To-do not found' });
+  if (!found.can_classify && !departments.mayManage(req.actor, found.business_id)) return res.status(403).json({ error: 'You cannot move this task' });
+  if (!(await canStoreChoices())) return res.status(409).json({ error: 'Saving a category is not switched on yet' });
+  const category = sanitizeText(req.body.category, 80);
+  if (category) {
+    await db.query(
+      `INSERT INTO task_work_categories (todo_id, category, set_by) VALUES ($1, $2, $3)
+       ON CONFLICT (todo_id) DO UPDATE SET category = $2, set_by = $3, set_at = NOW()`, [id, category, req.actor.id]
+    );
+  } else {
+    await db.query('DELETE FROM task_work_categories WHERE todo_id = $1', [id]);
+  }
+  res.json({ todo_id: id, category: category || null });
 }));
 
 router.get('/steps', route(async (req, res) => {

@@ -33,7 +33,7 @@ const READ_TOOLS = [
   }),
   fn('find_tasks', 'Find tasks the person can see.', {
     words: { type: 'string', description: 'words in the title or notes (in the language titles are written in)' },
-    which: { type: 'string', enum: ['open', 'assigned_to_me', 'high_priority', 'overdue', 'today', 'tomorrow', 'this_week', 'blocked', 'in_review', 'done_recently', 'given_by_me'], description: 'Pick exactly what was asked, so only those tasks are shown: open = pending / not finished work; assigned_to_me = tasks someone else assigned to the person ("my assigned tasks", "tasks given to me"); given_by_me = tasks the person assigned to others ("tasks I assigned/gave"); today = due today ("today\'s tasks"); overdue = late; high_priority = urgent or important.' },
+    which: { type: 'string', enum: ['open', 'assigned_to_me', 'high_priority', 'overdue', 'today', 'tomorrow', 'this_week', 'blocked', 'in_review', 'done_recently', 'done_yesterday', 'given_by_me'], description: 'done_yesterday = what was completed yesterday. With `area`, open = EVERY unfinished task of that department, company, goal or work category ("what is pending in Hospital / Electrical"). Pick exactly what was asked, so only those tasks are shown: open = pending / not finished work; assigned_to_me = tasks someone else assigned to the person ("my assigned tasks", "tasks given to me"); given_by_me = tasks the person assigned to others ("tasks I assigned/gave"); today = due today ("today\'s tasks"); overdue = late; high_priority = urgent or important.' },
     person: { type: 'string', description: 'name of the person the task is with (default: the speaker for most lists)' },
     all: { type: 'boolean', description: 'only when the person asked for all / every task: pending work is otherwise shown as the top 3' },
     ...AREA,
@@ -147,6 +147,8 @@ function card(t, extra = {}) {
     given_by: t.assigned_by_name || t.created_by_name || t.given_by || null,
     company: t.business_name || null,
     department: t.department || null,
+    category: t.category || undefined,
+    next_action: (!done && (t.workflow?.next_action || t.plan?.actions?.[0]?.text)) || undefined,
     waits_for: !done && t.info_waits?.length ? t.info_waits.slice(0, 2) : undefined,
     holds_up: !done && t.info_holds ? t.info_holds : undefined,
     overdue: !done && !!due && due < today,
@@ -202,7 +204,7 @@ function show(ctx, kind, title, items, extra = {}) {
   // ...and when a kind of list was asked for in words ("my pending tasks"), looking up one task to answer a second
   // question in the same sentence ("and what comes after X?") keeps that list on the screen, explained card by card.
   if (kind === 'task' && ctx.listKind && ctx.show && LIST_KINDS.has(ctx.show.kind) && ctx.show.items?.length) return;
-  ctx.show = { kind, title, items: items.slice(0, 12), ...extra };
+  ctx.show = { kind, title, items: kind === 'tasks' ? items : items.slice(0, 12), ...extra };
   // The top three (activeWork) is kept up to date after a change; any other list on the screen is not.
   if (LIST_KINDS.has(kind) && ctx.focus) ctx.focus.active = !!extra.active;
 }
@@ -217,11 +219,14 @@ async function apiData(ctx, method, path, body) {
 async function withInfo(ctx, list) {
   if (!list.length) return list;
   try {
-    const out = await ctx.call('GET', `/voice/internal/task-info?ids=${list.map((t) => t.id).join(',')}`);
-    const info = new Map(((out.status < 400 && out.data?.tasks) || []).map((x) => [x.id, x]));
+    const info = new Map();
+    for (let i = 0; i < list.length; i += 40) {
+      const out = await ctx.call('GET', `/voice/internal/task-info?ids=${list.slice(i, i + 40).map((t) => t.id).join(',')}`);
+      ((out.status < 400 && out.data?.tasks) || []).forEach((x) => info.set(x.id, x));
+    }
     return list.map((t) => {
       const x = info.get(t.id);
-      return x ? { ...t, department: x.department, info_waits: x.waits_for, info_holds: x.holds_up, info_after: x.comes_after || [] } : t;
+      return x ? { ...t, department: x.department, category: x.category, info_waits: x.waits_for, info_holds: x.holds_up, info_after: x.comes_after || [] } : t;
     });
   } catch (_) {
     return list;
@@ -633,26 +638,32 @@ async function findTasks(ctx, a) {
   const q = new URLSearchParams();
   if (a.words) q.set('words', s(a.words, 120));
   q.set('which', a.which || 'open');
+  const place = a.place && PLACES.has(a.place.kind) ? a.place : null;
+  if (place) { q.set('kind', place.kind); q.set('ids', (place.ids || []).join(',')); }
   if (person) q.set('person', String(person.id));
   const data = await apiData(ctx, 'GET', `/voice/internal/tasks?${q}`);
   // Priority order, and work that still waits for other work after the work that can be done now.
   const which = a.which || 'open';
   // Work already sent for review is not work to do: for a "what is pending" list it is shown apart, after the rest.
-  const all = (data.tasks || []).slice(0, 10);
+  const all = data.tasks || [];
   const apart = REVIEW_APART.has(which) ? all.filter((t) => t.status === 'in_review') : [];
   const list = all.filter((t) => !apart.includes(t)).sort((x, y) => Number(!!x.waits_for?.length) - Number(!!y.waits_for?.length));
   remember(ctx, list);
   const shown = await withInfo(ctx, list);
-  const titles = { open: 'Pending tasks', assigned_to_me: 'Assigned to you', high_priority: 'High-priority tasks', overdue: 'Overdue tasks', today: 'Due today', tomorrow: 'Due tomorrow', this_week: 'Due this week', blocked: 'Stuck tasks', in_review: 'Waiting for review', done_recently: 'Finished lately', given_by_me: 'Tasks you assigned' };
-  show(ctx, 'tasks', `${titles[which] || 'Tasks'}${person && person.id !== ctx.actor.id ? ` · ${person.name}` : ''}`, shown.map((t, i) => card(t, { ref: i + 1 })),
+  // A place's tasks are shown under their work categories (the order inside each stays).
+  if (place) shown.sort((x, y) => String(x.category || '~').localeCompare(String(y.category || '~')));
+  const titles = { done_yesterday: 'Completed yesterday', open: 'Pending tasks', assigned_to_me: 'Assigned to you', high_priority: 'High-priority tasks', overdue: 'Overdue tasks', today: 'Due today', tomorrow: 'Due tomorrow', this_week: 'Due this week', blocked: 'Stuck tasks', in_review: 'Waiting for review', done_recently: 'Finished lately', given_by_me: 'Tasks you assigned' };
+  show(ctx, 'tasks', `${titles[which] || 'Tasks'}${person && person.id !== ctx.actor.id ? ` · ${person.name}` : ''}${place ? ` · ${place.label}` : ''}`, shown.map((t, i) => card(t, { ref: i + 1 })),
     // `list` / `list_person` let the app write the heading in the screen's language (the title is the English one).
-    { list: which, list_person: person && person.id !== ctx.actor.id ? person.name : undefined, ...(apart.length ? { in_review: apart.map((t) => card(t)) } : {}) });
+    { list: place ? undefined : which, grouped: !!place || undefined, total: shown.length, list_person: person && person.id !== ctx.actor.id ? person.name : undefined, ...(apart.length ? { in_review: apart.map((t) => card(t)) } : {}) });
   walk(ctx, 'tasks', shown.map((t) => walkFacts(t)));
   // Spoken over by the walk-through: the AI gives only an overview (see the prompt), never the list itself.
   const reviewNote = apart.length ? ` The screen shows ${apart.length === 1 ? `"${apart[0].title}"` : `${apart.length} tasks`} apart, already sent for review.` : '';
   return {
     count: list.length,
-    tasks: shown.map((t, i) => ({
+    // The AI hears the first few; the screen has them all.
+    tasks: shown.slice(0, 15).map((t, i) => ({
+      category: t.category || undefined,
       ...slim(t, i + 1), given_by: t.given_by || undefined, waits_for: t.waits_for?.length ? t.waits_for : undefined,
       later_work_waiting_on_this: t.info_after?.length ? t.info_after : undefined,
     })),
@@ -798,6 +809,15 @@ async function runRead(ctx, name, args) {
   // "What work do I have", "my pending tasks", "what is pending in Hospital": the top three to do now (in that place),
   // unless all of them were asked for.
   const all = ctx.wantsAll || args?.all === true;
+  // "What is pending in Hospital / Electrical?": every unfinished task there, by work category.
+  if (ctx.listKind === 'open' && listTool && !args?.words && !args?.person) {
+    const { scope } = await decideScope(ctx, args || {});
+    if (scope && PLACES.has(scope.kind)) return findTasks(ctx, { which: 'open', place: scope });
+  }
+  if (name === 'find_tasks' && args?.area && !args?.words) {
+    const { scope } = await decideScope(ctx, args);
+    if (scope && PLACES.has(scope.kind) && ctx.listKind !== 'first') return findTasks(ctx, { ...args, which: ctx.listKind || args.which || 'open', place: scope });
+  }
   const general = name === 'my_day' && (!ctx.listKind || ctx.listKind === 'open');
   const pending = listTool && ctx.listKind === 'open' && !args?.words && !args?.person;
   const pendingAsked = name === 'find_tasks' && !ctx.listKind && (args?.which || 'open') === 'open' && !args?.words && !args?.person;

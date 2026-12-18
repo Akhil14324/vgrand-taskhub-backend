@@ -15,7 +15,7 @@ const { extrasFor, parentsAndNames, group, monitoredSet, mayReorder } = require(
  * each task waits, and what is done; every item gets `slot` (1 to 3, or null) and `queue` (why it waits).
  * `seeAll` is for the server's own refresh (services/focusSlots.js), which must see every task of the department.
  */
-const ROOT_LIMIT = 300;
+const ROOT_LIMIT = 100000; // a safety stop only: every task of the department is ordered
 
 async function departmentPlan(actor, rootIds, { seeAll = false } = {}) {
   const ids = [...new Set(rootIds)].filter((n) => n > 0).slice(0, ROOT_LIMIT);
@@ -33,7 +33,7 @@ async function departmentPlan(actor, rootIds, { seeAll = false } = {}) {
         SELECT c.id, tree.depth + 1 FROM todos c JOIN tree ON c.parent_id = tree.id WHERE tree.depth < 8
       ) SELECT id FROM tree))`,
     params: [ids],
-    tail: 'ORDER BY t.id LIMIT 3000',
+    tail: 'ORDER BY t.id',
   });
 
   // Planned: open work that is not in review and is not done through open steps of its own.

@@ -18,7 +18,7 @@ const { todayInAppZone } = require('../utils/recurrence');
  *   - a department's manager may move that department's tasks, and take unplaced tasks of the business into it
  */
 
-const TASK_LIMIT = 3000;
+const TASK_LIMIT = 100000; // a safety stop only; every task is returned
 const AI_BATCH = 20;
 const ANALYZE_LIMIT = 100;
 
@@ -116,6 +116,7 @@ const workflowFields = (t) => ({
 const visibleTasks = (actor, { where = 'TRUE', params = [] } = {}) => listTodos(actor.id, {
   actor,
   watching: 'any',
+  dumped: 'any',
   where: `t.parent_id IS NULL AND t.review_state <> 'rejected' AND (${where})`,
   params,
   tail: `ORDER BY t.is_done, t.due_date ASC NULLS LAST, t.priority, t.id DESC LIMIT ${TASK_LIMIT + 1}`,
@@ -169,14 +170,14 @@ function shapeTask(actor, todo, row, departments, managed, myDepartmentBusinesse
  * The tasks the person may see, shaped for the department board and filtered by `filters` (see utils/departmentBoard).
  * `counts` are for the department navigation: they follow every filter except the department itself.
  */
-const STEP_LIMIT = 3000;
+const STEP_LIMIT = 100000;
 
 /**
  * Every step (sub-task at any depth) under the given top-level tasks that the viewer may see, for the department
  * tree and timeline. Flat, each with its parent_id; the client builds the tree.
  */
 async function stepsUnder(actor, rootIds) {
-  const ids = [...new Set(rootIds)].slice(0, 300);
+  const ids = [...new Set(rootIds)]; // every task asked for, never a first few
   if (!ids.length) return { steps: [], truncated: false };
   const rows = await listTodos(actor.id, {
     actor,
