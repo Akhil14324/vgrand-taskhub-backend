@@ -38,22 +38,22 @@ const READ_TOOLS = [
 ];
 
 const WRITE_TOOLS = [
-  fn('create_task', 'Make a new task, for the speaker or for someone else. Before calling it you need the task name and the due date; if the person did not say when it is due or how urgent it is, ask both in one short question first (they may say there is no date: then pass no_date true). Never ask who it is for: it is for the speaker unless they named someone else.', {
+  fn('create_task', 'Make a new task, for the speaker or for someone else. Before calling it you need the task name and the due date; if the person did not say when it is due or how urgent it is, ask both in one short question first (they may say there is no date: then pass no_date true). Never ask who it is for: it is for the speaker unless they named someone else. A day is enough for the due date: never ask for a time of day (pass due_time only when they said one).', {
     title: { type: 'string', description: 'short title in plain English (translate what the person said; titles in TaskHub are English so everyone can read them), unless they ask to keep their own words' },
     details: { type: 'string' }, person: { type: 'string', description: 'who it is for (name); empty = the speaker' },
     company: { type: 'string', description: 'the company (business) it is work for, when it is company work; empty = a personal to-do' },
     due_date: DATE('due date'), due_time: TIME('due time'), no_date: { type: 'boolean', description: 'the person said it has no due date' },
-    priority: { type: 'integer', description: '1 urgent, 2 high, 3 normal, 4 low' },
+    priority: { type: 'string', enum: ['urgent', 'high', 'normal', 'low'], description: 'the word the person used: urgent / critical, high / important, normal / medium, low' },
     reminder_date: DATE('remind on'), reminder_time: TIME('remind at'),
     even_if_similar: { type: 'boolean', description: 'only after the person confirmed it is new work although a similar open task exists' },
   }, ['title']),
-  fn('edit_task', 'Change a task\'s title, description or priority.', { ...TASK, title: { type: 'string' }, details: { type: 'string', description: 'the new full description' }, add_to_details: { type: 'string', description: 'words to add at the end of the description, keeping what is there' }, priority: { type: 'integer', description: '1 urgent, 2 high, 3 normal, 4 low' } }),
+  fn('edit_task', 'Change a task\'s title, description or priority.', { ...TASK, title: { type: 'string' }, details: { type: 'string', description: 'the new full description' }, add_to_details: { type: 'string', description: 'words to add at the end of the description, keeping what is there' }, priority: { type: 'string', enum: ['urgent', 'high', 'normal', 'low'], description: 'the word the person used: urgent / critical, high / important, normal / medium, low' } }),
   fn('assign_task', 'Give a task to someone.', { ...TASK, person: { type: 'string' } }, ['person']),
   fn('change_status', 'Set a task as not started, working on it, or on hold.', { ...TASK, status: { type: 'string', enum: ['not_started', 'in_progress', 'on_hold'] }, note: { type: 'string' } }, ['status']),
   fn('post_progress', 'Post a progress update on a task (what was done, optional percent).', { ...TASK, note: { type: 'string' }, percent: { type: 'integer' } }, ['note']),
   fn('complete_task', 'The person finished a task ("I completed it", "done"). Their own task with no review is marked done; a task that needs review is sent to its reviewer instead (they are told), exactly like the app does.', { ...TASK, note: { type: 'string', description: 'what they did, for the reviewer' } }),
   fn('change_deadline', 'Move a task\'s date. When the person may not change it, this sends a request to whoever gave the task.', { ...TASK, due_date: DATE('new date'), due_time: TIME('new time'), reason: { type: 'string' } }, ['due_date']),
-  fn('set_reminder', 'Remind the person at a time: about a task, or a new reminder by itself.', {
+  fn('set_reminder', 'Remind the person at a time: about a task, or a new reminder by itself. Only when they ask to be reminded (remind me, reminder, alarm, గుర్తు చేయి, याद दिलाना). "Add a task to ... tomorrow" is a new task (create_task), never a reminder.', {
     ...TASK, about: { type: 'string', description: 'what to remind about, when it is not an existing task' },
     date: DATE('day'), time: TIME('time'), repeat: { type: 'string', enum: ['daily', 'weekly', 'monthly'] },
   }, ['date', 'time']),
@@ -112,6 +112,14 @@ function slim(t, ref) {
 }
 
 const PRIORITY_NAMES = { 1: 'urgent', 2: 'high', 3: 'normal', 4: 'low' };
+// The AI names a priority in words (a number was once sent as 1 for "high", which is urgent here). A number is still
+// read the app's way: 1 urgent, 2 high, 3 normal, 4 low.
+const PRIORITY_WORDS = { urgent: 1, critical: 1, high: 2, important: 2, normal: 3, medium: 3, low: 4 };
+function priorityOf(v) {
+  if (v === undefined || v === null || v === '') return undefined;
+  const n = PRIORITY_WORDS[String(v).trim().toLowerCase()] || Number(v);
+  return [1, 2, 3, 4].includes(n) ? n : undefined;
+}
 
 /** A task as the voice screen shows it (name, priority, deadline, status, who has it), with what to highlight. */
 function card(t, extra = {}) {
@@ -166,11 +174,17 @@ function walkFacts(t, extra = {}) {
 
 /** The list the app walks through aloud, task by task, after this answer (cards in the same order). */
 function walk(ctx, kind, tasks, today) {
-  ctx.walk = tasks.length ? { kind, today: today || todayInAppZone(), tasks: tasks.slice(0, 12) } : null;
+  // The person's own to-do was not "given" by anyone: say nothing about who gave it.
+  const me = ctx.actor && ctx.actor.name;
+  const own = (t) => (me && t.given_by === me ? { ...t, given_by: undefined } : t);
+  ctx.walk = tasks.length ? { kind, today: today || todayInAppZone(), tasks: tasks.slice(0, 12).map(own) } : null;
 }
 
 /** What the screen should show with this answer (the last thing looked up or changed). */
 function show(ctx, kind, title, items, extra = {}) {
+  // Two questions in one breath ("my pending tasks? and what after the cement work?"): a second lookup that finds
+  // nothing does not wipe the cards the first one put on the screen.
+  if (!items.length && !extra.in_review?.length && ctx.show && ctx.show.items?.length) return;
   ctx.show = { kind, title, items: items.slice(0, 12), ...extra };
 }
 
@@ -238,7 +252,11 @@ async function checkSpokenFit(ctx, t) {
   const said = [...new Set(spokenWords(ctx.heard))].filter((w) => title.includes(w));
   if (!said.length) return t;
   const data = await apiData(ctx, 'GET', `/voice/internal/tasks?words=${encodeURIComponent(said.join(' '))}&which=mine_first`);
-  const alike = (data.tasks || []).filter((x) => !x.is_done && said.every((w) => String(x.title || '').toLowerCase().includes(w)));
+  let alike = (data.tasks || []).filter((x) => !x.is_done && said.every((w) => String(x.title || '').toLowerCase().includes(w)));
+  // "I finished the cement quotation" is about the person's own work: when the task meant is theirs and the only one of
+  // theirs that fits, a colleague's task with the same words (which they may be able to see) is not a second choice.
+  const chosen = alike.find((x) => x.id === t.id);
+  if (chosen && chosen.mine && alike.filter((x) => x.mine).length === 1) alike = [chosen];
   if (alike.length > 1 && alike.some((x) => x.id === t.id)) {
     const choices = alike.slice(0, 5).map((x, i) => ({ ...slim(x, i + 1), task_id: x.id }));
     remember(ctx, choices);
@@ -276,7 +294,10 @@ async function findTask(ctx, a) {
   }
   if (!ref) throw new VoiceError('Which task? Ask the person to say its name.', { code: 'which_task' });
 
-  const words = ref.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter((w) => w.length > 1).slice(0, 8);
+  // A bare number that is no place in the last list is an id the AI put in the wrong field: look the task up by
+  // the words the person said instead of searching titles for the number.
+  const heardWords = /^\d+$/.test(ref) ? spokenWords(ctx.heard) : [];
+  const words = (heardWords.length ? heardWords : ref.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter((w) => w.length > 1)).slice(0, 8);
   const data = await apiData(ctx, 'GET', `/voice/internal/tasks?words=${encodeURIComponent(words.join(' '))}&which=mine_first`);
   const scored = (data.tasks || []).map((t) => {
     const title = String(t.title || '').toLowerCase();
@@ -391,6 +412,9 @@ async function myDay(ctx, opts = {}) {
   };
 }
 
+// Lists of work still to do, where work already sent for review is shown apart.
+const REVIEW_APART = new Set(['open', 'assigned_to_me', 'today', 'overdue', 'high_priority', 'this_week', 'tomorrow']);
+
 async function findTasks(ctx, a) {
   let person = null;
   if (a.person) person = await resolvePerson(ctx, a.person);
@@ -400,18 +424,27 @@ async function findTasks(ctx, a) {
   if (person) q.set('person', String(person.id));
   const data = await apiData(ctx, 'GET', `/voice/internal/tasks?${q}`);
   // Priority order, and work that still waits for other work after the work that can be done now.
-  const list = (data.tasks || []).slice(0, 10).sort((x, y) => Number(!!x.waits_for?.length) - Number(!!y.waits_for?.length));
+  const which = a.which || 'open';
+  // Work already sent for review is not work to do: for a "what is pending" list it is shown apart, after the rest.
+  const all = (data.tasks || []).slice(0, 10);
+  const apart = REVIEW_APART.has(which) ? all.filter((t) => t.status === 'in_review') : [];
+  const list = all.filter((t) => !apart.includes(t)).sort((x, y) => Number(!!x.waits_for?.length) - Number(!!y.waits_for?.length));
   remember(ctx, list);
   const shown = await withInfo(ctx, list);
   const titles = { open: 'Pending tasks', assigned_to_me: 'Assigned to you', high_priority: 'High-priority tasks', overdue: 'Overdue tasks', today: 'Due today', tomorrow: 'Due tomorrow', this_week: 'Due this week', blocked: 'Stuck tasks', in_review: 'Waiting for review', done_recently: 'Finished lately', given_by_me: 'Tasks you assigned' };
-  show(ctx, 'tasks', `${titles[a.which || 'open'] || 'Tasks'}${person && person.id !== ctx.actor.id ? ` · ${person.name}` : ''}`, shown.map((t, i) => card(t, { ref: i + 1 })));
+  show(ctx, 'tasks', `${titles[which] || 'Tasks'}${person && person.id !== ctx.actor.id ? ` · ${person.name}` : ''}`, shown.map((t, i) => card(t, { ref: i + 1 })),
+    apart.length ? { in_review: apart.map((t) => card(t)) } : {});
   walk(ctx, 'tasks', list.map((t) => walkFacts(t)));
   // Spoken over by the walk-through: the AI gives only an overview (see the prompt), never the list itself.
+  const reviewNote = apart.length ? ` Then say in a few words that ${apart.length === 1 ? `"${apart[0].title}" is` : `${apart.length} tasks are`} already sent for review and waiting for the reviewer (shown apart below).` : '';
   return {
-    count: data.total ?? list.length,
+    count: list.length,
     tasks: list.map((t, i) => ({ ...slim(t, i + 1), given_by: t.given_by || undefined, waits_for: t.waits_for?.length ? t.waits_for : undefined })),
+    waiting_for_review: apart.length ? apart.map((t) => ({ title: t.title, given_by: t.given_by || undefined })) : undefined,
     person: person ? person.name : undefined,
-    screen: list.length ? 'The app now explains each of these tasks aloud, one by one. Say only one short overview sentence (how many, and which is first); do not describe the tasks and do not ask a question.' : undefined,
+    screen: list.length
+      ? `The app now explains each of these tasks aloud, one by one, in this order. Say only one short overview sentence: how many tasks there are to do, and that the first one is "${list[0].title}" (the top card); do not describe the tasks and do not ask a question.${reviewNote}`
+      : apart.length ? `Nothing is left to do.${reviewNote}` : undefined,
   };
 }
 
@@ -573,13 +606,13 @@ async function prepare(ctx, name, a) {
         title, notes: s(a.details, 2000) || undefined, person_id: forOther ? person.id : undefined,
         business_id: company ? company.id : undefined, company: company ? company.name : undefined,
         due_date: isDate(a.due_date) ? a.due_date : undefined, due_time: isDate(a.due_date) && isTime(a.due_time) ? a.due_time : undefined,
-        priority: [1, 2, 3, 4].includes(Number(a.priority)) ? Number(a.priority) : undefined,
+        priority: priorityOf(a.priority),
         remind_date: isDate(a.reminder_date) && isTime(a.reminder_time) ? a.reminder_date : undefined,
         remind_time: isDate(a.reminder_date) && isTime(a.reminder_time) ? a.reminder_time : undefined,
       };
       return {
         args: out,
-        summary: `Create a new ${company ? `${company.name} ` : ''}task "${title}"${forOther ? ` for ${person.name}` : ' for you'}${out.due_date ? `, due ${out.due_date}${out.due_time ? ` at ${out.due_time}` : ''}` : ', with no date'}${out.priority ? `, priority ${out.priority}` : ''}${out.remind_date ? `, reminder ${out.remind_date} ${out.remind_time}` : ''}`,
+        summary: `Create a new ${company ? `${company.name} ` : ''}task "${title}"${forOther ? ` for ${person.name}` : ' for you'}${out.due_date ? `, due ${out.due_date}${out.due_time ? ` at ${out.due_time}` : ''}` : ', with no date'}${out.priority ? `, ${PRIORITY_NAMES[out.priority]} priority` : ''}${out.remind_date ? `, reminder ${out.remind_date} ${out.remind_time}` : ''}`,
       };
     }
     case 'edit_task': {
@@ -590,7 +623,7 @@ async function prepare(ctx, name, a) {
       const out = {
         title: s(a.title, 300) || undefined,
         notes: add ? `${s(t.notes, 6000)}${t.notes ? '\n' : ''}${add}` : a.details !== undefined && a.details !== null ? s(a.details, 4000) : undefined,
-        priority: [1, 2, 3, 4].includes(Number(a.priority)) ? Number(a.priority) : undefined,
+        priority: priorityOf(a.priority),
       };
       if (!out.title && out.notes === undefined && !out.priority) throw new VoiceError('What should change? Ask.', { code: 'missing' });
       if (out.priority && out.priority === t.priority) throw new VoiceError(`${label(t)} is already ${PRIORITY_NAMES[t.priority]} priority.`, { code: 'noop' });

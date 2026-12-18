@@ -234,9 +234,14 @@ const FIRST = /\b(what|which)\b.*\b(first|start with|begin with)\b|\bwhere (do|s
 // Asking to make or change something ("add a task for tomorrow"): an action, not a list to show.
 const ACTION = /\b(add|create|make|new|assign|move|postpone|reschedule|remind|complete|finish|mark)\b|కొత్త|జోడించు|జోడించండి|సృష్టించు|చేర్చు|మార్చు|నయా|नया|नई|जोड़|बनाओ|बनाइए|बनाना|बदलो|याद दिला|புதிய|சேர்|ಹೊಸ|ಸೇರಿಸ/i;
 
+// A question about the order ("which task should I complete first?") is not a request to complete one.
+const ORDER_QUESTION = /^\s*(what|which)\b[^.!]*\b(should|shall|do|can|must)\s+i\s+(complete|finish|do|start|take up)\b[^.!]*\bfirst\b/i;
+
 function listKind(text) {
   const t = String(text || '');
-  if (!t || mentionsThisTask(t) || ACTION.test(t)) return null;
+  if (!t || mentionsThisTask(t)) return null;
+  if (ORDER_QUESTION.test(t) && t.split(/\s+/).length <= 12) return 'first';
+  if (ACTION.test(t)) return null;
   if (FIRST.test(t) && t.split(/\s+/).length <= 12) return 'first';
   if (!t || !TASK_WORD.test(t)) return null;
   for (const [kind, re] of KINDS) if (re.test(t)) return kind;

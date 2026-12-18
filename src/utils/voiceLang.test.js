@@ -92,6 +92,10 @@ test('listKind: the kind of task list asked for, in any language; nothing for a 
 test('listKind: "what should I do first" in any language', () => {
   for (const q of ['What should I do first?', 'Which task should I start with?', 'మొదట ఏ పని చేయాలి?', 'सबसे पहले क्या करूँ?']) assert.equal(listKind(q), 'first', q);
   assert.equal(listKind('Show my pending tasks'), 'open');
+  assert.equal(listKind('Which task should I complete first?'), 'first');
+  assert.equal(listKind('What should I finish first today?'), 'first');
+  assert.equal(listKind('Complete the first task'), null);
+  assert.equal(listKind('Mark the first task as done'), null);
 });
 
 test('"this task" points at one task, never a list', () => {

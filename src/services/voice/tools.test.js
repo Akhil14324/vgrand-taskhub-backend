@@ -164,3 +164,58 @@ test('walk-through facts say what a task really waits for, and nothing when it w
   const fromPlan = tools.walkFacts({ id: 36, title: 'Pour concrete', depends_on: [{ title: 'Cement quotation', is_done: false }, { title: 'Done one', is_done: true }], dep_state: 'blocked' });
   assert.deepEqual(fromPlan.waits_for, ['Cement quotation']);
 });
+
+test('a colleague\'s task with the same words does not make the person\'s own task ambiguous', async () => {
+  const app = fakeApp({ tasks: [task(50, 'Collect cement quotation', { mine: true }), task(33, 'Collect cement quotation from Sri Balaji Traders', { mine: false })] });
+  const ctx = { ...ctxOf(app), heard: 'I have completed the cement quotation task', strictIds: true };
+  const out = await tools.prepare(ctx, 'complete_task', { task: 'Collect cement quotation' });
+  assert.equal(out.todo_id, 50);
+  // Two of the person's own tasks with those words: still asks which one.
+  const two = fakeApp({ tasks: [task(50, 'Collect cement quotation', { mine: true }), task(60, 'Send cement quotation to Ashok', { mine: true })] });
+  await assert.rejects(tools.prepare({ ...ctxOf(two), heard: 'the cement quotation is done', strictIds: true }, 'complete_task', { task: 'Collect cement quotation' }), (err) => err.code === 'several');
+  assert.equal(app.writes.length + two.writes.length, 0);
+});
+
+test('an id the AI put in the task name is looked up by the words the person said', async () => {
+  const app = fakeApp({ tasks: [task(50, 'Collect cement quotation', { mine: true }), task(53, 'Contact electrical vendor', { mine: true })] });
+  const out = await tools.prepare({ ...ctxOf(app), heard: 'I have completed the cement quotation task.', strictIds: true }, 'complete_task', { task: '50' });
+  assert.equal(out.todo_id, 50);
+  assert.equal(app.writes.length, 0);
+});
+
+test('a priority named in words is the app\'s own number, and is read back by name', async () => {
+  const app = fakeApp({ tasks: [task(5, 'Site cleaning', { priority: 3 })] });
+  const high = await tools.prepare(ctxOf(app), 'edit_task', { task_id: 5, priority: 'high' });
+  assert.equal(high.args.priority, 2);
+  assert.match(high.summary, /from normal to high/);
+  assert.equal((await tools.prepare(ctxOf(app), 'edit_task', { task_id: 5, priority: 'Urgent' })).args.priority, 1);
+  await assert.rejects(tools.prepare(ctxOf(app), 'edit_task', { task_id: 5, priority: 'whenever' }), (e) => e.code === 'missing');
+  assert.equal(app.writes.length, 0);
+});
+
+test('a pending list shows work already sent for review apart, and the overview names the top card', async () => {
+  const app = fakeApp({ tasks: [
+    task(57, 'Contact plumbing vendor', { mine: true, priority: 2 }),
+    task(53, 'Contact electrical vendor', { mine: true, priority: 2, status: 'in_review' }),
+    task(51, 'Submit labour attendance', { mine: true, priority: 3 }),
+  ] });
+  const base = app.call;
+  const ctx = { ...ctxOf(app), call: async (m, p, b) => (p.startsWith('/voice/internal/tasks') ? { status: 200, data: { tasks: (await base('GET', '/voice/internal/tasks?words=contact submit')).data.tasks } } : p.startsWith('/voice/internal/task-info') ? { status: 200, data: { tasks: [] } } : base(m, p, b)) };
+  const out = await tools.runRead(ctx, 'find_tasks', { which: 'open' });
+  assert.deepEqual(out.tasks.map((t) => t.title), ['Contact plumbing vendor', 'Submit labour attendance']);
+  assert.deepEqual(out.waiting_for_review.map((t) => t.title), ['Contact electrical vendor']);
+  assert.match(out.screen, /first one is "Contact plumbing vendor"/);
+  assert.deepEqual(ctx.show.items.map((t) => t.id), [57, 51]);
+  assert.deepEqual(ctx.show.in_review.map((t) => t.id), [53]);
+  assert.deepEqual(ctx.walk.tasks.map((t) => t.id), [57, 51]);
+});
+
+test('a second lookup in the same answer that finds nothing keeps the cards already shown', async () => {
+  const app = fakeApp({ tasks: [task(57, 'Contact plumbing vendor', { mine: true })] });
+  const base = app.call;
+  const ctx = { ...ctxOf(app), call: async (m, p, b) => (p.startsWith('/voice/internal/task-info') ? { status: 200, data: { tasks: [] } } : base(m, p, b)) };
+  await tools.runRead(ctx, 'find_tasks', { which: 'open', words: 'plumbing' });
+  assert.deepEqual(ctx.show.items.map((t) => t.id), [57]);
+  await tools.runRead(ctx, 'find_tasks', { which: 'open', words: 'cement' });
+  assert.deepEqual(ctx.show.items.map((t) => t.id), [57]);
+});
