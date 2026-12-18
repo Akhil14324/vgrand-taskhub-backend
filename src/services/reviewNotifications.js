@@ -62,7 +62,7 @@ async function reviewersOf(row) {
 async function waitingReview(q, reviewId, lock = '') {
   return (await q.query(
     `SELECT r.id, r.todo_id, r.reviewer_id, r.submitted_by, r.submitter_name, r.submitted_at, r.notified_at, r.last_reminder_at, r.reminder_count,
-            r.submit_note,
+            r.submit_note, jsonb_array_length(COALESCE(r.attachment_ids, '[]'::jsonb)) AS file_count,
             COALESCE((SELECT p.status IN ('changes_requested', 'rejected') FROM task_reviews p
                WHERE p.todo_id = r.todo_id AND p.id < r.id AND p.status <> 'withdrawn' ORDER BY p.id DESC LIMIT 1), FALSE) AS resubmitted,
             t.title, t.notes, t.business_id, d.id AS department_id, d.name AS department_name,
@@ -102,6 +102,7 @@ async function record(reviewId, now) {
         submitted_label: whenLabel(row.submitted_at, APP_TIMEZONE),
         description: String(row.notes || '').slice(0, 300),
         comment: String(row.submit_note || '').slice(0, 500),
+        ...(row.file_count ? { files: row.file_count } : {}),
       },
     };
     const type = due.kind === 'initial' ? 'approval_request' : 'review_reminder';
