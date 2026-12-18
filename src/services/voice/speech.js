@@ -4,11 +4,13 @@
 //  - Sarvam AI (SARVAM_API_KEY): built for Indian languages. Hearing with saaras (detects the language itself,
 //    handles Telugu, Hindi, Tamil, Kannada and English mixed in one sentence), speaking with bulbul in 11 Indian
 //    languages. About Rs 0.49 per minute heard and Rs 2-3 per 1,000 characters spoken (Dec 2026 price list).
-//  - OpenAI whisper-1 (OPENAI_API_KEY, already used by the app): hearing only, as the fallback. It names the language
-//    it heard. OpenAI's speech model (gpt-4o-mini-tts) has no Telugu and is retired on 6 Jan 2027, so it is not used.
+//  - OpenAI gpt-4o-mini-transcribe (OPENAI_API_KEY, already used by the app): hearing only, as the fallback. Tested
+//    on Telugu, Hindi and English (also soft, slow, paused and noisy speech) it writes each in its own script;
+//    whisper-1 wrote Telugu in Hindi letters and cannot be told the language is Telugu. The language is then read
+//    from the script. OpenAI's speech voice has no Telugu, so it is not used for speaking.
 //  - The browser: when no server voice is set up, the app speaks with the phone's or computer's own voices.
 // VOICE_STT_PROVIDER / VOICE_TTS_PROVIDER (sarvam | openai | browser) force a choice.
-const { normalizeLang, LANGS } = require('../../utils/voiceLang');
+const { normalizeLang, LANGS, detectScript } = require('../../utils/voiceLang');
 
 const SARVAM = 'https://api.sarvam.ai';
 const sarvamKey = () => process.env.SARVAM_API_KEY || '';
@@ -67,21 +69,57 @@ async function sarvamHear(buffer, { mime, filename, lang, hints }) {
   return { text: String(data.transcript || '').trim(), lang: normalizeLang(data.language_code), provider: 'sarvam' };
 }
 
-async function openaiHear(buffer, { mime, filename, lang, hints }) {
+// The words given to the recogniser as a hint. On silence or noise these models may give the hint back as if it was
+// said; such an answer is dropped (see echoOfHint), so nothing is ever done from words nobody spoke.
+const hintPrompt = (terms) => `Names: ${terms.join(', ')}`.slice(0, 600);
+
+function echoOfHint(text, prompt) {
+  const t = String(text || '').toLowerCase();
+  if (!t) return false;
+  if (/^\s*context\s*:|###|^\s*names\s*:/i.test(t)) return true;
+  const words = t.match(/[\p{L}\p{N}]+/gu) || [];
+  if (words.length < 3) return false;
+  const hint = new Set((String(prompt || '').toLowerCase().match(/[\p{L}\p{N}]+/gu) || []));
+  const inHint = words.filter((w) => hint.has(w)).length;
+  return inHint / words.length > 0.7;
+}
+
+async function openaiTranscribe(buffer, { mime, filename, hints }, model) {
   const form = new FormData();
   form.append('file', new Blob([buffer], { type: mime }), filename);
-  form.append('model', process.env.OPENAI_VOICE_TRANSCRIBE_MODEL || 'whisper-1');
-  form.append('response_format', 'verbose_json');
-  if (lang && lang !== 'od') form.append('language', lang);
+  form.append('model', model);
   const terms = hintText(hints);
-  if (terms.length) form.append('prompt', terms.join(', ').slice(0, 600));
+  const prompt = terms.length ? hintPrompt(terms) : '';
+  if (prompt) form.append('prompt', prompt);
+  form.append('response_format', model === 'whisper-1' ? 'verbose_json' : 'json');
   const res = await fetch('https://api.openai.com/v1/audio/transcriptions', {
     method: 'POST', headers: { Authorization: `Bearer ${openaiKey()}` }, body: form, signal: AbortSignal.timeout(25000),
   });
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw fail(data?.error?.message || 'The voice could not be heard just now');
-  return { text: String(data.text || '').trim(), lang: normalizeLang(data.language), provider: 'openai' };
+  if (!res.ok) throw Object.assign(fail(data?.error?.message || 'The voice could not be heard just now'), { upstream: res.status });
+  let text = String(data.text || '').trim();
+  if (echoOfHint(text, prompt)) text = '';
+  // The language comes from the script written (the model writes each language in its own script).
+  const script = text ? detectScript(text) : null;
+  return { text, lang: normalizeLang(script) || normalizeLang(data.language) || null, provider: 'openai' };
 }
+
+async function openaiHear(buffer, opts) {
+  const model = process.env.OPENAI_VOICE_TRANSCRIBE_MODEL || 'gpt-4o-mini-transcribe';
+  try {
+    return await openaiTranscribe(buffer, opts, model);
+  } catch (err) {
+    // A model this account cannot use, or a format it refuses: the older model once more.
+    if (model !== 'whisper-1' && (err.upstream === 400 || err.upstream === 403 || err.upstream === 404)) {
+      console.warn('[voice] transcribe model refused, using whisper-1:', err.message);
+      return openaiTranscribe(buffer, opts, 'whisper-1');
+    }
+    throw err;
+  }
+}
+
+// Sarvam out of credits or refusing the key: skip it for a while instead of waiting for it on every sentence.
+let sarvamResting = 0;
 
 /**
  * Speech to text. `lang` is the person's chosen language (null = detect). Returns { text, lang, provider }.
@@ -91,11 +129,12 @@ async function hear(buffer, { mime = 'audio/webm', filename = 'speech.webm', lan
   const provider = sttProvider();
   if (!provider) throw fail('Voice is not switched on yet. Ask the owner to add a speech key on the server.', 503);
   const opts = { mime, filename, lang, hints };
-  if (provider === 'sarvam') {
+  if (provider === 'sarvam' && !(openaiKey() && Date.now() < sarvamResting)) {
     try {
       return await sarvamHear(buffer, opts);
     } catch (err) {
       if (!openaiKey()) throw err;
+      if (/credit|quota|limit|unauthori[sz]ed|forbidden|invalid.*key|subscription/i.test(err.message)) sarvamResting = Date.now() + 15 * 60000;
       console.warn('[voice] Sarvam could not transcribe, using OpenAI:', err.message);
     }
   }
@@ -167,4 +206,4 @@ function status() {
   return { listen: sttProvider(), speak: ttsProvider() };
 }
 
-module.exports = { hear, speak, status, chunks, sttProvider, ttsProvider };
+module.exports = { hear, speak, status, chunks, sttProvider, ttsProvider, echoOfHint };

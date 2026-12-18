@@ -120,10 +120,19 @@ router.post('/turn', authenticate, async (req, res, next) => {
     if (file) {
       if (file.size < 1200) text = '';
       else {
-        const heard = await speech.hear(file.buffer, {
-          // Always detect the language spoken: a chosen language must not make other speech be heard wrongly.
-          mime: (file.mimetype || 'audio/webm').split(';')[0], filename: file.originalname || 'speech.webm', lang: null, hints: await hints(),
-        });
+        let heard;
+        try {
+          heard = await speech.hear(file.buffer, {
+            // Always detect the language spoken: a chosen language must not make other speech be heard wrongly.
+            mime: (file.mimetype || 'audio/webm').split(';')[0], filename: file.originalname || 'speech.webm', lang: null, hints: await hints(),
+          });
+        } catch (err) {
+          if (err.status === 503) throw err; // no speech key at all
+          // The speech service failed for this sentence: ask again kindly, in their language, and change nothing.
+          console.warn('[voice] could not transcribe:', err.message);
+          const sayLang = normalizeLang(b.lang_hint) || lang;
+          return res.json(await withAudio({ reply: { text: phrase('try_again', sayLang), lang: sayLang }, heard: null, not_heard: true, retry: true, session_id: uuidish(b.session_id) }, wantSpeech, rate));
+        }
         text = heard.text;
         heardLang = heard.lang;
       }

@@ -182,6 +182,13 @@ function splitReply(raw, { fallback = 'en', preferred } = {}) {
 
 // Said without asking the AI: when nothing clear was heard, or the AI is not reachable.
 const PHRASES = {
+  try_again: {
+    en: 'Sorry, I could not catch that just now. Please tap the microphone and say it once more.',
+    te: 'క్షమించండి, ఇప్పుడే సరిగ్గా అందుకోలేకపోయాను. మైక్ నొక్కి ఇంకోసారి చెప్పండి.',
+    hi: 'माफ़ कीजिए, अभी ठीक से समझ नहीं पाया. माइक दबाकर एक बार फिर बोलिए.',
+    ta: 'மன்னிக்கவும், இப்போது சரியாகப் பிடிக்க முடியவில்லை. மைக்கை அழுத்தி மீண்டும் சொல்லுங்கள்.',
+    kn: 'ಕ್ಷಮಿಸಿ, ಈಗ ಸರಿಯಾಗಿ ಹಿಡಿಯಲಾಗಲಿಲ್ಲ. ಮೈಕ್ ಒತ್ತಿ ಮತ್ತೊಮ್ಮೆ ಹೇಳಿ.',
+  },
   not_heard: {
     en: 'Sorry, I could not hear that clearly. Please say it again, a little closer to the phone.',
     te: 'క్షమించండి, నాకు సరిగ్గా వినిపించలేదు. ఫోన్ దగ్గరగా ఉండి ఇంకోసారి చెప్పండి.',
