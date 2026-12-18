@@ -189,6 +189,8 @@ async function releaseDependents(todoId, actor) {
     }, [actor.id]);
   }
   await announceReady(todoId, actor);
+  // The owner's top three moves on: the next task takes the freed place (services/focusSlots.js).
+  require('./focusSlots').refreshSoon(todoId);
 }
 
 /**

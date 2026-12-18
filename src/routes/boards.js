@@ -594,6 +594,42 @@ router.get('/:id(\\d+)', authenticate, withActor, boardParam('view'), async (req
     }
     // On "My to-dos" a group is one of the person's lists.
     if (mine) items = items.map((t) => (t.parent_id ? t : { ...t, business_section_id: t.list_id || null }));
+    // On "My to-dos" the person's top three (services/plan.js `top`, the same three the voice assistant reads) come
+    // first as ordinary rows: each carries `top_rank` (1 to 3). Department work is not on this board otherwise, so it
+    // is added; a step keeps its own id and shows its task's name (`top_parent`) instead of hanging under it.
+    let top = [];
+    let topQueue = 0;
+    if (mine) {
+      try {
+        const { planFor } = require('../services/plan');
+        const plan = await planFor(actor, actor.id);
+        top = plan.top || [];
+        topQueue = plan.top_queue || 0;
+        const rankOf = new Map(top.map((x) => [x.id, x.rank]));
+        const have = new Set(items.map((t) => t.id));
+        const missing = top.filter((x) => !have.has(x.id)).map((x) => x.id);
+        const extra = missing.length
+          ? await listTodos(actor.id, { actor, where: 't.id = ANY($5::int[]) AND NOT t.is_done', params: [missing] })
+          : [];
+        const picked = [...items.filter((t) => rankOf.has(t.id)), ...extra];
+        const titles = new Map(items.map((t) => [t.id, t.title]));
+        const unknown = [...new Set(picked.map((t) => t.parent_id).filter((id) => id && !titles.has(id)))];
+        if (unknown.length) {
+          const r = await db.query('SELECT id, title FROM todos WHERE id = ANY($1::int[])', [unknown]);
+          for (const p of r.rows) titles.set(p.id, p.title);
+        }
+        // A step is lifted out from under its task while it is one of the three, so it can stand at the top.
+        const lift = (t) => ({
+          ...t,
+          top_rank: rankOf.get(t.id),
+          ...(t.parent_id ? { parent_id: null, top_parent: { id: t.parent_id, title: titles.get(t.parent_id) || '' }, business_section_id: null } : {}),
+          ...(t.business_id ? { business_section_id: null } : {}),
+        });
+        items = [...items.map((t) => (rankOf.has(t.id) ? lift(t) : t)), ...extra.map(lift)];
+      } catch (err) {
+        console.warn('[boards] top three not worked out:', err.message);
+      }
+    }
     const ids = items.map((t) => t.id);
     const values = {};
     const valueIds = [...ids, ...handed.map((t) => t.id)];
@@ -628,6 +664,8 @@ router.get('/:id(\\d+)', authenticate, withActor, boardParam('view'), async (req
       views: views.rows,
       items,
       handed,
+      top,
+      top_queue: topQueue,
       values,
       attachments: extra.attachments,
       linked: extra.linked,

@@ -246,6 +246,7 @@ router.put('/:id(\\d+)/order', authenticate, async (req, res, next) => {
       });
     }
     emitToUsers([...(await audienceIds(todo.id)), todo.assignee_id].filter(Boolean), 'todo:changed', { todoId: todo.id, action: 'order' });
+    require('../services/focusSlots').refreshSoon(todo.id);
     res.json({ ok: true, override: { ...out.value, by_id: actor.id, by_name: actor.name } });
   } catch (err) {
     next(err);
@@ -260,6 +261,7 @@ router.delete('/:id(\\d+)/order', authenticate, async (req, res, next) => {
     if (gone.rowCount) {
       await logEvent({ todoId: todo.id, userId: actor.id, subjectId: todo.assignee_id, kind: 'order_changed', from: gone.rows[0].move, to: 'auto', note: 'Back to its worked-out place' });
       emitToUsers([...(await audienceIds(todo.id)), todo.assignee_id].filter(Boolean), 'todo:changed', { todoId: todo.id, action: 'order' });
+      require('../services/focusSlots').refreshSoon(todo.id);
     }
     res.json({ ok: true });
   } catch (err) {

@@ -124,6 +124,68 @@ A screen of its own in the app (route `Voice`, "Voice assistant" in the sidebar 
   - `VOICE_STT_PROVIDER` / `VOICE_TTS_PROVIDER` (`sarvam | openai | browser`) force a choice.
 - Rate limit: 300 voice requests per person per 15 minutes.
 
+### Smart execution order of a department's Workflow view (no migration)
+
+`GET /api/departments/plan?ids=1,2,3` takes the department's top-level tasks shown on screen (max 300) and works out
+the order for them and every step under them that the viewer may see (`services/departmentPlan.js`). It runs the same
+prioritiser as `GET /api/me/plan` (`utils/prioritize.js`) and then `utils/executionOrder.js` (pure, tested in
+`executionOrder.test.js`). Nothing is stored; every request works it out again.
+
+Response: `{ today, computed_at, items: { [id]: info }, first, parallel, counts, steps }`.
+
+- `step` / `step_end`: the execution step from the dependencies (1 = waits for nothing open). Tasks on the same step
+  can run at the same time. A task with open steps of its own spans from its first to its last step.
+- `rank`: 1 = do first. Only work that can be done now gets one: ready, not stopped for today, and not just waiting
+  for a vendor's answer. Carried-in work (+8) and a due vendor follow-up (+5) are added to the prioritiser's score.
+- `indicator`: `{ key, label, tone }`. Keys: `do_first`, `do_now`, `continue_today`, `ready`, `important_later`,
+  `scheduled`, `continues`, `waiting_vendor`, `awaiting_approval`, `blocked`, `has_steps`, `completed`. Tones are
+  label-palette names.
+- `action`: what to do. For blocked work it is what clears the way, never "start it".
+- Also: `why`, `responsible`, `contact`, `when`, `blocking`, `after`, `actions`, `vendor`, `carried`, `continues`,
+  `override` and `can_override` (as for `PUT /todos/:id/order`).
+- `first`: `{ kind: 'task', id }`, or `{ kind: 'unblock', id, action }` when nothing can start.
+- `parallel`: other step-1 work, best first.
+
+### Top 3 per work category (migration 109)
+
+The same response carries `focus: { limit: 3, categories }` and, on every item, `slot` (1 to 3 or null) and `queue`
+(why it waits). Rules in `utils/focusQueue.js` (pure, tested in `focusQueue.test.js`):
+
+- A work category is a top-level task with steps; top-level tasks without steps share "Other tasks" (`id: null`).
+  Each category is `{ id, title, todo, pending, done, counts, note }` (ids).
+- `todo`: at most 3 pieces of work (open, no open steps of their own) that have a `rank`, best rank first. Blocked,
+  scheduled, stopped-for-today, waiting-for-vendor and in-review work never takes a place, even when places are free.
+  A manager's order override (`PUT /todos/:id/order`) moves a task through its score but never past a dependency.
+- `pending`: the rest, each with `queue = { kind, label, detail }`; kinds `slot` (can start, "Number N in line"),
+  `vendor`, `approval`, `scheduled`, `blocked`.
+- `done`: finished work of the category, newest first.
+
+The app no longer shows this per-category selection (2026-12-18); it stays in the response. What the app shows is each
+person's top three, below.
+
+### Each person's top three (My to-dos and the voice assistant, migration 109)
+
+`GET /api/me/plan` returns `top: [{ id, rank }]` (at most 3) and `top_queue` (how many more could be done now): the
+first three of `topThree()` in `utils/executionOrder.js` (tested), over the person's own open **department work**
+(a business task or step with a department, `department_id` on the row; personal to-dos and business work outside a
+department never take a place). Only ready work counts: never blocked (open prerequisite or blocker, Stuck, On hold), scheduled for a later day, stopped for today,
+waiting for a vendor's answer (a due follow-up counts) or in review. Yesterday's carried work and a due follow-up count a
+little extra; a manager's order override (`PUT /todos/:id/order`) is part of the score and never passes a dependency.
+
+- `GET /api/boards/:id` on the person's `my_todos` board returns the same `top` and `top_queue`, marks those items
+  `top_rank` (1 to 3) and adds the department work among them, which is otherwise not on that board. A step is sent
+  as a top-level row with `top_parent: { id, title }` (`parent_id` null) while it is one of the three.
+- The voice assistant's top three (`services/voice/tools.js` `activeWork`, `GET /api/voice/active`) and its
+  "what should I do first" read `plan.top`, so it reads exactly the rows My to-dos shows first.
+
+Nothing about the tasks is stored. `focus_slots` (key `person:<id>`) only remembers each person's last three, so that
+when a place frees the person gets one `focus_next` notification ("Number 2 in your top 3: ...",
+`data { screen: 'Board', boardId, todoId }`, the board being their My to-dos), at most once per task per day
+(`focus_notices`). `services/focusSlots.js` does it 1.5 s after a task is finished (`releaseDependents`), sent for
+review (`POST /reviews`) or reordered, for the task's owner and the owners of what waits for it, and
+`jobs/focusQueue.js` every 10 minutes from 07:00 to 21:00 for everyone with open work given to them (a start day
+arrives, a pause ends, a follow-up falls due). The first time a person is seen nobody is told.
+
 ## Socket.IO Event Contract
 
 Each socket joins `user:<id>` (personal room) on connect and `conv:<id>` rooms via `join_conversations`.

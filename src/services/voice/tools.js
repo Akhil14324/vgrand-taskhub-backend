@@ -391,7 +391,8 @@ async function myDay(ctx, opts = {}) {
     .sort((a, b) => Number(isBlocked(a)) - Number(isBlocked(b))).slice(0, 8);
   // "What should I do first?": only that one task on the screen and in the explanation.
   if (opts.onlyFirst && ordered.length) {
-    const top = (plan.first && byId.get(plan.first.id)) || ordered[0];
+    // The first of the top three (the row My to-dos shows first), else the plan's own first.
+    const top = (plan.top?.[0] && byId.get(plan.top[0].id)) || (plan.first && byId.get(plan.first.id)) || ordered[0];
     ordered.splice(0, ordered.length, top);
   }
   remember(ctx, ordered);
@@ -434,14 +435,18 @@ async function myDay(ctx, opts = {}) {
 const TOP = 3;
 
 /**
- * The person's own top three across TaskHub, when no place is named: My Work's order (services/plan.js: importance,
- * urgency, deadlines, dependencies, and work that holds up other work counts extra; a manager's order wins).
+ * The person's own top three across TaskHub, when no place is named: `plan.top` from services/plan.js (the same three
+ * rows My to-dos puts first: importance, urgency, deadlines, dependencies, work that holds up other work and
+ * yesterday's carried work count; a manager's order wins), else My Work's ranked work.
  */
 async function overallTop(ctx) {
   const plan = await apiData(ctx, 'GET', '/me/plan');
   const today = plan.today || todayInAppZone();
   const items = plan.items || [];
-  const top = items.filter((t) => t.plan && t.plan.rank && !t.plan.coordinating).sort((a, b) => a.plan.rank - b.plan.rank).slice(0, TOP);
+  const byId = new Map(items.map((t) => [t.id, t]));
+  const top = Array.isArray(plan.top)
+    ? plan.top.map((x) => byId.get(x.id)).filter(Boolean).slice(0, TOP)
+    : items.filter((t) => t.plan && t.plan.rank && !t.plan.coordinating).sort((a, b) => a.plan.rank - b.plan.rank).slice(0, TOP);
   const mine = items.filter((t) => !t.plan?.coordinating);
   return {
     today, top, open: mine.length, overdue: mine.filter((t) => t.plan?.urgency === 'overdue').length,

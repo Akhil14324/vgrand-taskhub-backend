@@ -62,6 +62,7 @@ const taskPoolRoutes = require('./routes/taskPool');
 const { scheduleProcessAlerts } = require('./jobs/processAlerts');
 const { scheduleWorkflowAlerts } = require('./jobs/workflowAlerts');
 const { scheduleCarryForward } = require('./jobs/carryForward');
+const { scheduleFocusQueue } = require('./jobs/focusQueue');
 const carryRoutes = require('./routes/carry');
 const { scheduleDailyBrief } = require('./jobs/dailyBrief');
 const { scheduleErpApprovals } = require('./jobs/erpApprovals');
@@ -331,6 +332,7 @@ if (require.main === module) {
       scheduleProcessAlerts();
       scheduleWorkflowAlerts();
       scheduleCarryForward();
+      scheduleFocusQueue();
       scheduleDailyBrief();
       scheduleErpApprovals();
       scheduleReviewReminders();

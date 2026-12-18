@@ -258,11 +258,11 @@ test('two questions in one: "what comes after" is read from the records, and the
 });
 
 // My Work's plan as GET /me/plan returns it: only work that can start now has a rank (prioritize.js).
-function planApp(items) {
+function planApp(items, extra = {}) {
   const calls = [];
   const call = async (method, path) => {
     calls.push(path);
-    if (path === '/me/plan') return { status: 200, data: { today: '2026-12-18', items: items.map((t) => ({ ...t })), order: items.map((t) => t.id) } };
+    if (path === '/me/plan') return { status: 200, data: { today: '2026-12-18', items: items.map((t) => ({ ...t })), order: items.map((t) => t.id), ...extra } };
     if (path.startsWith('/voice/internal/task-info')) return { status: 200, data: { tasks: [] } };
     return { status: 404, data: { error: 'Not found' } };
   };
@@ -290,6 +290,17 @@ test('"what work do I have": only the top three tasks that can start now, in My 
   const ctx2 = { ...ctxOf(app), listKind: 'open' };
   await tools.runRead(ctx2, 'find_tasks', { which: 'open' });
   assert.deepEqual(ctx2.show.items.map((t) => t.id), [1, 2, 3]);
+});
+
+test('the top three is the plan\'s own `top` (the rows My to-dos puts first), not the plain rank', async () => {
+  const items = [ranked(1, 'Order sand', 1), ranked(2, 'Stopped for today', 2), ranked(3, 'Carried from yesterday', 3), ranked(4, 'Book crane', 4)];
+  const ctx = ctxOf(planApp(items, { top: [{ id: 3, rank: 1 }, { id: 1, rank: 2 }, { id: 4, rank: 3 }] }));
+  await tools.activeWork(ctx, { walk: false });
+  assert.deepEqual(ctx.show.items.map((t) => t.id), [3, 1, 4]);
+  // "What should I do first?" is the first of those three.
+  const first = ctxOf(planApp(items, { top: [{ id: 3, rank: 1 }], first: { kind: 'task', id: 1 } }));
+  await tools.runRead({ ...first, listKind: 'first' }, 'my_day', {});
+  assert.deepEqual(first.focus.list.map((t) => t.id), [3]);
 });
 
 test('after a task is finished the next one comes in, shown without being read; fewer than three shows fewer', async () => {

@@ -337,6 +337,8 @@ router.post('/', authenticate, async (req, res, next) => {
       note: `Reviewer: ${reviewer.name}${note ? `. ${note}` : ''}${fileIds.length ? ` (${fileIds.length === 1 ? '1 file' : `${fileIds.length} files`} attached)` : ''}`,
     });
     await announce(todo.id);
+    // Sent for review leaves the person's top three: the next task takes its place (services/focusSlots.js).
+    require('../services/focusSlots').refreshSoon(todo.id);
     // Reviewers hear at once. If this fails, the scheduler sends it within a minute: the submission stands either way.
     await sendDue(created.id, new Date()).catch((err) => console.error(`[review-notices] review ${created.id} not announced yet:`, err.message));
     res.status(201).json({ review: shown(await reviewById(created.id), await managerView(actor.id)) });

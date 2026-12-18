@@ -5,6 +5,7 @@ const { managesBusiness } = require('../utils/org');
 const { todayInAppZone } = require('../utils/recurrence');
 const { buildPlan } = require('../utils/prioritize');
 const { followUpDue } = require('../utils/workflowInfo');
+const { topThree } = require('../utils/executionOrder');
 
 /**
  * A person's daily plan (GET /api/me/plan, utils/prioritize.js): their open tasks with what the engine needs
@@ -157,8 +158,12 @@ async function planFor(actor, personId) {
     self,
     may_view_others: actor.global === 0 || monitored.people.length > 0,
     ...plan,
+    // The person's top three: department work to do now, in order (the same list My to-dos puts first and the voice
+    // assistant reads). Personal to-dos never take a place; neither does blocked, scheduled, stopped-for-today,
+    // vendor-waiting or in-review work.
+    ...topThree(plan.items, today),
     awaiting_approval: inReview,
   };
 }
 
-module.exports = { planFor, mayReorder, monitoredSet };
+module.exports = { planFor, mayReorder, monitoredSet, extrasFor, parentsAndNames, group };

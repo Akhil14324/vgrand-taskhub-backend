@@ -5,6 +5,7 @@ const { sanitizeText } = require('../middleware/sanitize');
 const { loadActor } = require('../utils/org');
 const { isAssignable } = require('../services/todoGovernance');
 const departments = require('../services/departments');
+const { departmentPlan } = require('../services/departmentPlan');
 const rules = require('../utils/classify');
 const board = require('../utils/departmentBoard');
 
@@ -175,6 +176,12 @@ router.get('/tasks', route(async (req, res) => {
 router.get('/steps', route(async (req, res) => {
   const ids = String(req.query.ids || '').split(',').map((v) => parseInt(v, 10)).filter((n) => n > 0);
   res.json(await departments.stepsUnder(req.actor, ids));
+}));
+
+// Smart execution order of the Workflow view: the tasks on screen (`ids`) and their steps (services/departmentPlan.js).
+router.get('/plan', route(async (req, res) => {
+  const ids = String(req.query.ids || '').split(',').map((v) => parseInt(v, 10)).filter((n) => n > 0);
+  res.json(await departmentPlan(req.actor, ids));
 }));
 
 router.get('/tasks/:todoId(\\d+)', route(async (req, res) => {
