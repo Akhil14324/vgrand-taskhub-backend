@@ -4,6 +4,7 @@ const db = require('../db');
 const { authenticate } = require('../middleware/auth');
 const { loadActor } = require('../utils/org');
 const { listTodos } = require('../services/todoQueries');
+const { boardsFor } = require('../services/boards');
 const { todayInAppZone } = require('../utils/recurrence');
 const { chatTools, configured } = require('../utils/openai');
 const { callApi } = require('../services/automation/internalApi');
@@ -349,6 +350,84 @@ router.get('/internal/tasks', authenticate, async (req, res, next) => {
         notes: t.notes ? String(t.notes).slice(0, 280) : null, waits_for: waits.get(t.id) || [],
       })),
     });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// GET /api/voice/internal/places — the names a question can be about ("what is pending in Hospital?"): companies,
+// departments, active goals, the boards the person can open and work categories (open top-level company tasks with
+// steps, e.g. "HVAC"). Only names; the tasks themselves are always read through the app's own visibility rules.
+router.get('/internal/places', authenticate, async (req, res, next) => {
+  try {
+    const actor = await loadActor(req.user.id);
+    const [businesses, departments, goals, categories, boards] = await Promise.all([
+      db.query('SELECT id, name FROM businesses ORDER BY name'),
+      db.query(
+        `SELECT d.id, d.name, d.business_id FROM departments d LEFT JOIN sites s ON s.id = d.site_id
+          WHERE d.archived_at IS NULL AND s.archived_at IS NULL ORDER BY d.name`
+      ),
+      db.query(
+        `SELECT id, title AS name, department_id, business_id FROM goals
+          WHERE status = 'active' AND (scope <> 'personal' OR owner_id = $1) ORDER BY id`, [actor.id]
+      ),
+      db.query(
+        `SELECT t.id, t.title AS name FROM todos t
+          WHERE t.parent_id IS NULL AND NOT t.is_done AND t.business_id IS NOT NULL
+            AND EXISTS (SELECT 1 FROM todos c WHERE c.parent_id = t.id)
+            AND hierarchy_can_see($1, t.business_id, t.site_id, t.project_id)
+          ORDER BY t.updated_at DESC LIMIT 400`, [actor.id]
+      ),
+      boardsFor(actor).catch(() => []),
+    ]);
+    res.json({
+      businesses: businesses.rows,
+      departments: departments.rows,
+      goals: goals.rows,
+      categories: categories.rows,
+      boards: boards.map((b) => ({ id: b.id, name: b.name, kind: b.kind || null, business_id: b.business_id || null })),
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// GET /api/voice/internal/scope-roots?kind=department&ids=4 — the open top-level tasks of a place (with a goal or a
+// work category, the tasks themselves): what the department plan (GET /departments/plan) ranks, steps included.
+const ROOTS = {
+  business: 't.business_id = ANY($1::int[]) AND t.parent_id IS NULL',
+  department: `t.parent_id IS NULL AND t.business_id IN (SELECT business_id FROM departments WHERE id = ANY($1::int[]))
+               AND hierarchy_task_department(t.id) = ANY($1::int[])`,
+  goal: 't.id IN (SELECT todo_id FROM goal_tasks WHERE goal_id = ANY($1::int[]))',
+  board: 't.board_id = ANY($1::int[]) AND t.parent_id IS NULL',
+  category: 't.id = ANY($1::int[])',
+};
+router.get('/internal/scope-roots', authenticate, async (req, res, next) => {
+  try {
+    const where = ROOTS[String(req.query.kind || '')];
+    const ids = String(req.query.ids || '').split(',').map((v) => parseInt(v, 10)).filter((v) => v > 0).slice(0, 20);
+    if (!where || !ids.length) return res.json({ roots: [] });
+    const { rows } = await db.query(
+      `SELECT t.id FROM todos t WHERE ${where} AND NOT t.is_done
+        ORDER BY t.priority NULLS LAST, COALESCE(t.due_date, t.deadline_date) NULLS LAST, t.id LIMIT 300`, [ids]
+    );
+    res.json({ roots: rows.map((r) => r.id) });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// GET /api/voice/internal/task-rows?ids=1,2 — those tasks as the app lists them (only the ones the person may see),
+// with the name of the task a step belongs to.
+router.get('/internal/task-rows', authenticate, async (req, res, next) => {
+  try {
+    const actor = await loadActor(req.user.id);
+    const ids = String(req.query.ids || '').split(',').map((v) => parseInt(v, 10)).filter((v) => v > 0).slice(0, 300);
+    if (!ids.length) return res.json({ tasks: [] });
+    const rows = await listTodos(actor.id, { actor, watching: 'any', where: 't.id = ANY($5::int[])', params: [ids], tail: 'LIMIT 300' });
+    const parentIds = [...new Set(rows.map((t) => t.parent_id).filter(Boolean))];
+    const parents = parentIds.length ? new Map((await db.query('SELECT id, title FROM todos WHERE id = ANY($1::int[])', [parentIds])).rows.map((r) => [r.id, r.title])) : new Map();
+    res.json({ tasks: rows.map((t) => ({ ...t, parent_title: t.parent_id ? parents.get(t.parent_id) || null : null })) });
   } catch (err) {
     next(err);
   }

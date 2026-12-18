@@ -6,7 +6,8 @@
 // permission and returns a plain sentence of what would happen; the change is made by `perform` only after the
 // person says yes (services/voice/agent.js).
 const { todayInAppZone } = require('../../utils/recurrence');
-const { LANGS } = require('../../utils/voiceLang');
+const { LANGS, romanize } = require('../../utils/voiceLang');
+const scopes = require('./scope');
 
 const fn = (name, description, properties = {}, required = []) => ({
   type: 'function', function: { name, description, parameters: { type: 'object', properties, required } },
@@ -19,15 +20,23 @@ const TASK = {
 const DATE = (what) => ({ type: 'string', description: `${what}, YYYY-MM-DD` });
 const TIME = (what) => ({ type: 'string', description: `${what}, HH:MM 24 hours` });
 
+// A place or part of the work a question can be about: the top 3 are then worked out there only.
+const AREA = {
+  area: { type: 'string', description: 'the department, company, board, goal or work category the person named ("pending in Hospital", "next in Electrical", "Marketing work"), as its name is written in the app (English). Empty when they named none: a follow-up like "what next?" stays in the place talked about before by itself.' },
+  section: { type: 'string', enum: ['my_todos', 'assigned', 'vendor_followups', 'everything'], description: 'a part of their own work they named: my_todos = their personal to-do list; assigned = tasks someone gave them; vendor_followups = vendor / contractor follow-ups; everything = all their own work again ("my tasks", "overall"), leaving a place talked about before' },
+};
+
 const READ_TOOLS = [
-  fn('my_day', 'The person\'s work to do now: the top 3 tasks they can start, in the order My Work gives (real priorities, deadlines, dependencies, and work that holds up others first). Only those 3 are shown and read; the rest wait in the queue. Use it for a general "what are my tasks", "what should I do", "what work is pending", "plan my day", "whom should I call". Pass all: true only when the person asks for all / every task. For a specific kind of task (today\'s, overdue, assigned, high priority, this week...) use find_tasks with that `which` instead.', {
+  fn('my_day', 'The person\'s work to do now: the top 3 tasks they can start, in the order My Work gives (real priorities, deadlines, dependencies, and work that holds up others first). Only those 3 are shown and read; the rest wait in the queue. Use it for a general "what are my tasks", "what should I do", "what work is pending", "plan my day", "whom should I call", and with `area` / `section` for the same question about one department, company, board, goal, work category or part of their work ("what is pending in Hospital?", "what should we do next in Construction?", "next plans in Architecture", "my to-dos"). Pass all: true only when the person asks for all / every task. For a specific kind of task (today\'s, overdue, high priority, this week...) use find_tasks with that `which` instead.', {
     all: { type: 'boolean', description: 'only when the person asked for all of their tasks, not just the top ones' },
+    ...AREA,
   }),
   fn('find_tasks', 'Find tasks the person can see.', {
     words: { type: 'string', description: 'words in the title or notes (in the language titles are written in)' },
     which: { type: 'string', enum: ['open', 'assigned_to_me', 'high_priority', 'overdue', 'today', 'tomorrow', 'this_week', 'blocked', 'in_review', 'done_recently', 'given_by_me'], description: 'Pick exactly what was asked, so only those tasks are shown: open = pending / not finished work; assigned_to_me = tasks someone else assigned to the person ("my assigned tasks", "tasks given to me"); given_by_me = tasks the person assigned to others ("tasks I assigned/gave"); today = due today ("today\'s tasks"); overdue = late; high_priority = urgent or important.' },
     person: { type: 'string', description: 'name of the person the task is with (default: the speaker for most lists)' },
     all: { type: 'boolean', description: 'only when the person asked for all / every task: pending work is otherwise shown as the top 3' },
+    ...AREA,
   }),
   fn('task_details', 'Everything about one task: what it asks for, steps, status, dates, who gave it, who to contact, what it waits for (waits_for_tasks: must be done BEFORE it), what comes after it (later_work_waiting_on_this: can start only AFTER it is done), blockers, last review feedback, where work stopped. Use it for "what comes after X", "what is next after X", "what does X wait for".', TASK),
   fn('notifications', 'The person\'s latest notifications.', { only_unread: { type: 'boolean' } }),
@@ -422,43 +431,191 @@ async function myDay(ctx, opts = {}) {
   };
 }
 
-/**
- * The work to do now: the top 3 tasks the person can start, in My Work's order (services/plan.js: importance,
- * urgency, deadlines, dependencies, and work that holds up other work counts extra; a manager's order wins). Blocked,
- * scheduled and in-review work is never in it; it stays in the queue. With fewer than 3 such tasks, only those show.
- * Shown as the live list on the voice screen (`active`), worked out again after every change made by voice and
- * through GET /voice/active when anything changes elsewhere. `walk: false` shows it without reading it aloud.
- */
 const TOP = 3;
-async function activeWork(ctx, { walk: readAloud = true } = {}) {
+
+/**
+ * The person's own top three across TaskHub, when no place is named: My Work's order (services/plan.js: importance,
+ * urgency, deadlines, dependencies, and work that holds up other work counts extra; a manager's order wins).
+ */
+async function overallTop(ctx) {
   const plan = await apiData(ctx, 'GET', '/me/plan');
   const today = plan.today || todayInAppZone();
   const items = plan.items || [];
-  const ranked = items.filter((t) => t.plan && t.plan.rank && !t.plan.coordinating).sort((a, b) => a.plan.rank - b.plan.rank);
-  const top = ranked.slice(0, TOP);
+  const top = items.filter((t) => t.plan && t.plan.rank && !t.plan.coordinating).sort((a, b) => a.plan.rank - b.plan.rank).slice(0, TOP);
   const mine = items.filter((t) => !t.plan?.coordinating);
+  return {
+    today, top, open: mine.length, overdue: mine.filter((t) => t.plan?.urgency === 'overdue').length,
+    unblock: plan.first && plan.first.kind === 'unblock' ? plan.first : null,
+  };
+}
+
+const PLACES = new Set(scopes.KIND_ORDER);
+const SECTION_LABELS = { my_todos: 'My to-dos', assigned: 'Assigned to you', vendor_followups: 'Vendor follow-ups' };
+const ids = (list) => list.map((t) => t.id).join(',');
+// Work that can be done now when the department plan cannot be asked: open, not in review, nothing holding it up.
+const canStart = (t) => !t.is_done && t.status !== 'in_review' && t.status !== 'blocked' && t.status !== 'on_hold'
+  && t.dep_state !== 'blocked' && !(t.blockers || []).some((b) => !b.resolved_at);
+const dueKey = (t) => ymd(t.due_date) || ymd(t.deadline_date) || '9999-12-31';
+
+/**
+ * The top three inside one place (a company, department, goal, board or work category) or one part of the person's
+ * work (my to-dos, assigned to me, vendor follow-ups), by the app's own priority logic: the department plan
+ * (GET /departments/plan: My Work's prioritiser over every task and step there the person may see; only work that can
+ * start now is ranked, so blocked, scheduled and in-review work never takes a place) and My Work's plan for the
+ * person's own parts. A task is shown once, however many modules list it.
+ */
+async function scopedTop(ctx, scope) {
+  const today = todayInAppZone();
+  if (PLACES.has(scope.kind)) {
+    const { roots = [] } = await apiData(ctx, 'GET', `/voice/internal/scope-roots?kind=${scope.kind}&ids=${(scope.ids || []).join(',')}`);
+    if (!roots.length) return { today, top: [], open: 0, overdue: 0, unblock: null };
+    let plan = null;
+    try { plan = await apiData(ctx, 'GET', `/departments/plan?ids=${roots.join(',')}`); } catch (_) { plan = null; }
+    if (plan && plan.items) {
+      const items = Object.values(plan.items);
+      const ranked = items.filter((i) => i.rank).sort((a, b) => a.rank - b.rank).slice(0, TOP);
+      const open = items.filter((i) => !['completed', 'has_steps', 'awaiting_approval'].includes(i.indicator?.key));
+      const rows = ranked.length ? (await apiData(ctx, 'GET', `/voice/internal/task-rows?ids=${ids(ranked)}`)).tasks || [] : [];
+      const byId = new Map(rows.map((t) => [t.id, t]));
+      const top = ranked.map((i) => byId.get(i.id) && {
+        ...byId.get(i.id), plan: { rank: i.rank, why: i.why || [], blocking: i.blocking || [], actions: i.actions || [], contact: i.contact || null, urgency: i.urgency },
+      }).filter(Boolean);
+      return { today: plan.today || today, top, open: open.length, overdue: open.filter((i) => i.urgency === 'overdue').length, unblock: plan.first && plan.first.kind === 'unblock' ? plan.first : null };
+    }
+    // Without the department plan: the place's own tasks that can start now, by priority and then date.
+    const rows = (await apiData(ctx, 'GET', `/voice/internal/task-rows?ids=${roots.join(',')}`)).tasks || [];
+    const open = rows.filter((t) => !t.is_done);
+    const top = open.filter(canStart).sort((a, b) => (a.priority || 5) - (b.priority || 5) || dueKey(a).localeCompare(dueKey(b))).slice(0, TOP);
+    return { today, top, open: open.length, overdue: open.filter((t) => dueKey(t) < today).length, unblock: null };
+  }
+  if (scope.kind === 'vendor_followups') {
+    const data = await apiData(ctx, 'GET', '/vendors/centre?scope=mine');
+    const byId = new Map((data.items || []).map((t) => [t.id, t]));
+    const list = (data.order || [...byId.keys()]).map((i) => byId.get(i)).filter((t) => t && t.followup && t.followup.category !== 'settled');
+    return { today, top: list.slice(0, TOP), open: list.length, overdue: 0, unblock: null, followups: list.slice(0, TOP) };
+  }
+  // My to-dos (personal) or work someone else gave the person, in My Work's order.
+  const plan = await apiData(ctx, 'GET', '/me/plan');
+  const fits = scope.kind === 'my_todos'
+    ? (t) => !t.business_id
+    : (t) => t.assigned_by_id && Number(t.assigned_by_id) !== Number(ctx.actor.id);
+  const mine = (plan.items || []).filter((t) => !t.plan?.coordinating && fits(t));
+  const top = mine.filter((t) => t.plan && t.plan.rank).sort((a, b) => a.plan.rank - b.plan.rank).slice(0, TOP);
+  return { today: plan.today || today, top, open: mine.length, overdue: mine.filter((t) => t.plan?.urgency === 'overdue').length, unblock: null };
+}
+
+// The names a question can be about, per person, for two minutes (they change rarely; tasks are never cached).
+const placeCache = new Map();
+async function placesOf(ctx) {
+  const hit = placeCache.get(ctx.actor.id);
+  if (hit && Date.now() - hit.at < 2 * 60000) return hit.places;
+  const places = await apiData(ctx, 'GET', '/voice/internal/places');
+  placeCache.set(ctx.actor.id, { at: Date.now(), places });
+  if (placeCache.size > 500) placeCache.delete(placeCache.keys().next().value);
+  return places;
+}
+const forgetPlaces = () => placeCache.clear();
+
+/** A place named in these words (none when the names cannot be loaded): { kind, ids, label } or a section. */
+async function placeIn(ctx, words) {
+  if (!words) return null;
+  let places;
+  try { places = await placesOf(ctx); } catch (_) { return null; }
+  const found = scopes.matchPlace(places, words) || (/[\u0900-\u097f]/.test(words) ? scopes.matchPlace(places, romanize(words)) : null);
+  if (found && found.kind === 'board' && (places.boards || []).some((b) => found.ids.includes(b.id) && b.kind === 'my_todos')) {
+    return { kind: 'my_todos', label: SECTION_LABELS.my_todos };
+  }
+  return found;
+}
+
+/**
+ * Which part of TaskHub this question is about, kept in the conversation (`focus.scope`) so a follow-up ("what should
+ * we do next?") stays there. A place or section named now wins; "my tasks" / "overall" goes back to all of the
+ * person's work; a question that names nothing keeps the place talked about in the last half hour.
+ * @returns { scope, unknown? } unknown = a place the AI named that does not exist (nothing is changed then)
+ */
+async function decideScope(ctx, args = {}) {
+  const f = ctx.focus || (ctx.focus = {});
+  const set = (scope) => {
+    if (scope) f.scope = { kind: scope.kind, ids: scope.ids || undefined, label: scope.label, at: new Date().toISOString() };
+    else delete f.scope;
+    return { scope: f.scope || null };
+  };
+  if (args.section === 'everything') return set(null);
+  if (args.section && SECTION_LABELS[args.section]) return set({ kind: args.section, label: SECTION_LABELS[args.section] });
+  const area = s(args.area, 120);
+  if (area) {
+    const found = (await placeIn(ctx, area)) || (await placeIn(ctx, ctx.heard));
+    // "What is my next work?" right after a place: the AI tends to repeat the place; the person asked for their own work.
+    const keyOf = (p) => (p ? `${p.kind}:${p.ids}` : '');
+    if (found && ctx.leftPlace === keyOf(found)) return { scope: null };
+    if (found && f.scope && keyOf(found) === keyOf(f.scope) && scopes.meansOwnWork(ctx.heard) && !(await placeIn(ctx, ctx.heard))) {
+      ctx.leftPlace = keyOf(found);
+      return set(null);
+    }
+    if (found) return set(found);
+    return { scope: f.scope || null, unknown: area };
+  }
+  // Decided once per sentence from the words themselves (the first lookup of the turn), then kept.
+  if (ctx.scopeHeard) return { scope: f.scope || null };
+  ctx.scopeHeard = true;
+  const heard = ctx.heard || '';
+  const found = await placeIn(ctx, heard);
+  if (found) return set(found);
+  const section = scopes.sectionOf(heard) || (ctx.listKind === 'assigned_to_me' ? 'assigned' : null);
+  if (section) return set({ kind: section, label: SECTION_LABELS[section] });
+  if (!heard) return { scope: f.scope || null };
+  if (scopes.meansOwnWork(heard) || !scopes.fresh(f.scope)) {
+    if (f.scope) ctx.leftPlace = `${f.scope.kind}:${f.scope.ids}`;
+    return set(null);
+  }
+  f.scope.at = new Date().toISOString();
+  return { scope: f.scope };
+}
+
+/**
+ * The work to do now: the top three, in the person's whole work or in the place the conversation is about
+ * (`focus.scope`, see decideScope). Blocked, scheduled, stopped-for-today, vendor-waiting and in-review work is never
+ * in it; it stays in the queue. With fewer than 3 such tasks, only those show.
+ * Shown as the live list on the voice screen (`active`), worked out again after every change made by voice and
+ * through GET /voice/active when anything changes elsewhere (in the same place). `walk: false` shows it without
+ * reading it aloud.
+ */
+async function activeWork(ctx, { walk: readAloud = true } = {}) {
+  const scope = ctx.focus && ctx.focus.scope ? ctx.focus.scope : null;
+  const got = scope ? await scopedTop(ctx, scope) : await overallTop(ctx);
+  const { today, top } = got;
   remember(ctx, top);
   const shown = await withInfo(ctx, top);
   const extra = {
     active: true, first_id: top[0] ? top[0].id : null, first_why: [],
-    open_count: mine.length, overdue_count: mine.filter((t) => t.plan?.urgency === 'overdue').length, more: Math.max(0, mine.length - top.length),
+    open_count: got.open, overdue_count: got.overdue, more: Math.max(0, got.open - top.length),
+    ...(scope ? { scope: scope.label } : {}),
   };
-  const title = 'Top 3 tasks';
+  const title = scope ? `Top 3 tasks · ${scope.label}` : 'Top 3 tasks';
   const cards = shown.map((t, i) => card(t, { ref: i + 1 }));
   // Set directly: an empty list (the last task just finished) must clear the cards, not keep the old ones.
   ctx.show = { kind: 'plan', title, items: cards, ...extra };
   if (ctx.focus) ctx.focus.active = true;
   ctx.walk = null;
   if (readAloud) walk(ctx, 'plan', shown.map((t) => walkFacts(t)), today);
-  const first = plan.first && plan.first.kind === 'unblock' ? plan.first : null;
+  const first = got.unblock;
+  const where = scope ? ` in ${scope.label}` : '';
   return {
     count: top.length,
-    tasks: top.map((t, i) => slim(t, i + 1)),
+    place: scope ? scope.label : undefined,
+    tasks: top.map((t, i) => ({ ...slim(t, i + 1), part_of: t.parent_title || undefined })),
     waiting_in_queue: extra.more,
+    follow_ups: got.followups ? got.followups.map((t) => ({
+      task: t.title, vendor: t.workflow?.vendor || t.workflow?.contact_name || null, phone: t.workflow?.contact_phone || null,
+      urgency: t.followup?.category || null, next_action: t.followup?.next_action || null,
+    })) : undefined,
     nothing_can_start: !top.length && first ? { what_to_do: first.action?.text || first.action || null } : undefined,
     screen: top.length
       ? 'These tasks are on the screen and the app reads each of them aloud itself. Say nothing about them: reply with only the language tag. If the person also asked something else in the same sentence, answer only that, in one short sentence.'
-      : first ? 'No task can be started now. Say in one short sentence what to do to unblock the work (nothing_can_start).' : 'Nothing is left to do. Say so in a few words.',
+      : first ? `No task can be started now${where}. Say in one short sentence what to do to unblock the work (nothing_can_start).`
+      : got.open ? `Nothing${where} can be started now (the rest waits for other work or a review). Say so in a few words.`
+      : `Nothing is left to do${where}. Say so in a few words.`,
   };
 }
 
@@ -560,6 +717,8 @@ async function reviews(ctx) {
 }
 
 async function vendorFollowups(ctx) {
+  // Shown as the top three follow-ups (kept current like any top three); what to say comes from the same records.
+  await topThreeFor(ctx, { section: 'vendor_followups' });
   const data = await apiData(ctx, 'GET', '/vendors/centre?scope=mine');
   const items = data.items || [];
   const byId = new Map(items.map((t) => [t.id, t]));
@@ -598,15 +757,47 @@ async function findPerson(ctx, a) {
   }
 }
 
+/** The top three in the place this question is about (or the person's whole work), looked up once per sentence. */
+async function topThreeFor(ctx, args = {}) {
+  const decided = await decideScope(ctx, args);
+  // A place that does not exist: asked about, and the AI may not fall back to the old place in the same answer.
+  if (decided.unknown || (ctx.unknownPlace && !args.area && !args.section)) {
+    if (ctx.unknownPlace) return ctx.unknownPlace;
+    let names = [];
+    try {
+      const p = await placesOf(ctx);
+      names = [...new Set([...(p.departments || []), ...(p.businesses || []), ...(p.goals || [])].map((x) => x.name).filter(Boolean))].slice(0, 15);
+    } catch (_) { /* no names to offer */ }
+    // What the start of this turn put up for the place talked about before is not the answer: nothing is shown or read.
+    if (ctx.show && ctx.show.kind === 'plan') { ctx.show = null; ctx.walk = null; }
+    ctx.unknownPlace = { problem: `No department, company, board, goal or work category called "${decided.unknown}" was found.`, some_places: names, say: 'Say so in one short sentence and ask which one they mean. Nothing was shown; do not look anything else up.' };
+    return ctx.unknownPlace;
+  }
+  const key = ctx.focus.scope ? `${ctx.focus.scope.kind}:${(ctx.focus.scope.ids || []).join(',')}` : 'all';
+  if (ctx.topThree && ctx.topThree.key === key) return ctx.topThree.out;
+  const out = await activeWork(ctx);
+  ctx.topThree = { key, out };
+  return out;
+}
+
 async function runRead(ctx, name, args) {
+  const listTool = name === 'my_day' || name === 'find_tasks';
+  const named = listTool && !!(args?.area || args?.section) && !args?.person && !args?.words;
   // A named kind of list ("today's tasks", "pending tasks"...): only those tasks, whichever list tool the AI chose.
-  if (ctx.listKind === 'first' && (name === 'my_day' || name === 'find_tasks')) return myDay(ctx, { onlyFirst: true });
-  // "What work do I have", "my pending tasks": the top three to do now, unless all of them were asked for.
+  // "What first?" in a place ("what should we do first in Electrical?", or right after asking about one) is that
+  // place's top three, the first one marked.
+  if (ctx.listKind === 'first' && listTool) {
+    const { scope } = await decideScope(ctx, args || {});
+    return scope ? topThreeFor(ctx, args) : myDay(ctx, { onlyFirst: true });
+  }
+  // "What work do I have", "my pending tasks", "what is pending in Hospital": the top three to do now (in that place),
+  // unless all of them were asked for.
   const all = ctx.wantsAll || args?.all === true;
   const general = name === 'my_day' && (!ctx.listKind || ctx.listKind === 'open');
-  const pending = (name === 'find_tasks' || name === 'my_day') && ctx.listKind === 'open' && !args?.words && !args?.person;
+  const pending = listTool && ctx.listKind === 'open' && !args?.words && !args?.person;
   const pendingAsked = name === 'find_tasks' && !ctx.listKind && (args?.which || 'open') === 'open' && !args?.words && !args?.person;
-  if (!all && (general || pending || pendingAsked)) return activeWork(ctx);
+  const assigned = listTool && ctx.listKind === 'assigned_to_me' && !args?.words && !args?.person;
+  if (!all && (general || pending || pendingAsked || assigned || named)) return topThreeFor(ctx, args || {});
   if (all && (general || (name === 'my_day' && ctx.listKind === 'open'))) return name === 'my_day' && !ctx.listKind ? myDay(ctx) : findTasks(ctx, { ...(args || {}), which: 'open' });
   if (ctx.listKind && ctx.listKind !== 'first' && (name === 'my_day' || (name === 'find_tasks' && !args?.words && !args?.person))) {
     return findTasks(ctx, { ...(args || {}), which: ctx.listKind });
@@ -931,7 +1122,7 @@ async function showChanged(ctx, id, kind = 'changed') {
 }
 
 module.exports = {
-  activeWork, showChanged, card, sameWork, proofHint, walkFacts,
+  activeWork, showChanged, card, sameWork, proofHint, walkFacts, decideScope, placeIn, forgetPlaces,
   READ_TOOLS, WRITE_TOOLS, READ_NAMES, WRITE_NAMES, VoiceError,
   runRead, prepare, perform, resolveTask, resolvePerson, slim,
 };

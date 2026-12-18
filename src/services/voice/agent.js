@@ -5,8 +5,9 @@
 const crypto = require('crypto');
 const db = require('../../db');
 const { todayInAppZone, APP_TIMEZONE } = require('../../utils/recurrence');
-const { LANGS, normalizeLang, detectScript, yesNo, splitReply, listKind, mentionsThisTask, soundsTelugu, romanize, wantsAll, asksMore, phrase } = require('../../utils/voiceLang');
+const { LANGS, normalizeLang, detectScript, yesNo, splitReply, listKind, mentionsThisTask, soundsTelugu, romanize, wantsAll, asksMore, asksAboutPlace, phrase } = require('../../utils/voiceLang');
 const tools = require('./tools');
+const { fresh: scopeFresh, meansOwnWork } = require('./scope');
 
 const MAX_MESSAGES = 12;     // kept between turns (what was said, both ways)
 const MAX_TURNS_CACHED = 12; // answers kept for turns sent twice
@@ -106,12 +107,14 @@ function systemPrompt({ actor, lang, focus, pending }) {
     'WHICH TASK: when the person names a task in words, put their words, translated to the English the titles are written in, in `task` (e.g. "material stock register", "Block C"), and do not pass a task_id from an earlier list. Use task_id or a list number only for "it", "that work", "the first one" and the like. If a tool says several tasks match, read the choices and ask which one; never pick one yourself. If it says no task matches, look at the candidates it gives (their titles may be in English while the person spoke another language), and if one clearly means the same, call again with its task_id; otherwise ask.',
     'UNDERSTANDING: work out what the person wants from natural speech; there are no fixed commands. "That work", "it", "the first one", "the second task" refer to the tasks just talked about (below). Turn "tomorrow", "next Monday", "in 2 hours" into real dates and times. If something needed is missing (which task, which day, who), ask one short question. If several tasks or people match, read the choices and ask which.',
     'DATA: always use the tools for facts; never guess or invent a task, person, date or number. Show only the tasks that were asked for. Use my_day only for a general "what are my tasks", "what should I do", "what first and why", "whom to contact". When a kind of task is named, call find_tasks with that `which` instead: tasks for today -> today; pending / not done -> open; assigned to me / given to me -> assigned_to_me; tasks I assigned -> given_by_me; overdue / late -> overdue; urgent / important -> high_priority; tomorrow, this week, stuck, in review likewise. Use reviews for review feedback and rework requests. Use task_details before explaining a task.',
+    'PLACES: when the person asks about the work of one department, company, board, goal or work category ("what is pending in Hospital?", "what should we do next in Construction?", "next plans in Architecture", "pending in Electrical", "Marketing work"), call my_day with `area` = that name as the app writes it (in English, also when they said it in Telugu or Hindi): it shows the top 3 there. For a part of their own work use `section` (my to-dos, assigned to me, vendor follow-ups). A follow-up without a name ("what should we do next?", "what is pending?") stays in the place talked about before: call my_day without `area`. "My tasks", "my work", "overall" means all of their own work again: section everything. Never ask which department or board when none was named. This is only for questions about what work there is: for a change (finishing, adding, editing or moving a task) do not look up a place\'s list first.',
     'TWO QUESTIONS IN ONE: when the person asks two things at once ("my pending tasks, and what comes after the cement work?"), look up and answer both, in the order asked, one short sentence each. "What comes after X" / "what is next after X" means the work that waits for X: call task_details for X and name only what is in its later_work_waiting_on_this (if it is empty, say nothing waits for it). "What does X wait for" / "what comes before X" is its waits_for_tasks. Never swap the two, and never name a task as coming after X just because it is next in a list.',
     'FINISHING WORK: when the person says they finished or completed a task ("this task", "that work", "the first one"), call complete_task for that task. TaskHub decides: their own task without review is marked done; work that needs review goes to the reviewer. Never call it "done" when it went for review: say it went to the reviewer, who will check it.',
     'NEW TASKS: "add / create / new task" (కొత్త పని, नया काम) is always create_task, also when it names a day ("tomorrow"); a reminder only when they say remind. A new task needs only three things: what it is, the due day, and how urgent. Ask only for the ones the person did not say, together in one short question (for example "How urgent is it?" when they gave the work and the day). Never ask for a time of day, a reminder, or who it is for (it is for the speaker unless they named someone), and never ask to confirm something they already said ("tomorrow" is the due day). Once you have those three (or they said there is no date or it does not matter), call create_task straight away: it reads the task back with the Yes/No buttons.',
     'CHANGES: calling a change tool does NOT make the change; it prepares it and the person must say yes. So when the person asks for a change and you have what it needs, CALL THE TOOL STRAIGHT AWAY. Never ask "shall I…?" in your own words before calling it: the Yes/No buttons only appear for a change the tool has prepared. After calling one, read back its summary in the person\'s language as one short question (for example "Mark Collect cement quotation as done?"). Never say a change is done unless a tool result says status done. If a result says failed or not allowed, say so simply and offer what they can do instead. One change at a time.',
     'If a tool says the person may not do something, never look for another way around it.',
-    list ? `Tasks just talked about: ${list}.` : '',
+    list ? `Tasks just talked about (already on the screen): ${list}.` : '',
+    focus.scope && focus.scope.label ? `Place talked about: ${focus.scope.label} (follow-ups without a place stay there).` : '',
     focus.last?.on_screen ? `ON THE SCREEN NOW, being explained: ${focus.last.title} [id ${focus.last.id}]. "This task", "this one", "it", "ఈ పని", "यह काम" mean this task.` : '',
     focus.last && !focus.last.on_screen ? `The task talked about last ("it", "that work"): ${focus.last.title} [id ${focus.last.id}].` : '',
     pending ? `WAITING FOR A YES: "${pending.summary}". If the person agrees, call answer_pending with yes; if they refuse or change their mind, call answer_pending with no (then do what they ask instead, if anything).` : '',
@@ -313,6 +316,19 @@ async function turn(opts) {
     } else if (heard && ctx.listKind && !result) {
       preloadCall = { name: 'find_tasks', args: { which: ctx.listKind } };
       try { preloaded = await tools.runRead(ctx, 'find_tasks', preloadCall.args); } catch (err) { preloaded = { problem: 'The tasks could not be loaded just now.' }; }
+    } else if (heard && !result && !s.pending && asksAboutPlace(heard)) {
+      // "What should we do next in Construction?", "Marketing work": a place named in a question about work shows
+      // that place's top three at once, whatever the AI would pick.
+      let named = null;
+      try { named = await tools.placeIn(ctx, heard); } catch (_) { named = null; }
+      // "What should we do next?" right after a place: that place again, at once (not when another place may be
+      // named, "pending in the Dubai office": the AI looks that one up).
+      const otherPlace = /\b(in|at|for|under|from)\s+(the\s+)?(?!this\b|that\b|here\b|it\b)\w/i.test(heard);
+      const followUp = !named && !otherPlace && s.focus.scope && scopeFresh(s.focus.scope) && !meansOwnWork(heard);
+      if (named || followUp) {
+        preloadCall = { name: 'my_day', args: {} };
+        try { preloaded = await tools.runRead(ctx, 'my_day', {}); } catch (err) { preloaded = { problem: 'The tasks could not be loaded just now.' }; }
+      }
     }
 
     const history = s.messages.slice(-MAX_MESSAGES).map((m) => ({ role: m.role, content: m.content }));
@@ -417,7 +433,11 @@ async function turn(opts) {
     if (!heard && profile.lang && reply.lang !== profile.lang && detectScript(reply.text) === 'en' && profile.lang !== 'en') reply.lang = profile.lang;
     s.lang = reply.lang || s.lang;
 
-    if (userLine) s.messages.push({ role: 'user', content: userLine });
+    // A question answered only by the cards (read aloud, nothing said) is not kept: left without an answer in the
+    // history, the AI would answer it again in the next turn ("I finished X" -> the list again). What was shown stays
+    // in focus (the list and the place talked about).
+    const cardsOnly = !reply.text && ctx.walk && ctx.show && ['plan', 'tasks'].includes(ctx.show.kind);
+    if (userLine && !cardsOnly) s.messages.push({ role: 'user', content: userLine });
     if (reply.text) s.messages.push({ role: 'assistant', content: `[${reply.lang}] ${reply.text}` });
     s.messages = s.messages.slice(-MAX_MESSAGES);
 

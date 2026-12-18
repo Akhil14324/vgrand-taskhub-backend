@@ -338,4 +338,15 @@ function listKind(text) {
   return null;
 }
 
-module.exports = { LANGS, CODES, normalizeLang, detectScript, romanize, soundsTelugu, wantsAll, asksMore, yesNo, navCommand, listKind, mentionsThisTask, looksEmpty, splitReply, phrase, PHRASES };
+// A question about what work there is ("what should we do next in Construction?", "next plans in Architecture",
+// "Marketing work"): with a place named in it, that place's top three is shown. Not a change, not one task, and not
+// "what comes after X" (that is about the order of one task).
+const WORK_QUESTION = /\b(pending|next|plans?|left|remaining|to ?do|tasks?|works?|to-?dos?|jobs?|priorit(y|ies)|focus)\b|\b(what|which)\b[^?]*\b(do|start|done)\b|పెండింగ్|తర్వాత|పని|పనులు|ఏం చేయాలి|लंबित|बाकी|अगला|अगले|आगे|काम|क्या करना|அடுத்து|வேலை|ಮುಂದೆ|ಕೆಲಸ/i;
+const ORDER_OF_ONE = /\b(after|before|waits? for|depends? on)\b|తర్వాత ఏ|ముందు ఏ|के बाद|से पहले/i;
+function asksAboutPlace(text) {
+  const t = String(text || '');
+  if (!t || mentionsThisTask(t) || ACTION.test(t) || ORDER_OF_ONE.test(t)) return false;
+  return WORK_QUESTION.test(t);
+}
+
+module.exports = { LANGS, CODES, normalizeLang, detectScript, romanize, soundsTelugu, wantsAll, asksMore, yesNo, navCommand, listKind, mentionsThisTask, asksAboutPlace, looksEmpty, splitReply, phrase, PHRASES };
