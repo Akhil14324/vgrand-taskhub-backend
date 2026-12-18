@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { normalizeLang, detectScript, yesNo, looksEmpty, splitReply, listKind, mentionsThisTask } = require('./voiceLang');
+const { normalizeLang, detectScript, yesNo, looksEmpty, splitReply, listKind, mentionsThisTask, soundsTelugu, romanize } = require('./voiceLang');
 
 test('normalizeLang reads codes, BCP-47 tags and names', () => {
   assert.equal(normalizeLang('te-IN'), 'te');
@@ -22,6 +22,28 @@ test('detectScript tells the Indian scripts apart', () => {
   // Mixed: a Telugu sentence with English task words is still Telugu.
   assert.equal(detectScript('నా vendor follow-up task ఏమైంది'), 'te');
   assert.equal(detectScript('12 3'), null);
+});
+
+test('Telugu written in English or Hindi letters is still Telugu', () => {
+  // The demo sentence, as the recogniser may write it either way.
+  assert.equal(soundsTelugu('Naa pending tasks enti?'), true);
+  assert.equal(soundsTelugu('ना पेंडिंग टास्क्स एंटी?'), true);
+  assert.equal(soundsTelugu('cement quotation pani ayyindi'), true);
+  assert.equal(soundsTelugu('meeru repu evaru ki call cheyali'), true);
+  // Hindi, English and Telugu in its own script are left alone.
+  assert.equal(soundsTelugu('आज मेरे पेंडिंग काम क्या हैं'), false);
+  assert.equal(soundsTelugu('mera kaam kya hai'), false);
+  assert.equal(soundsTelugu('naa kaam'), false); // "naa" alone is Hindi too
+  assert.equal(soundsTelugu('What are my pending tasks?'), false);
+  assert.equal(soundsTelugu('నా పెండింగ్ పనులు ఏమిటి'), false);
+  assert.equal(soundsTelugu(''), false);
+  assert.equal(romanize('पनुलु एंटी'), 'panulu entii');
+  assert.equal(romanize('ना पेंडिंग काम'), 'naa pending kaam');
+  assert.equal(romanize('Block C'), 'Block C');
+  // The kind of list is read from the words as heard and as spelt out.
+  assert.equal(listKind('ना पेंडिंग टास्क्स एंटी'), 'open');
+  assert.equal(listKind(romanize('ఈ రోజు')), null);
+  assert.equal(listKind('ivala naa tasks enti'), 'today');
 });
 
 test('yesNo understands short answers in several languages', () => {

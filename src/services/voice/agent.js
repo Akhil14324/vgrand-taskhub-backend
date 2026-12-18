@@ -5,7 +5,7 @@
 const crypto = require('crypto');
 const db = require('../../db');
 const { todayInAppZone, APP_TIMEZONE } = require('../../utils/recurrence');
-const { LANGS, normalizeLang, detectScript, yesNo, splitReply, listKind, mentionsThisTask } = require('../../utils/voiceLang');
+const { LANGS, normalizeLang, detectScript, yesNo, splitReply, listKind, mentionsThisTask, soundsTelugu, romanize } = require('../../utils/voiceLang');
 const tools = require('./tools');
 
 const MAX_MESSAGES = 12;     // kept between turns (what was said, both ways)
@@ -106,6 +106,7 @@ function systemPrompt({ actor, lang, focus, pending }) {
     'WHICH TASK: when the person names a task in words, put their words, translated to the English the titles are written in, in `task` (e.g. "material stock register", "Block C"), and do not pass a task_id from an earlier list. Use task_id or a list number only for "it", "that work", "the first one" and the like. If a tool says several tasks match, read the choices and ask which one; never pick one yourself. If it says no task matches, look at the candidates it gives (their titles may be in English while the person spoke another language), and if one clearly means the same, call again with its task_id; otherwise ask.',
     'UNDERSTANDING: work out what the person wants from natural speech; there are no fixed commands. "That work", "it", "the first one", "the second task" refer to the tasks just talked about (below). Turn "tomorrow", "next Monday", "in 2 hours" into real dates and times. If something needed is missing (which task, which day, who), ask one short question. If several tasks or people match, read the choices and ask which.',
     'DATA: always use the tools for facts; never guess or invent a task, person, date or number. Show only the tasks that were asked for. Use my_day only for a general "what are my tasks", "what should I do", "what first and why", "whom to contact". When a kind of task is named, call find_tasks with that `which` instead: tasks for today -> today; pending / not done -> open; assigned to me / given to me -> assigned_to_me; tasks I assigned -> given_by_me; overdue / late -> overdue; urgent / important -> high_priority; tomorrow, this week, stuck, in review likewise. Use reviews for review feedback and rework requests. Use task_details before explaining a task.',
+    'TWO QUESTIONS IN ONE: when the person asks two things at once ("my pending tasks, and what comes after the cement work?"), look up and answer both, in the order asked, one short sentence each. "What comes after X" / "what is next after X" means the work that waits for X: call task_details for X and name only what is in its later_work_waiting_on_this (if it is empty, say nothing waits for it). "What does X wait for" / "what comes before X" is its waits_for_tasks. Never swap the two, and never name a task as coming after X just because it is next in a list.',
     'FINISHING WORK: when the person says they finished or completed a task ("this task", "that work", "the first one"), call complete_task for that task. TaskHub decides: their own task without review is marked done; work that needs review goes to the reviewer. Never call it "done" when it went for review: say it went to the reviewer, who will check it.',
     'NEW TASKS: "add / create / new task" (కొత్త పని, नया काम) is always create_task, also when it names a day ("tomorrow"); a reminder only when they say remind. A new task needs only three things: what it is, the due day, and how urgent. Ask only for the ones the person did not say, together in one short question (for example "How urgent is it?" when they gave the work and the day). Never ask for a time of day, a reminder, or who it is for (it is for the speaker unless they named someone), and never ask to confirm something they already said ("tomorrow" is the due day). Once you have those three (or they said there is no date or it does not matter), call create_task straight away: it reads the task back with the Yes/No buttons.',
     'CHANGES: calling a change tool does NOT make the change; it prepares it and the person must say yes. So when the person asks for a change and you have what it needs, CALL THE TOOL STRAIGHT AWAY. Never ask "shall I…?" in your own words before calling it: the Yes/No buttons only appear for a change the tool has prepared. After calling one, read back its summary in the person\'s language in one short sentence and ask yes or no. Never say a change is done unless a tool result says status done. If a result says failed or not allowed, say so simply and offer what they can do instead. One change at a time.',
@@ -207,13 +208,17 @@ async function turn(opts) {
     // greeting). The task records stay as they are; only the answer is in the person's language.
     const heardCode = normalizeLang(opts.heardLang);
     const script = heard ? detectScript(heard, { preferred: s.lang || profile.lang }) : null;
-    const native = heardCode && heardCode !== 'en' ? heardCode : script && script !== 'en' ? script : null;
+    // Telugu said the way it is typed in English letters may come back in English or Hindi letters, tagged Hindi:
+    // its words decide (voiceLang.soundsTelugu), and the AI is told to read it as Telugu.
+    const teluguInOtherLetters = !!heard && heardCode !== 'te' && soundsTelugu(heard);
+    const native = teluguInOtherLetters ? 'te' : heardCode && heardCode !== 'en' ? heardCode : script && script !== 'en' ? script : null;
     const english = !native && heard && (heardCode === 'en' || (script === 'en' && heard.split(/\s+/).length > 2));
     const lang = native || (english ? 'en' : null) || (!heard ? profile.lang || heardCode : null) || s.lang || profile.lang || 'en';
     s.lang = lang;
 
     const ctx = {
-      actor, focus: s.focus, call: opts.call, show: null, heard, listKind: listKind(heard),
+      actor, focus: s.focus, call: opts.call, show: null, heard,
+      listKind: listKind(heard) || (teluguInOtherLetters ? listKind(romanize(heard)) : null),
       setLanguage: async (value) => {
         const code = value === 'auto' ? null : normalizeLang(value);
         await saveProfile(actor.id, { lang: code });
@@ -294,6 +299,10 @@ async function turn(opts) {
     const history = s.messages.slice(-MAX_MESSAGES).map((m) => ({ role: m.role, content: m.content }));
     const messages = [{ role: 'system', content: systemPrompt({ actor, lang: replyLang(), focus: s.focus, pending: s.pending }) }, ...history];
     if (userLine) messages.push({ role: 'user', content: userLine });
+    if (userLine && teluguInOtherLetters) {
+      const spelt = romanize(heard);
+      messages.push({ role: 'system', content: `The person spoke Telugu; the speech recogniser wrote it in ${detectScript(heard) === 'en' ? 'English' : 'Hindi'} letters${spelt !== heard ? ` (sounds like: "${spelt}")` : ''}. Read it as Telugu and answer in Telugu, in Telugu script.` });
+    }
     if (instruction) messages.push({ role: 'system', content: instruction });
     if (preloaded) {
       messages.push({ role: 'assistant', content: null, tool_calls: [{ id: `preload_${preloadCall.name}`, type: 'function', function: { name: preloadCall.name, arguments: JSON.stringify(preloadCall.args) } }] });

@@ -46,20 +46,33 @@ function dueWords(due, today) {
   return d > 1 ? `in ${d} days` : `${-d} days late`;
 }
 
+// Said when the AI has nothing for a task: its title, priority and due day as they are.
+const plainLine = (t) => [t.title, t.priority ? `${t.priority} priority` : null, t.due ? `due ${t.due}` : null].filter(Boolean).join('. ');
+
 async function explainTasks({ tasks, lang, today, chat = chatJSON }) {
   const list = (tasks || []).slice(0, MAX_TASKS);
   if (!list.length) return [];
   const langName = (LANGS[lang] && LANGS[lang].label) || 'English';
-  const out = await chat({
-    system: system(langName),
-    user: JSON.stringify({ today, language: langName, tasks: list.map(forSpeech(today)) }),
-    temperature: 0.3,
-    maxTokens: 300 + list.length * 160,
-  });
+  let out;
+  try {
+    out = await chat({
+      system: system(langName),
+      user: JSON.stringify({ today, language: langName, tasks: list.map(forSpeech(today)) }),
+      temperature: 0.3,
+      maxTokens: 300 + list.length * 160,
+    });
+  } catch (err) {
+    // The AI is busy or down: the walk-through still reads each card plainly, and the plain lines are not kept
+    // (`fallback`), so asking again later gets the real explanations.
+    console.warn('[voice] explanations could not be written, reading the cards plainly:', err.message);
+    const plain = list.map((t) => ({ id: t.id, text: plainLine(t) }));
+    Object.defineProperty(plain, 'fallback', { value: true });
+    return plain;
+  }
   const byId = new Map((out && Array.isArray(out.segments) ? out.segments : [])
     .filter((x) => x && Number(x.id) && typeof x.text === 'string' && x.text.trim())
     .map((x) => [Number(x.id), x.text.replace(/[*#_`>]+/g, '').replace(/\s+/g, ' ').trim().slice(0, 600)]));
-  return list.map((t) => ({ id: t.id, text: byId.get(Number(t.id)) || t.title }));
+  return list.map((t) => ({ id: t.id, text: byId.get(Number(t.id)) || plainLine(t) }));
 }
 
 module.exports = { explainTasks, dueWords, MAX_TASKS };

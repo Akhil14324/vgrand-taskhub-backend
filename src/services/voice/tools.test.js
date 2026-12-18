@@ -219,3 +219,40 @@ test('a second lookup in the same answer that finds nothing keeps the cards alre
   await tools.runRead(ctx, 'find_tasks', { which: 'open', words: 'cement' });
   assert.deepEqual(ctx.show.items.map((t) => t.id), [57]);
 });
+
+test('two questions in one: "what comes after" is read from the records, and the pending list stays on screen', async () => {
+  const app = fakeApp({ tasks: [
+    task(50, 'Collect cement quotation', { mine: true, priority: 1, depends_on: [] }),
+    task(52, 'Finalize plumbing materials', { mine: true, priority: 2, waits_for: ['Collect cement quotation'] }),
+  ] });
+  const base = app.call;
+  const info = { 50: { id: 50, waits_for: [], holds_up: 1, comes_after: ['Finalize plumbing materials'] }, 52: { id: 52, waits_for: ['Collect cement quotation'], holds_up: 0, comes_after: [] } };
+  const ctx = {
+    ...ctxOf(app),
+    listKind: 'open', // the person named a list ("my pending tasks")
+    call: async (m, p, b) => {
+      if (p.startsWith('/voice/internal/tasks')) return { status: 200, data: { tasks: (await base('GET', '/voice/internal/tasks?words=cement plumbing')).data.tasks } };
+      if (p.startsWith('/voice/internal/task-info')) {
+        const ids = new URLSearchParams(p.split('?')[1]).get('ids').split(',').map(Number);
+        return { status: 200, data: { tasks: ids.map((id) => info[id]).filter(Boolean) } };
+      }
+      return base(m, p, b);
+    },
+  };
+  const list = await tools.runRead(ctx, 'find_tasks', { which: 'open' });
+  assert.deepEqual(list.tasks.find((t) => t.id === 50).later_work_waiting_on_this, ['Finalize plumbing materials']);
+  assert.match(list.screen, /also asked something else/);
+  // The walk-through says what each task holds up, from the records.
+  assert.deepEqual(ctx.walk.tasks.find((t) => t.id === 50).holds_up, ['Finalize plumbing materials']);
+  const details = await tools.runRead(ctx, 'task_details', { task_id: 50 });
+  assert.deepEqual(details.later_work_waiting_on_this, ['Finalize plumbing materials']);
+  assert.deepEqual(details.waits_for_tasks, []);
+  // The second lookup does not replace the list the first part of the question asked for.
+  assert.equal(ctx.show.kind, 'tasks');
+  assert.equal(ctx.show.items.length, 2);
+  // Without a named list, asking about one task shows that task alone.
+  const ctx2 = { ...ctx, listKind: null, show: null };
+  await tools.runRead(ctx2, 'find_tasks', { which: 'open' });
+  await tools.runRead(ctx2, 'task_details', { task_id: 50 });
+  assert.equal(ctx2.show.kind, 'task');
+});

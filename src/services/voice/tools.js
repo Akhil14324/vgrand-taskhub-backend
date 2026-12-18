@@ -26,7 +26,7 @@ const READ_TOOLS = [
     which: { type: 'string', enum: ['open', 'assigned_to_me', 'high_priority', 'overdue', 'today', 'tomorrow', 'this_week', 'blocked', 'in_review', 'done_recently', 'given_by_me'], description: 'Pick exactly what was asked, so only those tasks are shown: open = pending / not finished work; assigned_to_me = tasks someone else assigned to the person ("my assigned tasks", "tasks given to me"); given_by_me = tasks the person assigned to others ("tasks I assigned/gave"); today = due today ("today\'s tasks"); overdue = late; high_priority = urgent or important.' },
     person: { type: 'string', description: 'name of the person the task is with (default: the speaker for most lists)' },
   }),
-  fn('task_details', 'Everything about one task: what it asks for, steps, status, dates, who gave it, who to contact, what it waits for, blockers, last review feedback, where work stopped.', TASK),
+  fn('task_details', 'Everything about one task: what it asks for, steps, status, dates, who gave it, who to contact, what it waits for (waits_for_tasks: must be done BEFORE it), what comes after it (later_work_waiting_on_this: can start only AFTER it is done), blockers, last review feedback, where work stopped. Use it for "what comes after X", "what is next after X", "what does X wait for".', TASK),
   fn('notifications', 'The person\'s latest notifications.', { only_unread: { type: 'boolean' } }),
   fn('reviews', 'Review status: work the person sent for review, feedback on work sent back for changes, and work waiting for the person to review.'),
   fn('vendor_followups', 'Vendor and contractor follow-ups: who to call, what is overdue, meetings, what they hold up.'),
@@ -161,7 +161,7 @@ function walkFacts(t, extra = {}) {
     priority: c.priority_name || undefined, status: c.status,
     given_by: c.given_by || undefined, company: c.company || undefined,
     why: (t.plan?.why || []).slice(0, 2),
-    holds_up: (t.plan?.blocking || []).slice(0, 2).map((b) => b.title),
+    holds_up: (t.plan?.blocking?.length ? t.plan.blocking.map((b) => b.title) : t.info_after || []).slice(0, 2),
     next_step: t.plan?.actions?.[0]?.text || (typeof t.plan?.actions?.[0] === 'string' ? t.plan.actions[0] : undefined),
     contact: t.plan?.contact ? `${t.plan.contact.name}${t.plan.contact.phone ? ` ${t.plan.contact.phone}` : ''}` : undefined,
     waits_for: [...waits, ...blockers],
@@ -180,11 +180,16 @@ function walk(ctx, kind, tasks, today) {
   ctx.walk = tasks.length ? { kind, today: today || todayInAppZone(), tasks: tasks.slice(0, 12).map(own) } : null;
 }
 
+const LIST_KINDS = new Set(['plan', 'tasks']);
+
 /** What the screen should show with this answer (the last thing looked up or changed). */
 function show(ctx, kind, title, items, extra = {}) {
   // Two questions in one breath ("my pending tasks? and what after the cement work?"): a second lookup that finds
   // nothing does not wipe the cards the first one put on the screen.
   if (!items.length && !extra.in_review?.length && ctx.show && ctx.show.items?.length) return;
+  // ...and when a kind of list was asked for in words ("my pending tasks"), looking up one task to answer a second
+  // question in the same sentence ("and what comes after X?") keeps that list on the screen, explained card by card.
+  if (kind === 'task' && ctx.listKind && ctx.show && LIST_KINDS.has(ctx.show.kind) && ctx.show.items?.length) return;
   ctx.show = { kind, title, items: items.slice(0, 12), ...extra };
 }
 
@@ -202,7 +207,7 @@ async function withInfo(ctx, list) {
     const info = new Map(((out.status < 400 && out.data?.tasks) || []).map((x) => [x.id, x]));
     return list.map((t) => {
       const x = info.get(t.id);
-      return x ? { ...t, department: x.department, info_waits: x.waits_for, info_holds: x.holds_up } : t;
+      return x ? { ...t, department: x.department, info_waits: x.waits_for, info_holds: x.holds_up, info_after: x.comes_after || [] } : t;
     });
   } catch (_) {
     return list;
@@ -433,17 +438,21 @@ async function findTasks(ctx, a) {
   const shown = await withInfo(ctx, list);
   const titles = { open: 'Pending tasks', assigned_to_me: 'Assigned to you', high_priority: 'High-priority tasks', overdue: 'Overdue tasks', today: 'Due today', tomorrow: 'Due tomorrow', this_week: 'Due this week', blocked: 'Stuck tasks', in_review: 'Waiting for review', done_recently: 'Finished lately', given_by_me: 'Tasks you assigned' };
   show(ctx, 'tasks', `${titles[which] || 'Tasks'}${person && person.id !== ctx.actor.id ? ` · ${person.name}` : ''}`, shown.map((t, i) => card(t, { ref: i + 1 })),
-    apart.length ? { in_review: apart.map((t) => card(t)) } : {});
-  walk(ctx, 'tasks', list.map((t) => walkFacts(t)));
+    // `list` / `list_person` let the app write the heading in the screen's language (the title is the English one).
+    { list: which, list_person: person && person.id !== ctx.actor.id ? person.name : undefined, ...(apart.length ? { in_review: apart.map((t) => card(t)) } : {}) });
+  walk(ctx, 'tasks', shown.map((t) => walkFacts(t)));
   // Spoken over by the walk-through: the AI gives only an overview (see the prompt), never the list itself.
   const reviewNote = apart.length ? ` Then say in a few words that ${apart.length === 1 ? `"${apart[0].title}" is` : `${apart.length} tasks are`} already sent for review and waiting for the reviewer (shown apart below).` : '';
   return {
     count: list.length,
-    tasks: list.map((t, i) => ({ ...slim(t, i + 1), given_by: t.given_by || undefined, waits_for: t.waits_for?.length ? t.waits_for : undefined })),
+    tasks: shown.map((t, i) => ({
+      ...slim(t, i + 1), given_by: t.given_by || undefined, waits_for: t.waits_for?.length ? t.waits_for : undefined,
+      later_work_waiting_on_this: t.info_after?.length ? t.info_after : undefined,
+    })),
     waiting_for_review: apart.length ? apart.map((t) => ({ title: t.title, given_by: t.given_by || undefined })) : undefined,
     person: person ? person.name : undefined,
     screen: list.length
-      ? `The app now explains each of these tasks aloud, one by one, in this order. Say only one short overview sentence: how many tasks there are to do, and that the first one is "${list[0].title}" (the top card); do not describe the tasks and do not ask a question.${reviewNote}`
+      ? `The app now explains each of these tasks aloud, one by one, in this order. Say only one short overview sentence: how many tasks there are to do, and that the first one is "${list[0].title}" (the top card); do not describe the tasks and do not ask a question.${reviewNote} If the person also asked something else in the same sentence, answer that too, in one more short sentence, from tool results only.`
       : apart.length ? `Nothing is left to do.${reviewNote}` : undefined,
   };
 }
@@ -456,7 +465,10 @@ async function taskDetails(ctx, a) {
   const w = t.workflow || {};
   const review = t.last_review || null;
   const carry = (t.carry || [])[0] || null;
-  show(ctx, 'task', 'Task', [card(t, { notes: s(t.notes, 600) || null, steps, feedback: review && review.decision_note ? review.decision_note : null })]);
+  // What comes after it: unfinished tasks that can start only once this one is done.
+  const [info] = await withInfo(ctx, [t]);
+  const after = info.info_after || [];
+  show(ctx, 'task', 'Task', [card(info, { notes: s(t.notes, 600) || null, steps, feedback: review && review.decision_note ? review.decision_note : null })]);
   return {
     ...slim(t),
     what_it_asks: s(t.notes, 1500) || null,
@@ -465,6 +477,7 @@ async function taskDetails(ctx, a) {
     accountable: t.assignee_name || null,
     blockers: (t.blockers || []).filter((b) => !b.resolved_at).map((b) => ({ kind: b.kind, note: b.note, waiting_for: b.blocked_by_user_name || b.blocked_by_name || b.blocked_by_todo_title || null })),
     waits_for_tasks: (t.depends_on || []).map((d) => ({ title: d.title, done: !!d.is_done, owner: d.assignee_name || null })),
+    later_work_waiting_on_this: after,
     vendor: w.vendor || w.contact_name ? { name: w.vendor || w.contact_name, contact: w.contact_name || null, phone: w.contact_phone || null, status: w.contact_status || null, next_follow_up: w.follow_up || null, next_action: w.next_action || null } : null,
     review: review ? { status: review.status, reviewer: review.reviewer_name || null, feedback: review.decision_note || null } : null,
     stopped_last_time: carry ? { day: ymd(carry.day), where: carry.note || null, next_step: carry.next_step || null } : null,
@@ -587,7 +600,7 @@ async function prepare(ctx, name, a) {
           const target = forOther ? person.id : ctx.actor.id;
           const same = found.filter((t) => sameWork(t.title, title) && (t.assignee_id === target || (!t.assignee_id && t.created_by === ctx.actor.id)));
           if (same.length) {
-            show(ctx, 'tasks', 'Already in TaskHub', same.slice(0, 3).map((t) => card(t)));
+            show(ctx, 'tasks', 'Already in TaskHub', same.slice(0, 3).map((t) => card(t)), { list: 'same' });
             remember(ctx, same.slice(0, 3));
             throw new VoiceError(`An open task like this already exists: ${same.slice(0, 3).map((t) => `"${t.title}"${t.assignee_name ? ` with ${t.assignee_name}` : ''}${ymd(t.due_date) ? `, due ${ymd(t.due_date)}` : ''}`).join('; ')}. Ask whether this is the same work (then nothing new is made) or new work; only if new, call create_task again with even_if_similar true.`, { code: 'duplicate' });
           }

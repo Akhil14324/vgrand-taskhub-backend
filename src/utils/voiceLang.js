@@ -58,6 +58,75 @@ function detectScript(text, { preferred } = {}) {
   return latin ? 'en' : null;
 }
 
+// ---- Telugu written in other letters -------------------------------------------------------------------------
+// Telugu spoken the way it is typed in English letters ("naa pending tasks enti?") can come back from the
+// recogniser in English letters or in Hindi letters ("ना पेंडिंग टास्क्स एंटी"), tagged as Hindi. The words still give
+// it away: soundsTelugu() looks for everyday Telugu words in either spelling, so the answer comes in Telugu.
+
+const DEVA_VOWELS = { 'अ': 'a', 'आ': 'aa', 'इ': 'i', 'ई': 'ii', 'उ': 'u', 'ऊ': 'uu', 'ऋ': 'ri', 'ए': 'e', 'ऐ': 'ai', 'ओ': 'o', 'औ': 'au', 'ऍ': 'e', 'ऑ': 'o' };
+const DEVA_SIGNS = { 'ा': 'aa', 'ि': 'i', 'ी': 'ii', 'ु': 'u', 'ू': 'uu', 'ृ': 'ri', 'े': 'e', 'ै': 'ai', 'ो': 'o', 'ौ': 'au', 'ॅ': 'e', 'ॉ': 'o' };
+const DEVA_CONS = {
+  'क': 'k', 'ख': 'kh', 'ग': 'g', 'घ': 'gh', 'ङ': 'n', 'च': 'ch', 'छ': 'chh', 'ज': 'j', 'झ': 'jh', 'ञ': 'n',
+  'ट': 't', 'ठ': 'th', 'ड': 'd', 'ढ': 'dh', 'ण': 'n', 'त': 't', 'थ': 'th', 'द': 'd', 'ध': 'dh', 'न': 'n',
+  'प': 'p', 'फ': 'ph', 'ब': 'b', 'भ': 'bh', 'म': 'm', 'य': 'y', 'र': 'r', 'ल': 'l', 'ळ': 'l', 'व': 'v',
+  'श': 'sh', 'ष': 'sh', 'स': 's', 'ह': 'h', 'क़': 'q', 'ख़': 'kh', 'ग़': 'g', 'ज़': 'z', 'ड़': 'r', 'ढ़': 'rh', 'फ़': 'f', 'य़': 'y',
+};
+
+/** Hindi letters (Devanagari) spelt out in English letters, roughly: "पनुलु एंटी" -> "panulu entii", "पेंडिंग" -> "pending". Other text is kept. */
+function romanize(text) {
+  let out = '';
+  let open = false; // a consonant still carrying its own "a"
+  for (const ch of String(text || '').normalize('NFC')) {
+    if (ch === '\u093c') continue; // nukta: the letter before it is close enough
+    if (DEVA_SIGNS[ch]) { out += DEVA_SIGNS[ch]; open = false; continue; }
+    if (ch === '\u094d') { open = false; continue; } // virama: no vowel
+    // The "a" is said inside a word, not at its end (Hindi spelling: काम is "kaam").
+    if (open) { if (/[\u0900-\u097f]/.test(ch)) out += 'a'; open = false; }
+    if (DEVA_CONS[ch]) { out += DEVA_CONS[ch]; open = true; continue; }
+    if (DEVA_VOWELS[ch]) { out += DEVA_VOWELS[ch]; continue; }
+    if (ch === 'ं' || ch === 'ँ') { out += 'n'; continue; }
+    if (ch === 'ः') { out += 'h'; continue; }
+    out += ch;
+  }
+  return out;
+}
+
+// One spelling for the many ways a word is typed: long vowels and doubled letters made single, a final "a" dropped.
+const sameSpelling = (w) => {
+  let x = String(w || '').toLowerCase().replace(/w/g, 'v').replace(/ee|ii/g, 'i').replace(/oo|uu/g, 'u').replace(/(.)\1+/g, '$1');
+  if (x.length > 2) x = x.replace(/a$/, '');
+  return x;
+};
+const wordSet = (list) => new Set(list.split(/\s+/).filter(Boolean).map(sameSpelling));
+// Everyday Telugu words that are not also Hindi or English words.
+const TELUGU_STRONG = wordSet(`enti emiti emaindi emaina cheppu cheppandi chepandi cheppara panulu ivala ivvala eeroju iroju repu
+  ayyindi aindi aipoyindi avvaledu kavali kaavali undi unnayi unnai unnaya ledu levu chesanu chesesanu cheyali cheyyali cheyandi
+  cheyyandi cheyyi evaru eppudu ekkada enduku nenu meeru naaku naadi mundu modata modhata modalu tarvata taruvata ippudu bagundi
+  avunu kaadu vaddu entha enni gurinchi kosam chudu chudandi chupinchu cheppandi pampu pampandi ayipoindi`);
+// Telugu, but also a Hindi word in some spelling ("naa" is Hindi "no", "pani" is Hindi "water"): only count beside another.
+const TELUGU_WEAK = wordSet('naa na mee pani nadi');
+const HINDI = wordSet(`hai hain kya mera meri mere mujhe karo karna kaam aaj kal nahi nahin ka ki ke ko se mein me aur kaun kab
+  kaise kitne kitna wala wali hua hoga sabse pehle baad chahiye batao bataiye mere apna apne raha rahi`);
+
+/**
+ * True when Telugu was spoken but written in English or Hindi letters: an everyday Telugu word is there and the
+ * Telugu words outnumber the Hindi ones. Telugu in its own script needs no help (detectScript reads it).
+ */
+function soundsTelugu(text) {
+  const t = String(text || '');
+  if (!t || detectScript(t) === 'te') return false;
+  const words = new Set(romanize(t).toLowerCase().split(/[^a-z]+/).filter(Boolean).map(sameSpelling));
+  let strong = 0;
+  let weak = 0;
+  let hindi = 0;
+  for (const w of words) {
+    if (TELUGU_STRONG.has(w)) strong += 1;
+    else if (TELUGU_WEAK.has(w)) weak += 1;
+    else if (HINDI.has(w)) hindi += 1;
+  }
+  return strong >= 1 && strong + weak / 2 > hindi;
+}
+
 // Short answers to "Shall I?" in the languages people mix at work (native script and the way it is typed in
 // English letters). Anything longer or unclear goes to the AI, which asks again.
 const YES = [
@@ -248,4 +317,4 @@ function listKind(text) {
   return null;
 }
 
-module.exports = { LANGS, CODES, normalizeLang, detectScript, yesNo, navCommand, listKind, mentionsThisTask, looksEmpty, splitReply, phrase, PHRASES };
+module.exports = { LANGS, CODES, normalizeLang, detectScript, romanize, soundsTelugu, yesNo, navCommand, listKind, mentionsThisTask, looksEmpty, splitReply, phrase, PHRASES };

@@ -182,7 +182,7 @@ router.post('/explain', authenticate, async (req, res, next) => {
     if (!segments) {
       if (!configured()) return res.status(503).json({ error: 'The voice assistant is not switched on yet.', code: 'off' });
       segments = await explainTasks({ tasks: w.tasks, lang, today: w.today, chat: (o) => chatJSON(o) });
-      await db.query(
+      if (!segments.fallback) await db.query(
         `UPDATE voice_sessions SET focus = jsonb_set(focus, '{walk,segments}', COALESCE(focus->'walk'->'segments', '{}'::jsonb) || $3::jsonb), updated_at = NOW()
           WHERE id = $1 AND user_id = $2 AND focus->'walk'->>'id' = $4`,
         [sessionId, req.user.id, JSON.stringify({ [lang]: segments }), w.id]
@@ -223,7 +223,8 @@ router.get('/history', authenticate, async (req, res, next) => {
 // ---- read helpers for the assistant's tools (also fine for the app: only what the person may see) ----------
 
 // GET /api/voice/internal/task-info?ids=1,2 — for the cards: each visible task's department, the unfinished tasks it
-// waits for, and how many unfinished tasks wait for it.
+// waits for, how many unfinished tasks wait for it, and the names of those the person can see (what comes after it,
+// so "what comes after the cement work?" is answered from the records, never guessed).
 router.get('/internal/task-info', authenticate, async (req, res, next) => {
   try {
     const ids = String(req.query.ids || '').split(',').map((v) => parseInt(v, 10)).filter((v) => v > 0).slice(0, 40);
@@ -233,12 +234,19 @@ router.get('/internal/task-info', authenticate, async (req, res, next) => {
               (SELECT array_agg(p.title ORDER BY p.id) FROM todo_dependencies dd JOIN todos p ON p.id = dd.depends_on_id
                 WHERE dd.todo_id = t.id AND NOT p.is_done) AS waits_for,
               (SELECT COUNT(*)::int FROM todo_dependencies dd JOIN todos w ON w.id = dd.todo_id
-                WHERE dd.depends_on_id = t.id AND NOT w.is_done) AS holds_up
+                WHERE dd.depends_on_id = t.id AND NOT w.is_done) AS holds_up,
+              (SELECT array_agg(x.title ORDER BY x.id) FROM (
+                 SELECT w.id, w.title FROM todo_dependencies dd JOIN todos w ON w.id = dd.todo_id
+                  WHERE dd.depends_on_id = t.id AND NOT w.is_done
+                    AND hierarchy_can_see($2, w.business_id, w.site_id, w.project_id)
+                    AND (w.business_id IS NOT NULL OR w.created_by = $2 OR w.assignee_id = $2
+                         OR EXISTS (SELECT 1 FROM todo_members m WHERE m.todo_id = w.id AND m.user_id = $2))
+                  ORDER BY w.id LIMIT 3) x) AS comes_after
          FROM todos t LEFT JOIN departments d ON d.id = hierarchy_task_department(t.id)
         WHERE t.id = ANY($1::int[]) AND hierarchy_can_see($2, t.business_id, t.site_id, t.project_id)`,
       [ids, req.user.id]
     );
-    res.json({ tasks: rows.map((r) => ({ id: r.id, department: r.department || null, waits_for: r.waits_for || [], holds_up: r.holds_up || 0 })) });
+    res.json({ tasks: rows.map((r) => ({ id: r.id, department: r.department || null, waits_for: r.waits_for || [], holds_up: r.holds_up || 0, comes_after: r.comes_after || [] })) });
   } catch (err) {
     next(err);
   }
