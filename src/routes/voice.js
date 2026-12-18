@@ -12,6 +12,7 @@ const { explainTasks } = require('../services/voice/explain');
 const { chatJSON } = require('../utils/openai');
 const speech = require('../services/voice/speech');
 const agent = require('../services/voice/agent');
+const tools = require('../services/voice/tools');
 
 /**
  * /api/voice: the Voice Assistant (full voice control). See README "Voice assistant".
@@ -21,6 +22,7 @@ const agent = require('../services/voice/agent');
  *                           (open | confirm | cancel), speak (default true). Answers { reply: { text, lang },
  *                           audio?: { mime, base64 }, pending, result, heard, session_id }.
  *   POST /speak             { text, lang } -> audio/mpeg, or 204 when the device should speak it itself ("repeat")
+ *   GET  /active?session_id the top 3 tasks to do now, worked out again (the screen asks when a task changes anywhere)
  *   GET  /history           my voice changes (the audit trail)
  * The assistant's tools reach the app through its own API as the person speaking, so it can see and change exactly
  * what they can in the app, and nothing else. Two small read helpers for those tools live here too (/internal/*).
@@ -208,6 +210,31 @@ router.post('/speak', authenticate, async (req, res, next) => {
     if (!spoken) return res.status(204).end();
     res.set('Content-Type', spoken.mime).set('Cache-Control', 'no-store').send(spoken.audio);
   } catch (err) {
+    next(err);
+  }
+});
+
+// GET /api/voice/active?session_id= — the top three tasks to do now, worked out again from My Work's plan, as the
+// cards to show (nothing is read aloud). The voice screen asks for it when any task changes (todo:changed), so a task
+// finished, added or changed anywhere (To-Do, My Work, Review, another device) is replaced at once. With the
+// conversation's id, "the first one" then means the first of the new three.
+router.get('/active', authenticate, async (req, res, next) => {
+  try {
+    const actor = await loadActor(req.user.id);
+    const sessionId = uuidish(req.query.session_id);
+    const row = sessionId ? (await db.query('SELECT focus FROM voice_sessions WHERE id = $1 AND user_id = $2', [sessionId, req.user.id])).rows[0] : null;
+    const focus = { ...((row && row.focus) || {}) };
+    const ctx = { actor, focus, show: null, call: (method, path, body) => callApi(req.user.id, method, path, body) };
+    await tools.activeWork(ctx, { walk: false });
+    if (row) {
+      await db.query(
+        `UPDATE voice_sessions SET focus = COALESCE(focus, '{}'::jsonb) || $3::jsonb, updated_at = NOW() WHERE id = $1 AND user_id = $2`,
+        [sessionId, req.user.id, JSON.stringify({ list: focus.list || [], active: true })]
+      );
+    }
+    res.json({ show: ctx.show });
+  } catch (err) {
+    if (err.status && err.status < 500) return res.status(err.status).json({ error: err.message });
     next(err);
   }
 });

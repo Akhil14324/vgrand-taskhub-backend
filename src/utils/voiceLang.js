@@ -276,6 +276,15 @@ const PHRASES = {
   },
 };
 
+// Short confirmations after a change was made (said without asking the AI).
+Object.assign(PHRASES, {
+  completed: { en: 'Task completed.', te: 'పని పూర్తయింది.', hi: 'काम पूरा हो गया.', ta: 'வேலை முடிந்தது.', kn: 'ಕೆಲಸ ಮುಗಿದಿದೆ.' },
+  sent_review: { en: 'Submitted for review.', te: 'సమీక్షకు పంపాను.', hi: 'रिव्यू के लिए भेज दिया.', ta: 'சரிபார்ப்புக்கு அனுப்பப்பட்டது.', kn: 'ಪರಿಶೀಲನೆಗೆ ಕಳುಹಿಸಲಾಗಿದೆ.' },
+  added: { en: 'Task added.', te: 'పని జోడించాను.', hi: 'काम जोड़ दिया.', ta: 'வேலை சேர்க்கப்பட்டது.', kn: 'ಕೆಲಸ ಸೇರಿಸಲಾಗಿದೆ.' },
+  updated: { en: 'Done.', te: 'అయిపోయింది.', hi: 'हो गया.', ta: 'முடிந்தது.', kn: 'ಆಯಿತು.' },
+  nothing_changed: { en: 'Okay, nothing changed.', te: 'సరే, ఏమీ మార్చలేదు.', hi: 'ठीक है, कुछ नहीं बदला.', ta: 'சரி, எதுவும் மாற்றப்படவில்லை.', kn: 'ಸರಿ, ಏನೂ ಬದಲಾಗಿಲ್ಲ.' },
+});
+
 /** A fixed phrase in a language, English when there is no translation. */
 const phrase = (key, lang) => (PHRASES[key] && (PHRASES[key][lang] || PHRASES[key].en)) || '';
 
@@ -306,6 +315,18 @@ const ACTION = /\b(add|create|make|new|assign|move|postpone|reschedule|remind|co
 // A question about the order ("which task should I complete first?") is not a request to complete one.
 const ORDER_QUESTION = /^\s*(what|which)\b[^.!]*\b(should|shall|do|can|must)\s+i\s+(complete|finish|do|start|take up)\b[^.!]*\bfirst\b/i;
 
+// "All my tasks", "every task", "అన్ని పనులు", "सारे काम": the whole list, not only the top three.
+const ALL = /\b(all|every|everything|full list|whole list|entire list)\b|అన్ని|అన్నీ|మొత్తం|सारे|सभी|सब काम|पूरी लिस्ट|எல்லா|ಎಲ್ಲಾ/i;
+const wantsAll = (text) => ALL.test(String(text || ''));
+
+// Something asked besides a list ("my pending tasks, and what comes after the cement work?", "what first and why?"):
+// then the AI's own words are said; otherwise the cards are read and nothing else is said before them.
+const MORE = /\b(and|also|then|plus)\b[^.?!]*\b(what|which|who|whom|when|where|how|why|is|are|does|do|can|tell)\b|\bwhy\b|ఎందుకు|ఇంకా|మరియు|क्यों|और [^?]*(क्या|कौन|कब|कैसे)|ஏன்|ಯಾಕೆ|ಏಕೆ/i;
+function asksMore(text) {
+  const t = String(text || '');
+  return (t.match(/\?/g) || []).length > 1 || MORE.test(t);
+}
+
 function listKind(text) {
   const t = String(text || '');
   if (!t || mentionsThisTask(t)) return null;
@@ -317,4 +338,4 @@ function listKind(text) {
   return null;
 }
 
-module.exports = { LANGS, CODES, normalizeLang, detectScript, romanize, soundsTelugu, yesNo, navCommand, listKind, mentionsThisTask, looksEmpty, splitReply, phrase, PHRASES };
+module.exports = { LANGS, CODES, normalizeLang, detectScript, romanize, soundsTelugu, wantsAll, asksMore, yesNo, navCommand, listKind, mentionsThisTask, looksEmpty, splitReply, phrase, PHRASES };

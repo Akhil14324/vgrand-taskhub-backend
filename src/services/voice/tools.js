@@ -20,11 +20,14 @@ const DATE = (what) => ({ type: 'string', description: `${what}, YYYY-MM-DD` });
 const TIME = (what) => ({ type: 'string', description: `${what}, HH:MM 24 hours` });
 
 const READ_TOOLS = [
-  fn('my_day', 'The person\'s whole work plan (all their open tasks), in the order to do them, worked out from real priorities, deadlines and dependencies. Use it ONLY for a general "what are my tasks", "what should I do", "plan my day", "which task first", "whom should I call": it gives what to do first and why, overdue, due today, carried over, blocked and what blocks it, whom to contact, vendor follow-ups and what goes on tomorrow. For a specific kind of task (today\'s, pending, overdue, assigned, high priority, this week...) use find_tasks with that `which` instead, so only those tasks are shown.'),
+  fn('my_day', 'The person\'s work to do now: the top 3 tasks they can start, in the order My Work gives (real priorities, deadlines, dependencies, and work that holds up others first). Only those 3 are shown and read; the rest wait in the queue. Use it for a general "what are my tasks", "what should I do", "what work is pending", "plan my day", "whom should I call". Pass all: true only when the person asks for all / every task. For a specific kind of task (today\'s, overdue, assigned, high priority, this week...) use find_tasks with that `which` instead.', {
+    all: { type: 'boolean', description: 'only when the person asked for all of their tasks, not just the top ones' },
+  }),
   fn('find_tasks', 'Find tasks the person can see.', {
     words: { type: 'string', description: 'words in the title or notes (in the language titles are written in)' },
     which: { type: 'string', enum: ['open', 'assigned_to_me', 'high_priority', 'overdue', 'today', 'tomorrow', 'this_week', 'blocked', 'in_review', 'done_recently', 'given_by_me'], description: 'Pick exactly what was asked, so only those tasks are shown: open = pending / not finished work; assigned_to_me = tasks someone else assigned to the person ("my assigned tasks", "tasks given to me"); given_by_me = tasks the person assigned to others ("tasks I assigned/gave"); today = due today ("today\'s tasks"); overdue = late; high_priority = urgent or important.' },
     person: { type: 'string', description: 'name of the person the task is with (default: the speaker for most lists)' },
+    all: { type: 'boolean', description: 'only when the person asked for all / every task: pending work is otherwise shown as the top 3' },
   }),
   fn('task_details', 'Everything about one task: what it asks for, steps, status, dates, who gave it, who to contact, what it waits for (waits_for_tasks: must be done BEFORE it), what comes after it (later_work_waiting_on_this: can start only AFTER it is done), blockers, last review feedback, where work stopped. Use it for "what comes after X", "what is next after X", "what does X wait for".', TASK),
   fn('notifications', 'The person\'s latest notifications.', { only_unread: { type: 'boolean' } }),
@@ -191,6 +194,8 @@ function show(ctx, kind, title, items, extra = {}) {
   // question in the same sentence ("and what comes after X?") keeps that list on the screen, explained card by card.
   if (kind === 'task' && ctx.listKind && ctx.show && LIST_KINDS.has(ctx.show.kind) && ctx.show.items?.length) return;
   ctx.show = { kind, title, items: items.slice(0, 12), ...extra };
+  // The top three (activeWork) is kept up to date after a change; any other list on the screen is not.
+  if (LIST_KINDS.has(kind) && ctx.focus) ctx.focus.active = !!extra.active;
 }
 
 async function apiData(ctx, method, path, body) {
@@ -413,7 +418,47 @@ async function myDay(ctx, opts = {}) {
     goes_on_tomorrow: goesOnTomorrow.slice(0, 5).map((t) => slim(t)),
     upcoming_this_week: pick(plan.sections?.upcoming, 5).map((t) => slim(t)),
     note: 'ref numbers follow the in_order list: "the first task" = ref 1.',
-    screen: opts.onlyFirst && ordered.length ? 'Only the task to do first is on the screen. Say in one or two short sentences which task to do first and the main reason; the app then explains it. Do not talk about the other tasks.' : ordered.length ? 'The app now explains each task of in_order aloud, one by one. Say only a short overview (how many, how many late, which is first); do not describe the tasks and do not ask a question.' : undefined,
+    screen: opts.onlyFirst && ordered.length ? 'Only the task to do first is on the screen and the app reads it aloud itself. Say nothing about it (reply with only the language tag), unless the person asked why: then give the main reason in one short sentence.' : ordered.length ? 'The app reads each task of in_order aloud itself. Say nothing about them: reply with only the language tag, unless the person also asked something else, which you answer in one short sentence.' : undefined,
+  };
+}
+
+/**
+ * The work to do now: the top 3 tasks the person can start, in My Work's order (services/plan.js: importance,
+ * urgency, deadlines, dependencies, and work that holds up other work counts extra; a manager's order wins). Blocked,
+ * scheduled and in-review work is never in it; it stays in the queue. With fewer than 3 such tasks, only those show.
+ * Shown as the live list on the voice screen (`active`), worked out again after every change made by voice and
+ * through GET /voice/active when anything changes elsewhere. `walk: false` shows it without reading it aloud.
+ */
+const TOP = 3;
+async function activeWork(ctx, { walk: readAloud = true } = {}) {
+  const plan = await apiData(ctx, 'GET', '/me/plan');
+  const today = plan.today || todayInAppZone();
+  const items = plan.items || [];
+  const ranked = items.filter((t) => t.plan && t.plan.rank && !t.plan.coordinating).sort((a, b) => a.plan.rank - b.plan.rank);
+  const top = ranked.slice(0, TOP);
+  const mine = items.filter((t) => !t.plan?.coordinating);
+  remember(ctx, top);
+  const shown = await withInfo(ctx, top);
+  const extra = {
+    active: true, first_id: top[0] ? top[0].id : null, first_why: [],
+    open_count: mine.length, overdue_count: mine.filter((t) => t.plan?.urgency === 'overdue').length, more: Math.max(0, mine.length - top.length),
+  };
+  const title = 'Top 3 tasks';
+  const cards = shown.map((t, i) => card(t, { ref: i + 1 }));
+  // Set directly: an empty list (the last task just finished) must clear the cards, not keep the old ones.
+  ctx.show = { kind: 'plan', title, items: cards, ...extra };
+  if (ctx.focus) ctx.focus.active = true;
+  ctx.walk = null;
+  if (readAloud) walk(ctx, 'plan', shown.map((t) => walkFacts(t)), today);
+  const first = plan.first && plan.first.kind === 'unblock' ? plan.first : null;
+  return {
+    count: top.length,
+    tasks: top.map((t, i) => slim(t, i + 1)),
+    waiting_in_queue: extra.more,
+    nothing_can_start: !top.length && first ? { what_to_do: first.action?.text || first.action || null } : undefined,
+    screen: top.length
+      ? 'These tasks are on the screen and the app reads each of them aloud itself. Say nothing about them: reply with only the language tag. If the person also asked something else in the same sentence, answer only that, in one short sentence.'
+      : first ? 'No task can be started now. Say in one short sentence what to do to unblock the work (nothing_can_start).' : 'Nothing is left to do. Say so in a few words.',
   };
 }
 
@@ -442,7 +487,7 @@ async function findTasks(ctx, a) {
     { list: which, list_person: person && person.id !== ctx.actor.id ? person.name : undefined, ...(apart.length ? { in_review: apart.map((t) => card(t)) } : {}) });
   walk(ctx, 'tasks', shown.map((t) => walkFacts(t)));
   // Spoken over by the walk-through: the AI gives only an overview (see the prompt), never the list itself.
-  const reviewNote = apart.length ? ` Then say in a few words that ${apart.length === 1 ? `"${apart[0].title}" is` : `${apart.length} tasks are`} already sent for review and waiting for the reviewer (shown apart below).` : '';
+  const reviewNote = apart.length ? ` The screen shows ${apart.length === 1 ? `"${apart[0].title}"` : `${apart.length} tasks`} apart, already sent for review.` : '';
   return {
     count: list.length,
     tasks: shown.map((t, i) => ({
@@ -452,8 +497,8 @@ async function findTasks(ctx, a) {
     waiting_for_review: apart.length ? apart.map((t) => ({ title: t.title, given_by: t.given_by || undefined })) : undefined,
     person: person ? person.name : undefined,
     screen: list.length
-      ? `The app now explains each of these tasks aloud, one by one, in this order. Say only one short overview sentence: how many tasks there are to do, and that the first one is "${list[0].title}" (the top card); do not describe the tasks and do not ask a question.${reviewNote} If the person also asked something else in the same sentence, answer that too, in one more short sentence, from tool results only.`
-      : apart.length ? `Nothing is left to do.${reviewNote}` : undefined,
+      ? `The app reads each of these tasks aloud itself, top card first ("${list[0].title}"). Say nothing about them: reply with only the language tag.${reviewNote} If the person also asked something else in the same sentence, answer only that, in one short sentence, from tool results only.`
+      : apart.length ? `Nothing is left to do.${reviewNote} Say that in one short sentence.` : undefined,
   };
 }
 
@@ -556,6 +601,13 @@ async function findPerson(ctx, a) {
 async function runRead(ctx, name, args) {
   // A named kind of list ("today's tasks", "pending tasks"...): only those tasks, whichever list tool the AI chose.
   if (ctx.listKind === 'first' && (name === 'my_day' || name === 'find_tasks')) return myDay(ctx, { onlyFirst: true });
+  // "What work do I have", "my pending tasks": the top three to do now, unless all of them were asked for.
+  const all = ctx.wantsAll || args?.all === true;
+  const general = name === 'my_day' && (!ctx.listKind || ctx.listKind === 'open');
+  const pending = (name === 'find_tasks' || name === 'my_day') && ctx.listKind === 'open' && !args?.words && !args?.person;
+  const pendingAsked = name === 'find_tasks' && !ctx.listKind && (args?.which || 'open') === 'open' && !args?.words && !args?.person;
+  if (!all && (general || pending || pendingAsked)) return activeWork(ctx);
+  if (all && (general || (name === 'my_day' && ctx.listKind === 'open'))) return name === 'my_day' && !ctx.listKind ? myDay(ctx) : findTasks(ctx, { ...(args || {}), which: 'open' });
   if (ctx.listKind && ctx.listKind !== 'first' && (name === 'my_day' || (name === 'find_tasks' && !args?.words && !args?.person))) {
     return findTasks(ctx, { ...(args || {}), which: ctx.listKind });
   }
@@ -879,7 +931,7 @@ async function showChanged(ctx, id, kind = 'changed') {
 }
 
 module.exports = {
-  showChanged, card, sameWork, proofHint, walkFacts,
+  activeWork, showChanged, card, sameWork, proofHint, walkFacts,
   READ_TOOLS, WRITE_TOOLS, READ_NAMES, WRITE_NAMES, VoiceError,
   runRead, prepare, perform, resolveTask, resolvePerson, slim,
 };

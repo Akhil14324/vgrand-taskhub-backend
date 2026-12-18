@@ -201,10 +201,10 @@ test('a pending list shows work already sent for review apart, and the overview 
   ] });
   const base = app.call;
   const ctx = { ...ctxOf(app), call: async (m, p, b) => (p.startsWith('/voice/internal/tasks') ? { status: 200, data: { tasks: (await base('GET', '/voice/internal/tasks?words=contact submit')).data.tasks } } : p.startsWith('/voice/internal/task-info') ? { status: 200, data: { tasks: [] } } : base(m, p, b)) };
-  const out = await tools.runRead(ctx, 'find_tasks', { which: 'open' });
+  const out = await tools.runRead(ctx, 'find_tasks', { which: 'open', all: true });
   assert.deepEqual(out.tasks.map((t) => t.title), ['Contact plumbing vendor', 'Submit labour attendance']);
   assert.deepEqual(out.waiting_for_review.map((t) => t.title), ['Contact electrical vendor']);
-  assert.match(out.screen, /first one is "Contact plumbing vendor"/);
+  assert.match(out.screen, /top card first \("Contact plumbing vendor"\)/);
   assert.deepEqual(ctx.show.items.map((t) => t.id), [57, 51]);
   assert.deepEqual(ctx.show.in_review.map((t) => t.id), [53]);
   assert.deepEqual(ctx.walk.tasks.map((t) => t.id), [57, 51]);
@@ -239,7 +239,7 @@ test('two questions in one: "what comes after" is read from the records, and the
       return base(m, p, b);
     },
   };
-  const list = await tools.runRead(ctx, 'find_tasks', { which: 'open' });
+  const list = await tools.runRead(ctx, 'find_tasks', { which: 'open', all: true });
   assert.deepEqual(list.tasks.find((t) => t.id === 50).later_work_waiting_on_this, ['Finalize plumbing materials']);
   assert.match(list.screen, /also asked something else/);
   // The walk-through says what each task holds up, from the records.
@@ -252,7 +252,66 @@ test('two questions in one: "what comes after" is read from the records, and the
   assert.equal(ctx.show.items.length, 2);
   // Without a named list, asking about one task shows that task alone.
   const ctx2 = { ...ctx, listKind: null, show: null };
-  await tools.runRead(ctx2, 'find_tasks', { which: 'open' });
+  await tools.runRead(ctx2, 'find_tasks', { which: 'open', all: true });
   await tools.runRead(ctx2, 'task_details', { task_id: 50 });
   assert.equal(ctx2.show.kind, 'task');
+});
+
+// My Work's plan as GET /me/plan returns it: only work that can start now has a rank (prioritize.js).
+function planApp(items) {
+  const calls = [];
+  const call = async (method, path) => {
+    calls.push(path);
+    if (path === '/me/plan') return { status: 200, data: { today: '2026-12-18', items: items.map((t) => ({ ...t })), order: items.map((t) => t.id) } };
+    if (path.startsWith('/voice/internal/task-info')) return { status: 200, data: { tasks: [] } };
+    return { status: 404, data: { error: 'Not found' } };
+  };
+  return { call, calls };
+}
+const ranked = (id, title, rank, extra = {}) => task(id, title, { plan: { rank, urgency: 'today' }, due_date: '2026-12-18', ...extra });
+
+test('"what work do I have": only the top three tasks that can start now, in My Work\'s order', async () => {
+  const items = [
+    ranked(4, 'Book crane', 4), ranked(2, 'Order sand', 2), ranked(1, 'Collect cement quotation', 1, { plan: { rank: 1, urgency: 'overdue' } }),
+    ranked(3, 'Submit attendance', 3), task(9, 'Pour slab', { plan: { rank: null, readiness: 'blocked' }, dep_state: 'blocked' }),
+    task(8, 'Vendor follow-up', { plan: { rank: 5, coordinating: true } }),
+  ];
+  const app = planApp(items);
+  const ctx = { ...ctxOf(app), listKind: null };
+  const out = await tools.runRead(ctx, 'my_day', {});
+  assert.deepEqual(out.tasks.map((t) => t.title), ['Collect cement quotation', 'Order sand', 'Submit attendance']);
+  assert.deepEqual(ctx.show.items.map((t) => t.id), [1, 2, 3]);
+  assert.equal(ctx.show.active, true);
+  assert.equal(ctx.focus.active, true);
+  assert.equal(ctx.show.more, 2); // Book crane and the blocked slab stay in the queue; a follow-up is not the person's work
+  assert.deepEqual(ctx.walk.tasks.map((t) => t.id), [1, 2, 3]);
+  assert.deepEqual(ctx.focus.list.map((t) => t.ref), [1, 2, 3]);
+  // "Pending tasks" is the same top three.
+  const ctx2 = { ...ctxOf(app), listKind: 'open' };
+  await tools.runRead(ctx2, 'find_tasks', { which: 'open' });
+  assert.deepEqual(ctx2.show.items.map((t) => t.id), [1, 2, 3]);
+});
+
+test('after a task is finished the next one comes in, shown without being read; fewer than three shows fewer', async () => {
+  const items = [ranked(2, 'Order sand', 1), ranked(3, 'Submit attendance', 2), ranked(4, 'Book crane', 3), ranked(5, 'Paint gate', 4)];
+  const ctx = ctxOf(planApp(items));
+  await tools.activeWork(ctx, { walk: false });
+  assert.deepEqual(ctx.show.items.map((t) => t.title), ['Order sand', 'Submit attendance', 'Book crane']);
+  assert.equal(ctx.walk, null);
+  const few = ctxOf(planApp([ranked(7, 'Paint gate', 1)]));
+  await tools.activeWork(few);
+  assert.deepEqual(few.show.items.map((t) => t.id), [7]);
+  // The last one finished: the cards clear (an empty list is shown, not the old cards).
+  const none = { ...ctxOf(planApp([])), show: { kind: 'plan', items: [{ id: 7 }] } };
+  await tools.activeWork(none, { walk: false });
+  assert.deepEqual(none.show.items, []);
+});
+
+test('all tasks when the person asks for all of them; another kind of list is not the live top three', async () => {
+  const items = [1, 2, 3, 4, 5].map((n) => ranked(n, `Task ${n}`, n));
+  const app = planApp(items);
+  const ctx = { ...ctxOf(app), listKind: null, wantsAll: true };
+  await tools.runRead(ctx, 'my_day', {});
+  assert.equal(ctx.show.items.length, 5);
+  assert.equal(ctx.focus.active, false);
 });

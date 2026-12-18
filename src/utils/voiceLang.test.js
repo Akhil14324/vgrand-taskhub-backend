@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { normalizeLang, detectScript, yesNo, looksEmpty, splitReply, listKind, mentionsThisTask, soundsTelugu, romanize } = require('./voiceLang');
+const { normalizeLang, detectScript, yesNo, looksEmpty, splitReply, listKind, mentionsThisTask, soundsTelugu, romanize, wantsAll, asksMore, phrase } = require('./voiceLang');
 
 test('normalizeLang reads codes, BCP-47 tags and names', () => {
   assert.equal(normalizeLang('te-IN'), 'te');
@@ -130,4 +130,19 @@ test('"this task" points at one task, never a list', () => {
 
 test('asking to add or change a task is never a list request', () => {
   for (const q of ['కొత్త పని జోడించు: రేపు సైట్ సేఫ్టీ మీటింగ్', 'Add a task for tomorrow', 'आज के लिए नया काम बनाओ']) assert.equal(listKind(q), null, q);
+});
+
+test('a list asked for alone is only read; a second question or a "why" is answered too', () => {
+  for (const t of ['What are my pending tasks?', 'నా పెండింగ్ పనులు ఏమిటి', 'What work is left', 'मेरे बाकी काम क्या हैं']) assert.equal(asksMore(t), false, t);
+  for (const t of ['What are my pending tasks, and what comes after the cement quotation?', 'Which task first and why?', 'ముందు ఏ పని, ఎందుకు?', 'What are my tasks? Who gave the first one?']) assert.equal(asksMore(t), true, t);
+  assert.equal(wantsAll('show all my pending tasks'), true);
+  assert.equal(wantsAll('నా అన్ని పనులు చెప్పు'), true);
+  assert.equal(wantsAll('what are my pending tasks'), false);
+});
+
+test('short confirmations in the person\'s language', () => {
+  assert.equal(phrase('completed', 'en'), 'Task completed.');
+  assert.equal(phrase('sent_review', 'en'), 'Submitted for review.');
+  assert.equal(phrase('completed', 'te'), 'పని పూర్తయింది.');
+  assert.equal(phrase('sent_review', 'mr'), 'Submitted for review.');
 });

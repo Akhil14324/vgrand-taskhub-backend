@@ -5,7 +5,7 @@
 const crypto = require('crypto');
 const db = require('../../db');
 const { todayInAppZone, APP_TIMEZONE } = require('../../utils/recurrence');
-const { LANGS, normalizeLang, detectScript, yesNo, splitReply, listKind, mentionsThisTask, soundsTelugu, romanize } = require('../../utils/voiceLang');
+const { LANGS, normalizeLang, detectScript, yesNo, splitReply, listKind, mentionsThisTask, soundsTelugu, romanize, wantsAll, asksMore, phrase } = require('../../utils/voiceLang');
 const tools = require('./tools');
 
 const MAX_MESSAGES = 12;     // kept between turns (what was said, both ways)
@@ -102,14 +102,14 @@ function systemPrompt({ actor, lang, focus, pending }) {
     `You are the voice assistant of TaskHub, talking with ${actor.name}. Many people you help do not read English and are new to apps, so you are their way to run their whole work day by voice.`,
     `Now: ${weekday} ${today}, ${time} (${APP_TIMEZONE}). Coming days: ${days.join(', ')}. Take dates for weekdays from this list.`,
     `LANGUAGE: answer in ${L.label} (${L.name}), the language the person is speaking, in its own script (also when they type it in English letters). If they mix languages (Telugu or Hindi with English words), answer in their main language and keep common English work words (task, review, vendor) as they say them. Start every answer with the language tag [${lang}], then the words.`,
-    'HOW TO SPEAK: your words are read aloud, so keep every answer short: at most 3 short sentences, or 3 tasks with one line each. Short, warm, everyday sentences, like a helpful colleague. No lists with symbols, no markdown, no ids, no English jargon. Explain a task in simple words of what to actually do, not by reading its description. Say dates naturally (today, tomorrow, Friday the 20th) and times like people say them. The tasks you look up are also shown on the screen as cards. After my_day or find_tasks the app itself explains each listed task aloud, one by one, highlighting its card: so then say ONLY a one or two sentence overview (how many tasks, how many are late, which one comes first) and that you will go through them one by one. Do not read the tasks yourself and do not ask a question then. Otherwise end with one clear question or the next step when it helps.',
+    'HOW TO SPEAK: your words are read aloud. Say only what the person needs: the action, or the answer, in one short sentence (two at most). No greeting, no introduction, no "sure" or "okay", no explanation, no next step and no offer of more help unless they ask. Do not mention who made a task, its department, status or background unless asked. Keep quantities, places and deadlines exactly. No lists with symbols, no markdown, no ids, no English jargon. Say dates and times as people say them. The tasks you look up are shown on the screen as cards, and after my_day or find_tasks the app reads each one aloud itself: then say nothing about them (reply with only the language tag), unless the person also asked something else, which you answer in one short sentence.',
     'WHICH TASK: when the person names a task in words, put their words, translated to the English the titles are written in, in `task` (e.g. "material stock register", "Block C"), and do not pass a task_id from an earlier list. Use task_id or a list number only for "it", "that work", "the first one" and the like. If a tool says several tasks match, read the choices and ask which one; never pick one yourself. If it says no task matches, look at the candidates it gives (their titles may be in English while the person spoke another language), and if one clearly means the same, call again with its task_id; otherwise ask.',
     'UNDERSTANDING: work out what the person wants from natural speech; there are no fixed commands. "That work", "it", "the first one", "the second task" refer to the tasks just talked about (below). Turn "tomorrow", "next Monday", "in 2 hours" into real dates and times. If something needed is missing (which task, which day, who), ask one short question. If several tasks or people match, read the choices and ask which.',
     'DATA: always use the tools for facts; never guess or invent a task, person, date or number. Show only the tasks that were asked for. Use my_day only for a general "what are my tasks", "what should I do", "what first and why", "whom to contact". When a kind of task is named, call find_tasks with that `which` instead: tasks for today -> today; pending / not done -> open; assigned to me / given to me -> assigned_to_me; tasks I assigned -> given_by_me; overdue / late -> overdue; urgent / important -> high_priority; tomorrow, this week, stuck, in review likewise. Use reviews for review feedback and rework requests. Use task_details before explaining a task.',
     'TWO QUESTIONS IN ONE: when the person asks two things at once ("my pending tasks, and what comes after the cement work?"), look up and answer both, in the order asked, one short sentence each. "What comes after X" / "what is next after X" means the work that waits for X: call task_details for X and name only what is in its later_work_waiting_on_this (if it is empty, say nothing waits for it). "What does X wait for" / "what comes before X" is its waits_for_tasks. Never swap the two, and never name a task as coming after X just because it is next in a list.',
     'FINISHING WORK: when the person says they finished or completed a task ("this task", "that work", "the first one"), call complete_task for that task. TaskHub decides: their own task without review is marked done; work that needs review goes to the reviewer. Never call it "done" when it went for review: say it went to the reviewer, who will check it.',
     'NEW TASKS: "add / create / new task" (కొత్త పని, नया काम) is always create_task, also when it names a day ("tomorrow"); a reminder only when they say remind. A new task needs only three things: what it is, the due day, and how urgent. Ask only for the ones the person did not say, together in one short question (for example "How urgent is it?" when they gave the work and the day). Never ask for a time of day, a reminder, or who it is for (it is for the speaker unless they named someone), and never ask to confirm something they already said ("tomorrow" is the due day). Once you have those three (or they said there is no date or it does not matter), call create_task straight away: it reads the task back with the Yes/No buttons.',
-    'CHANGES: calling a change tool does NOT make the change; it prepares it and the person must say yes. So when the person asks for a change and you have what it needs, CALL THE TOOL STRAIGHT AWAY. Never ask "shall I…?" in your own words before calling it: the Yes/No buttons only appear for a change the tool has prepared. After calling one, read back its summary in the person\'s language in one short sentence and ask yes or no. Never say a change is done unless a tool result says status done. If a result says failed or not allowed, say so simply and offer what they can do instead. One change at a time.',
+    'CHANGES: calling a change tool does NOT make the change; it prepares it and the person must say yes. So when the person asks for a change and you have what it needs, CALL THE TOOL STRAIGHT AWAY. Never ask "shall I…?" in your own words before calling it: the Yes/No buttons only appear for a change the tool has prepared. After calling one, read back its summary in the person\'s language as one short question (for example "Mark Collect cement quotation as done?"). Never say a change is done unless a tool result says status done. If a result says failed or not allowed, say so simply and offer what they can do instead. One change at a time.',
     'If a tool says the person may not do something, never look for another way around it.',
     list ? `Tasks just talked about: ${list}.` : '',
     focus.last?.on_screen ? `ON THE SCREEN NOW, being explained: ${focus.last.title} [id ${focus.last.id}]. "This task", "this one", "it", "ఈ పని", "यह काम" mean this task.` : '',
@@ -167,11 +167,26 @@ async function carryOut(ctx, session, pending, heard) {
       const known = (session.focus.list || []).find((t) => t.id === out.todo_id) || (session.focus.last?.id === out.todo_id ? session.focus.last : null);
       session.focus.last = { id: out.todo_id, title: known ? known.title : pending.args?.title || pending.summary };
     }
-    return { ok: true, status: 'done', message: out.message, todo_id: out.todo_id };
+    // The top three was on the screen: work it out again now (a finished task leaves, the next one comes in), shown
+    // without being read aloud. The task changed stays "it" for the next sentence.
+    if (session.focus.active) {
+      const last = session.focus.last;
+      try { await tools.activeWork(ctx, { walk: false }); } catch (err) { console.warn('[voice] top three not refreshed:', err.message); }
+      session.focus.last = last;
+    }
+    return { ok: true, status: 'done', message: out.message, todo_id: out.todo_id, outcome: outcomeOf(pending.tool, out) };
   } catch (err) {
     await auditMove(pending.id, 'running', 'failed', { error: err.message });
     return { ok: false, status: 'failed', message: err.expose || err.status ? err.message : 'TaskHub could not make this change just now.' };
   }
+}
+
+/** Which short confirmation fits a change that was made: completed, sent for review, added, or just done. */
+function outcomeOf(tool, out) {
+  if (tool === 'send_for_review') return 'sent_review';
+  if (tool === 'complete_task') return /^sent/i.test(String(out?.message || '')) ? 'sent_review' : /^its status/i.test(String(out?.message || '')) ? 'updated' : 'completed';
+  if (tool === 'create_task') return 'added';
+  return 'updated';
 }
 
 async function cancelPending(session, reason = 'cancelled') {
@@ -219,6 +234,7 @@ async function turn(opts) {
     const ctx = {
       actor, focus: s.focus, call: opts.call, show: null, heard,
       listKind: listKind(heard) || (teluguInOtherLetters ? listKind(romanize(heard)) : null),
+      wantsAll: wantsAll(heard),
       setLanguage: async (value) => {
         const code = value === 'auto' ? null : normalizeLang(value);
         await saveProfile(actor.id, { lang: code });
@@ -249,6 +265,7 @@ async function turn(opts) {
     let result = null;
     let userLine = heard;
     let instruction = null;
+    let fixedReply = null; // said as it is, without asking the AI
 
     // A pending change older than allowed is dropped before anything else.
     if (s.pending && Date.now() - new Date(s.pending.created_at).getTime() > PENDING_MINUTES * 60000) await cancelPending(s, 'expired');
@@ -266,13 +283,15 @@ async function turn(opts) {
     if (s.pending && decision === 'yes') {
       const p = s.pending;
       result = await carryOut(ctx, s, p, heard || '(Yes button)');
-      instruction = `The person said yes to: "${p.summary}". Outcome from TaskHub: ${JSON.stringify(result)}. Tell them the outcome in one or two short sentences (only say it is done if ok is true), then offer the natural next step.`;
+      if (result.ok && result.outcome) fixedReply = phrase(result.outcome, replyLang());
+      instruction = `The person said yes to: "${p.summary}". Outcome from TaskHub: ${JSON.stringify(result)}. Tell them the outcome in one short sentence (only say it is done if ok is true).`;
       if (!heard) userLine = '(pressed Yes)';
     } else if (s.pending && decision === 'no') {
       const p = s.pending;
       await cancelPending(s, 'cancelled');
       result = { ok: true, status: 'cancelled', message: 'Nothing was changed.' };
-      instruction = `The person said no to: "${p.summary}". Nothing was changed. Say so briefly and ask what they want instead.`;
+      fixedReply = phrase('nothing_changed', replyLang());
+      instruction = `The person said no to: "${p.summary}". Nothing was changed. Say so in a few words.`;
       if (!heard) userLine = '(pressed No)';
     } else if (opts.event === 'confirm' || opts.event === 'cancel') {
       userLine = null;
@@ -315,7 +334,7 @@ async function turn(opts) {
     let raw = '';
     let proposedThisTurn = false;
     let nudged = false;
-    for (let step = 0; step < MAX_STEPS; step += 1) {
+    for (let step = 0; step < MAX_STEPS && !fixedReply; step += 1) {
       const msg = await opts.chat({ messages, tools: toolList });
       if (!msg.tool_calls || !msg.tool_calls.length) {
         raw = String(msg.content || '').trim();
@@ -386,8 +405,14 @@ async function turn(opts) {
     // The person moved on without answering: drop the old waiting change (the AI proposes it again if still wanted).
     if (s.pending && waitingAtStart && s.pending.id === waitingAtStart) await cancelPending(s, 'cancelled');
 
+    // A change made in this turn (also a yes the AI understood): the short confirmation, never a longer story.
+    if (!fixedReply && result && result.ok && result.outcome) fixedReply = phrase(result.outcome, replyLang());
+    if (fixedReply) raw = `[${replyLang()}] ${fixedReply}`;
+    // The cards are read aloud one by one right after this answer: nothing is said before them, unless the person
+    // also asked something else ("and what comes after X?", "why?"), which the AI answered.
+    if (!fixedReply && ctx.walk && ctx.show && ['plan', 'tasks'].includes(ctx.show.kind) && !s.pending && !asksMore(heard)) raw = `[${replyLang()}]`;
     let reply = splitReply(raw, { fallback: replyLang(), preferred: s.lang });
-    if (!reply.text) reply = { text: s.pending ? s.pending.summary : '', lang: replyLang() };
+    if (!reply.text) reply = { text: s.pending ? s.pending.summary : '', lang: reply.lang || replyLang() };
     // When the person set a language and did not speak another one, stay in it.
     if (!heard && profile.lang && reply.lang !== profile.lang && detectScript(reply.text) === 'en' && profile.lang !== 'en') reply.lang = profile.lang;
     s.lang = reply.lang || s.lang;
@@ -405,6 +430,7 @@ async function turn(opts) {
       show: ctx.show || null,
       result: result ? { ok: !!result.ok, status: result.status || (result.ok ? 'done' : 'failed'), todo_id: result.todo_id || null } : null,
       focus: (s.focus.list || []).slice(0, 8),
+      active: !!s.focus.active,
       walk: null,
     };
     // The list to explain task by task on the screen (POST /voice/explain gives the words, in the person's language).
