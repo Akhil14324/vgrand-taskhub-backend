@@ -40,7 +40,22 @@ const slim = (t) => ({
   in_review: t.status === 'in_review',
   carry: t.carry || null,
   workflow: slimWorkflow(t.workflow),
+  business_id: t.business_id || null,
+  created_by: t.created_by || null,
+  subtask_count: t.subtask_count || 0,
+  subtask_done_count: t.subtask_done_count || 0,
+  downstream_count: t.downstream_count || 0,
+  depends_on: (t.depends_on || []).filter((d) => !d.is_done).slice(0, 5).map((d) => ({ id: d.id, title: d.title, assignee_name: d.assignee_name || null, is_done: false })),
+  // What the task's own controls (tick, status, owner, priority) need, as in GET /departments/steps.
+  needs_review: !!t.needs_review,
+  pending_review_id: t.pending_review_id || null,
+  rework_state: t.rework_state || null,
+  review_state: t.review_state || null,
   can_edit: !!t.permissions?.can_edit,
+  can_change_status: !!t.permissions?.can_change_status,
+  can_hold: !!(t.permissions?.can_hold || t.permissions?.can_change_status),
+  can_assign: !!t.permissions?.can_assign,
+  can_add_subtask: !!(t.permissions?.can_add_subtask ?? t.permissions?.can_edit),
 });
 
 const rootOf = (id, byId) => {
