@@ -41,6 +41,7 @@ const slim = (t) => ({
   carry: t.carry || null,
   workflow: slimWorkflow(t.workflow),
   business_id: t.business_id || null,
+  department_id: t.department_id || null,
   created_by: t.created_by || null,
   subtask_count: t.subtask_count || 0,
   subtask_done_count: t.subtask_done_count || 0,
