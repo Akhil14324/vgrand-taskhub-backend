@@ -29,6 +29,15 @@ test('refuses anything else', () => {
   ]) assert.strictEqual(cleanGroupFilter(bad), null, JSON.stringify(bad)?.slice(0, 60));
 });
 
+test('keeps the board-style filters of a group, with or without conditions', () => {
+  const view = { mine: true, people: [4], assign: 'declined', done: { from: '2026-01-01', to: '2026-01-31' }, cols: { name: ['t:a'], 12: ['l:3'] } };
+  assert.deepStrictEqual(cleanGroupFilter({ join: 'and', rules: [], view }), { join: 'and', rules: [], view });
+  assert.deepStrictEqual(cleanGroupFilter({ join: 'and', rules: [], view: { week: false, people: [], cols: { 12: [] } } }), {});
+  for (const bad of [[], { people: ['4'] }, { assign: 'x' }, { done: { from: 'a', to: 'b' } }, { cols: { 'drop table': ['a'] } }, { cols: { 12: [1] } }]) {
+    assert.strictEqual(cleanGroupFilter({ join: 'and', rules: [], view: bad }), null, JSON.stringify(bad));
+  }
+});
+
 test('group keys', () => {
   for (const ok of ['12', 'none', 'by:status:v:l:3']) assert.ok(isGroupKey(ok));
   for (const bad of ['', 5, null, 'x'.repeat(161)]) assert.ok(!isGroupKey(bad));

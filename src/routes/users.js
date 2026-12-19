@@ -440,7 +440,7 @@ router.get('/me/group-filters', authenticate, async (req, res, next) => {
   }
 });
 
-// PUT /api/users/me/group-filters/:key { group, filter } — save one group's filter; null or no rules removes it.
+// PUT /api/users/me/group-filters/:key { group, filter } — save one group's filter; null or nothing set removes it.
 // Only a preference of the viewer's: it grants nothing, and the tasks it narrows are the ones they can already see.
 router.put('/me/group-filters/:key', authenticate, async (req, res, next) => {
   try {
