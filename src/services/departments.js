@@ -28,7 +28,11 @@ const mayManage = (actor, businessId) => isAdmin(actor) || (!!businessId && mana
 /** The businesses a personal task can be labelled with. */
 const mayLabel = (actor, businessId) => isAdmin(actor) || isLeader(actor) || actor.memberships.has(Number(businessId));
 
-/** A business created after the migration gets the usual departments the first time anyone looks. */
+/**
+ * A business created after the migration gets the usual departments the first time anyone looks.
+ * It only fills a business with ZERO department rows, and archived rows count: the generic departments migration 111
+ * archived for the hospital business therefore never come back.
+ */
 async function ensureDefaults() {
   await db.query(
     `INSERT INTO departments (business_id, name, sort_order)
@@ -45,6 +49,20 @@ async function allDepartments() {
 
 async function managedIds(userId) {
   return new Set((await db.query('SELECT department_id FROM department_members WHERE user_id = $1 AND is_manager', [userId])).rows.map((r) => r.department_id));
+}
+
+/**
+ * The business the Departments screen opens on: DEPARTMENTS_FOCUS_BUSINESS (a business id), else the hospital business
+ * (name matches %health%care%), so it works after a deploy without setting anything. null when neither exists.
+ */
+async function focusBusinessId() {
+  const set = parseInt(process.env.DEPARTMENTS_FOCUS_BUSINESS, 10);
+  if (Number.isInteger(set) && set > 0) {
+    const row = (await db.query('SELECT id FROM businesses WHERE id = $1 AND archived_at IS NULL', [set])).rows[0];
+    if (row) return row.id;
+  }
+  const hospital = (await db.query(`SELECT id FROM businesses WHERE name ILIKE '%health%care%' AND archived_at IS NULL ORDER BY id LIMIT 1`)).rows[0];
+  return hospital ? hospital.id : null;
 }
 
 /** Every business with its departments and their people. `mine` marks the ones this person works in. */
@@ -64,6 +82,7 @@ async function structure(actor) {
   ]);
   return {
     can_admin: isAdmin(actor),
+    focus_business_id: await focusBusinessId(),
     ai: configured(),
     businesses: businesses.rows.map((b) => ({
       ...b,
@@ -496,6 +515,6 @@ async function analyze(actor, { again = false, ids = null } = {}) {
 }
 
 module.exports = {
-  isAdmin, mayManage, mayLabel, mayClassify, ensureDefaults, allDepartments, managedIds, structure, overview, classificationOf,
+  isAdmin, mayManage, mayLabel, mayClassify, ensureDefaults, focusBusinessId, allDepartments, managedIds, structure, overview, classificationOf,
   checkPlacement, save, classifyMany, stepsUnder, suggestFor, analyze, rowsFor, projectNames, nameOf,
 };

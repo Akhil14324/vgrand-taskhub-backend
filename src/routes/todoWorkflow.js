@@ -47,8 +47,7 @@ async function load(req, res) {
 }
 
 // The person doing it, its coordinator and anyone who may edit it keep the contact details up to date.
-const mayUpdate = (todo, actor) => !!todo.permissions?.can_edit || todo.assignee_id === actor.id
-  || todo.workflow?.coordinator_id === actor.id || (todo.is_member && !todo.watching);
+const { mayUpdate } = require('../utils/taskAccess');
 
 router.put('/:id(\\d+)/workflow', authenticate, async (req, res, next) => {
   try {

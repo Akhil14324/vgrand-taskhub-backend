@@ -38,7 +38,7 @@ const REACTION_SUMMARY = (table, key) => `
   SELECT kind, COUNT(*)::int AS count, BOOL_OR(user_id = $2) AS mine
   FROM ${table} WHERE ${key} = $1 GROUP BY kind ORDER BY MIN(created_at)`;
 
-const ATTACHMENT_COLUMNS = 'id, todo_id, comment_id, user_id, url, filename, mime, size_bytes AS size, created_at';
+const ATTACHMENT_COLUMNS = 'id, todo_id, comment_id, user_id, url, filename, mime, size_bytes AS size, quote_id, created_at';
 
 // GET /api/collab/todos/:id — reactions on the to-do and the files attached to it directly (a reviewer's rework
 // evidence is shown with its round of review, not here)
@@ -167,6 +167,12 @@ router.post('/todos/:id(\\d+)/attachments', authenticate, (req, res, next) => {
        VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING ${ATTACHMENT_COLUMNS}`,
       [todo.id, actor.id, stored.url, stored.filename, stored.mime, stored.size, draft]
     );
+    // A quote's file (migration 112): tagged with its quote when the quote belongs to this task.
+    const quoteId = parseInt(req.query.quote_id, 10);
+    if (quoteId) {
+      const tagged = await db.query('UPDATE todo_attachments SET quote_id = $1 WHERE id = $2 AND EXISTS (SELECT 1 FROM task_quotes WHERE id = $1 AND todo_id = $3) RETURNING quote_id', [quoteId, row.rows[0].id, todo.id]);
+      if (tagged.rows[0]) row.rows[0].quote_id = quoteId;
+    }
     const p = todo.permissions || {};
     if (!draft && req.query.cell === 'files' && (todo.created_by === actor.id || p.can_edit || p.can_change_status)) {
       // A board cell that cannot be written must not lose the file: it is on the task already.

@@ -17,7 +17,7 @@ const CONTACT_LABELS = {
 };
 // Communication that needs nothing more from us.
 const SETTLED = new Set(['confirmed', 'resolved']);
-const PENDING_KINDS = ['drawing', 'quotation', 'document', 'other'];
+const PENDING_KINDS = ['drawing', 'quotation', 'document', 'decision', 'other'];
 const TIME_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
 // A vendor who has not answered for this many days counts as a follow-up even without a follow-up date.
 const SILENT_DAYS = 3;
@@ -203,5 +203,5 @@ function escalationRules(env = process.env) {
 
 module.exports = {
   CONTACT_STATUSES, CONTACT_LABELS, SILENT_DAYS, SETTLED, PENDING_KINDS,
-  cleanWorkflow, followUpDue, readiness, workOrder, nextReason, escalationRules, daysBetween, dueOf,
+  validDate, cleanWorkflow, followUpDue, readiness, workOrder, nextReason, escalationRules, daysBetween, dueOf,
 };
