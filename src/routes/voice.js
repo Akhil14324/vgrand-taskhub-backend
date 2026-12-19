@@ -323,7 +323,9 @@ router.get('/internal/tasks', authenticate, async (req, res, next) => {
     }
     const due = 'COALESCE(t.due_date, t.deadline_date)';
     switch (which) {
-      case 'mine_first': where.push(`(NOT t.is_done OR t.updated_at > NOW() - INTERVAL '14 days')`); break;
+      case 'mine_first': break; // every task, finished ones of any age too, so each can be found by its name
+      case 'all': where.push(mineSql()); break;
+      case 'done': where.push(`t.is_done AND ${mineSql()}`); break;
       case 'overdue': where.push(`NOT t.is_done AND ${due} < ${p(today)}::date AND ${mineSql()}`); break;
       case 'today': where.push(`NOT t.is_done AND ${due} = ${p(today)}::date AND ${mineSql()}`); break;
       case 'tomorrow': where.push(`NOT t.is_done AND ${due} = ${p(today)}::date + 1 AND ${mineSql()}`); break;
@@ -341,7 +343,7 @@ router.get('/internal/tasks', authenticate, async (req, res, next) => {
     const rows = await listTodos(actor.id, {
       actor, where: where.join(' AND ') || 'TRUE', params, ...(place ? { watching: 'any', dumped: 'any' } : {}),
       // A kind of task list ("today's", "pending", "assigned"...) comes in priority order; then by deadline.
-      tail: `ORDER BY ${which === 'mine_first' ? `${mineSql()} DESC, ${due} NULLS LAST, t.priority` : `t.priority NULLS LAST, ${due} NULLS LAST`}, t.id DESC`,
+      tail: `ORDER BY ${which === 'done' ? 't.done_at DESC NULLS LAST' : which === 'mine_first' ? `${mineSql()} DESC, ${due} NULLS LAST, t.priority` : `t.priority NULLS LAST, ${due} NULLS LAST`}, t.id DESC`,
     });
     const myId = personId || actor.id;
     // What each open task still waits for: its unfinished prerequisite tasks and open blockers (real records, so

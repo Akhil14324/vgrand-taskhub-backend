@@ -33,7 +33,7 @@ const READ_TOOLS = [
   }),
   fn('find_tasks', 'Find tasks the person can see.', {
     words: { type: 'string', description: 'words in the title or notes (in the language titles are written in)' },
-    which: { type: 'string', enum: ['open', 'assigned_to_me', 'high_priority', 'overdue', 'today', 'tomorrow', 'this_week', 'blocked', 'in_review', 'done_recently', 'done_yesterday', 'given_by_me'], description: 'done_yesterday = what was completed yesterday. With `area`, open = EVERY unfinished task of that department, company, goal or work category ("what is pending in Hospital / Electrical"). Pick exactly what was asked, so only those tasks are shown: open = pending / not finished work; assigned_to_me = tasks someone else assigned to the person ("my assigned tasks", "tasks given to me"); given_by_me = tasks the person assigned to others ("tasks I assigned/gave"); today = due today ("today\'s tasks"); overdue = late; high_priority = urgent or important.' },
+    which: { type: 'string', enum: ['open', 'assigned_to_me', 'high_priority', 'overdue', 'today', 'tomorrow', 'this_week', 'blocked', 'in_review', 'done_recently', 'done_yesterday', 'done', 'all', 'given_by_me'], description: 'done_yesterday = what was completed yesterday; done_recently = the last 7 days; done = EVERYTHING completed, however long ago ("completed tasks"); all = every task whatever its status, finished ones too ("all tasks"). With `area`, open = EVERY unfinished task of that department, company, goal or work category ("what is pending in Hospital / Electrical"). Pick exactly what was asked, so only those tasks are shown: open = pending / not finished work; assigned_to_me = tasks someone else assigned to the person ("my assigned tasks", "tasks given to me"); given_by_me = tasks the person assigned to others ("tasks I assigned/gave"); today = due today ("today\'s tasks"); overdue = late; high_priority = urgent or important.' },
     person: { type: 'string', description: 'name of the person the task is with (default: the speaker for most lists)' },
     all: { type: 'boolean', description: 'only when the person asked for all / every task: pending work is otherwise shown as the top 3' },
     ...AREA,
@@ -204,7 +204,7 @@ function show(ctx, kind, title, items, extra = {}) {
   // ...and when a kind of list was asked for in words ("my pending tasks"), looking up one task to answer a second
   // question in the same sentence ("and what comes after X?") keeps that list on the screen, explained card by card.
   if (kind === 'task' && ctx.listKind && ctx.show && LIST_KINDS.has(ctx.show.kind) && ctx.show.items?.length) return;
-  ctx.show = { kind, title, items: kind === 'tasks' ? items : items.slice(0, 12), ...extra };
+  ctx.show = { kind, title, items: kind === 'tasks' || kind === 'reviews' ? items : items.slice(0, 12), ...extra };
   // The top three (activeWork) is kept up to date after a change; any other list on the screen is not.
   if (LIST_KINDS.has(kind) && ctx.focus) ctx.focus.active = !!extra.active;
 }
@@ -327,7 +327,8 @@ async function findTask(ctx, a) {
     const title = String(t.title || '').toLowerCase();
     const hits = words.filter((w) => title.includes(w)).length;
     return { t, score: hits + (title === ref.toLowerCase() ? 5 : 0) + (t.mine ? 0.5 : 0) + (t.is_done ? -1 : 0) };
-  }).filter((x) => x.score >= 1).sort((x, y) => y.score - x.score);
+    // A finished task ranks below open ones but is still found when it is what the words name.
+  }).filter((x) => x.score + (x.t.is_done ? 1 : 0) >= 1).sort((x, y) => y.score - x.score);
   if (!scored.length) {
     // Words in another language (or script) than the titles: give the AI the person's open tasks to match by meaning.
     const open = ((await apiData(ctx, 'GET', '/voice/internal/tasks?which=open')).tasks || []).slice(0, 20);
@@ -652,10 +653,10 @@ async function findTasks(ctx, a) {
   const shown = await withInfo(ctx, list);
   // A place's tasks are shown under their work categories (the order inside each stays).
   if (place) shown.sort((x, y) => String(x.category || '~').localeCompare(String(y.category || '~')));
-  const titles = { done_yesterday: 'Completed yesterday', open: 'Pending tasks', assigned_to_me: 'Assigned to you', high_priority: 'High-priority tasks', overdue: 'Overdue tasks', today: 'Due today', tomorrow: 'Due tomorrow', this_week: 'Due this week', blocked: 'Stuck tasks', in_review: 'Waiting for review', done_recently: 'Finished lately', given_by_me: 'Tasks you assigned' };
+  const titles = { done_yesterday: 'Completed yesterday', open: 'Pending tasks', assigned_to_me: 'Assigned to you', high_priority: 'High-priority tasks', overdue: 'Overdue tasks', today: 'Due today', tomorrow: 'Due tomorrow', this_week: 'Due this week', blocked: 'Stuck tasks', in_review: 'Waiting for review', done_recently: 'Finished lately', done: 'Completed tasks', all: 'All tasks', given_by_me: 'Tasks you assigned' };
   show(ctx, 'tasks', `${titles[which] || 'Tasks'}${person && person.id !== ctx.actor.id ? ` · ${person.name}` : ''}${place ? ` · ${place.label}` : ''}`, shown.map((t, i) => card(t, { ref: i + 1 })),
     // `list` / `list_person` let the app write the heading in the screen's language (the title is the English one).
-    { list: place ? undefined : which, grouped: !!place || undefined, total: shown.length, list_person: person && person.id !== ctx.actor.id ? person.name : undefined, ...(apart.length ? { in_review: apart.map((t) => card(t)) } : {}) });
+    { list: place || which === 'done' || which === 'all' ? undefined : which, grouped: !!place || undefined, total: shown.length, list_person: person && person.id !== ctx.actor.id ? person.name : undefined, ...(apart.length ? { in_review: apart.map((t) => card(t)) } : {}) });
   walk(ctx, 'tasks', shown.map((t) => walkFacts(t)));
   // Spoken over by the walk-through: the AI gives only an overview (see the prompt), never the list itself.
   const reviewNote = apart.length ? ` The screen shows ${apart.length === 1 ? `"${apart[0].title}"` : `${apart.length} tasks`} apart, already sent for review.` : '';
@@ -679,7 +680,7 @@ async function taskDetails(ctx, a) {
   const t = await resolveTask(ctx, a);
   ctx.focus.last = { id: t.id, title: t.title };
   seen(ctx, [t.id]);
-  const steps = (t.subtasks || []).slice(0, 10).map((c) => ({ title: c.title, done: !!c.is_done }));
+  const steps = (t.subtasks || []).map((c) => ({ title: c.title, done: !!c.is_done }));
   const w = t.workflow || {};
   const review = t.last_review || null;
   const carry = (t.carry || [])[0] || null;
@@ -720,15 +721,15 @@ async function reviews(ctx) {
   remember(ctx, list.map((x) => ({ id: x.todo_id, title: x.task_title || x.title })));
   const rc = (x, state) => ({ id: x.todo_id, title: x.task_title || x.title, status: state, assignee: x.submitter_name || null, given_by: x.reviewer_name || null, feedback: x.decision_note || null, rework: state === 'sent_back' });
   show(ctx, 'reviews', 'Reviews', [
-    ...sentBack.slice(0, 5).map((x) => rc(x, 'sent_back')),
-    ...(data.submitted || []).slice(0, 5).map((x) => rc(x, 'in_review')),
-    ...(data.pending || []).slice(0, 5).map((x) => rc(x, 'to_review')),
+    ...sentBack.map((x) => rc(x, 'sent_back')),
+    ...(data.submitted || []).map((x) => rc(x, 'in_review')),
+    ...(data.pending || []).map((x) => rc(x, 'to_review')),
   ]);
   return {
-    sent_back_for_changes: sentBack.slice(0, 5).map(r),
-    waiting_for_reviewer: (data.submitted || []).slice(0, 5).map(r),
+    sent_back_for_changes: sentBack.map(r),
+    waiting_for_reviewer: (data.submitted || []).map(r),
     approved_recently: (data.approved || []).filter((x) => x.submitted_by === ctx.actor.id).slice(0, 3).map(r),
-    for_you_to_review: (data.pending || []).slice(0, 5).map(r),
+    for_you_to_review: (data.pending || []).map(r),
   };
 }
 
@@ -743,7 +744,7 @@ async function vendorFollowups(ctx) {
   return {
     count: ordered.length,
     next: data.next || null,
-    follow_ups: ordered.slice(0, 8).map((t, i) => ({
+    follow_ups: ordered.map((t, i) => ({
       ref: i + 1, id: t.id, task: t.title, vendor: t.workflow?.vendor || t.workflow?.contact_name || null, phone: t.workflow?.contact_phone || null,
       urgency: t.followup.category, why: t.followup.why || null, next_action: t.followup.next_action || null,
     })),
@@ -752,7 +753,7 @@ async function vendorFollowups(ctx) {
 
 async function departmentGoals(ctx) {
   const data = await apiData(ctx, 'GET', '/goal-boards');
-  const goals = (data.goals || []).filter((g) => g.status === 'active' || g.status === 'achieved').slice(0, 10);
+  const goals = (data.goals || []).filter((g) => g.status === 'active' || g.status === 'achieved');
   const dept = new Map();
   for (const b of data.businesses || []) for (const d of b.departments || []) dept.set(d.id, `${d.name}, ${b.name}`);
   return {
