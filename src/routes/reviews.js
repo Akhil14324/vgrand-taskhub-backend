@@ -22,6 +22,12 @@ const { announce, finishTodo } = require('./todos');
 const { uploadOne, storeUpload, MAX_SIZE } = require('../utils/uploads');
 const evidence = require('../services/reviewEvidence');
 
+// The task's approval authority (workflow.approver_id, migration 106) when it is someone other than the sender.
+const approverOf = (t, actorId) => {
+  const id = parseInt(t?.workflow?.approver_id, 10);
+  return id && id !== actorId ? id : null;
+};
+
 // /api/reviews — Review & Approval. The person a task is assigned to sends it to a reviewer; that reviewer, or a
 // manager of a business task, approves it (it becomes Done through the normal completion), asks for rework, or pushes it
 // to tomorrow. The last two need a comment, send the task back ("Rework required") and the owner submits it again. For
@@ -157,8 +163,8 @@ router.get('/tasks', authenticate, async (req, res, next) => {
         id: t.id, title: t.title, priority: t.priority, status: t.status, due_date: t.due_date,
         business_name: t.business_name || null, parent_id: t.parent_id, last_review: lastBy.get(t.id) || null,
         needs_review: !!t.needs_review,
-        // Whoever gave me the task is the natural reviewer.
-        suggested_reviewer_id: t.assigned_by_id && t.assigned_by_id !== actor.id ? t.assigned_by_id : null,
+        // The task's approval authority, else whoever gave me the task, is the natural reviewer.
+        suggested_reviewer_id: approverOf(t, actor.id) || (t.assigned_by_id && t.assigned_by_id !== actor.id ? t.assigned_by_id : null),
       })),
     });
   } catch (err) {
@@ -267,9 +273,9 @@ router.post('/', authenticate, async (req, res, next) => {
 
     const todo = await todoAsSeenBy(todoId, [actor.id]);
     if (!todo) return res.status(404).json({ error: 'Task not found' });
-    // No reviewer named: back to whoever sent it back, else to whoever gave me the task.
+    // No reviewer named: back to whoever sent it back, else its approval authority, else whoever gave me the task.
     const sentBackBy = ['changes_requested', 'rejected'].includes(todo.last_review?.status) ? todo.last_review.reviewer_id : null;
-    const reviewerId = parseInt(req.body.reviewer_id, 10) || sentBackBy || (todo.assigned_by_id !== actor.id ? todo.assigned_by_id : null);
+    const reviewerId = parseInt(req.body.reviewer_id, 10) || sentBackBy || approverOf(todo, actor.id) || (todo.assigned_by_id !== actor.id ? todo.assigned_by_id : null);
     const pending = (await db.query(`SELECT 1 FROM task_reviews WHERE todo_id = $1 AND status = 'pending'`, [todo.id])).rows.length > 0;
     const problem = submitProblem(todo, actor.id, pending);
     if (problem) return fail(res, problem);
@@ -331,6 +337,8 @@ router.post('/', authenticate, async (req, res, next) => {
       note: `Reviewer: ${reviewer.name}${note ? `. ${note}` : ''}${fileIds.length ? ` (${fileIds.length === 1 ? '1 file' : `${fileIds.length} files`} attached)` : ''}`,
     });
     await announce(todo.id);
+    // Sent for review leaves the person's top three: the next task takes its place (services/focusSlots.js).
+    require('../services/focusSlots').refreshSoon(todo.id);
     // Reviewers hear at once. If this fails, the scheduler sends it within a minute: the submission stands either way.
     await sendDue(created.id, new Date()).catch((err) => console.error(`[review-notices] review ${created.id} not announced yet:`, err.message));
     res.status(201).json({ review: shown(await reviewById(created.id), await managerView(actor.id)) });

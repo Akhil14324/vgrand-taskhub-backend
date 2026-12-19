@@ -5,8 +5,10 @@ const { sanitizeText } = require('../middleware/sanitize');
 const { loadActor } = require('../utils/org');
 const { isAssignable } = require('../services/todoGovernance');
 const departments = require('../services/departments');
+const { departmentPlan } = require('../services/departmentPlan');
 const rules = require('../utils/classify');
 const board = require('../utils/departmentBoard');
+const { departmentWork, reconciliation, canStoreChoices } = require('../services/departmentWork');
 
 /**
  * /api/departments: Business & department classification (migration 079). The rules are in services/departments.js.
@@ -21,6 +23,7 @@ const board = require('../utils/departmentBoard');
  *                                         "none"), assignee_id, status (todo|progress|review|completed|active|overdue),
  *                                         priority (1-4), due (overdue|today|week|month|none), q (search)
  *   GET    /tasks/:todoId                 one task's classification
+ *   GET    /steps?ids=1,2                 every step (sub-task at any depth) under those tasks that I may see, flat
  *   PUT    /tasks/:todoId                 { business_id?, department_id? }
  *   POST   /classify                      { ids, business_id?, department_id? }       bulk
  *   POST   /approve                       { ids }                                     accept the suggestions
@@ -169,6 +172,50 @@ router.get('/tasks', route(async (req, res) => {
   const { filters, error } = board.readFilters(req.query);
   if (error) return res.status(400).json({ error });
   res.json(await departments.overview(req.actor, filters));
+}));
+
+// Every task and step of one department, by work category (services/departmentWork.js). department_id "none" =
+// the company's tasks that have no department yet.
+router.get('/work', route(async (req, res) => {
+  const businessId = int(req.query.business_id);
+  const departmentId = req.query.department_id === 'none' ? null : int(req.query.department_id);
+  if (!businessId || (!departmentId && req.query.department_id !== 'none')) return res.status(400).json({ error: 'Pick a department' });
+  res.json(await departmentWork(req.actor, { businessId, departmentId }));
+}));
+
+router.get('/reconciliation', route(async (req, res) => {
+  if (!departments.isAdmin(req.actor)) return res.status(403).json({ error: 'Only an administrator can see the reconciliation report' });
+  res.json(await reconciliation(req.actor));
+}));
+
+// A manager puts a task in a work category; an empty category goes back to the worked-out one.
+router.put('/tasks/:todoId(\\d+)/category', route(async (req, res) => {
+  const id = int(req.params.todoId);
+  const found = await departments.classificationOf(req.actor, id);
+  if (!found) return res.status(404).json({ error: 'To-do not found' });
+  if (!found.can_classify && !departments.mayManage(req.actor, found.business_id)) return res.status(403).json({ error: 'You cannot move this task' });
+  if (!(await canStoreChoices())) return res.status(409).json({ error: 'Saving a category is not switched on yet' });
+  const category = sanitizeText(req.body.category, 80);
+  if (category) {
+    await db.query(
+      `INSERT INTO task_work_categories (todo_id, category, set_by) VALUES ($1, $2, $3)
+       ON CONFLICT (todo_id) DO UPDATE SET category = $2, set_by = $3, set_at = NOW()`, [id, category, req.actor.id]
+    );
+  } else {
+    await db.query('DELETE FROM task_work_categories WHERE todo_id = $1', [id]);
+  }
+  res.json({ todo_id: id, category: category || null });
+}));
+
+router.get('/steps', route(async (req, res) => {
+  const ids = String(req.query.ids || '').split(',').map((v) => parseInt(v, 10)).filter((n) => n > 0);
+  res.json(await departments.stepsUnder(req.actor, ids));
+}));
+
+// Smart execution order of the Workflow view: the tasks on screen (`ids`) and their steps (services/departmentPlan.js).
+router.get('/plan', route(async (req, res) => {
+  const ids = String(req.query.ids || '').split(',').map((v) => parseInt(v, 10)).filter((n) => n > 0);
+  res.json(await departmentPlan(req.actor, ids));
 }));
 
 router.get('/tasks/:todoId(\\d+)', route(async (req, res) => {

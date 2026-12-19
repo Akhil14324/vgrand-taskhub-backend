@@ -18,7 +18,7 @@ const { todayInAppZone } = require('../utils/recurrence');
  *   - a department's manager may move that department's tasks, and take unplaced tasks of the business into it
  */
 
-const TASK_LIMIT = 3000;
+const TASK_LIMIT = 100000; // a safety stop only; every task is returned
 const AI_BATCH = 20;
 const ANALYZE_LIMIT = 100;
 
@@ -91,9 +91,32 @@ function mayClassify(actor, todo, managed, { from = null, to = null } = {}) {
 const rowsFor = async (ids) => new Map((await db.query('SELECT * FROM task_classifications WHERE todo_id = ANY($1::int[])', [ids])).rows.map((r) => [r.todo_id, r]));
 
 /** The viewer's visible top-level tasks, as the existing lists see them. */
+/** Workflow facts a department row needs (migration 104): what it waits for, readiness, who waits for it, contacts. */
+const workflowFields = (t) => ({
+  depends_on: t.depends_on || [],
+  dep_state: t.dep_state || null,
+  carry: t.carry || null,
+  downstream_count: t.downstream_count || 0,
+  open_blocker_count: t.open_blocker_count || 0,
+  deadline_date: t.deadline_date || null,
+  workflow: t.workflow || null,
+  in_review: t.status === 'in_review',
+  // What the department list needs to change a task in place (tick, status, owner) through the ordinary routes,
+  // and to send a task that needs review to the submit window instead of ticking it.
+  created_by: t.created_by || null,
+  needs_review: !!t.needs_review,
+  pending_review_id: t.pending_review_id || null,
+  rework_state: t.rework_state || null,
+  review_state: t.review_state || null,
+  can_change_status: !!t.permissions?.can_change_status,
+  can_hold: !!(t.permissions?.can_hold || t.permissions?.can_change_status),
+  can_assign: !!t.permissions?.can_assign,
+});
+
 const visibleTasks = (actor, { where = 'TRUE', params = [] } = {}) => listTodos(actor.id, {
   actor,
   watching: 'any',
+  dumped: 'any',
   where: `t.parent_id IS NULL AND t.review_state <> 'rejected' AND (${where})`,
   params,
   tail: `ORDER BY t.is_done, t.due_date ASC NULLS LAST, t.priority, t.id DESC LIMIT ${TASK_LIMIT + 1}`,
@@ -109,6 +132,10 @@ function shapeTask(actor, todo, row, departments, managed, myDepartmentBusinesse
     is_done: todo.is_done,
     priority: todo.priority,
     due_date: todo.due_date,
+    start_date: todo.start_date || null,
+    can_edit: !!todo.permissions?.can_edit,
+    can_add_subtask: !!(todo.permissions?.can_add_subtask ?? todo.permissions?.can_edit),
+    ...workflowFields(todo),
     done_at: todo.done_at,
     assignee_id: todo.assignee_id,
     assignee_name: todo.assignee_name,
@@ -120,6 +147,12 @@ function shapeTask(actor, todo, row, departments, managed, myDepartmentBusinesse
     business_name: businessNames.get(at.business_id) || null,
     department_id: at.department_id,
     department_name: departments.get(at.department_id)?.name || null,
+    // The goal it serves (its own, or its main task's), so the department screen can group tasks by goal.
+    goal_id: todo.goal_id || null,
+    goal_title: todo.goal_title || null,
+    // Its direct sub-tasks, for "2 of 3 sub-tasks" on the department board.
+    subtask_count: todo.subtask_count || 0,
+    subtask_done_count: todo.subtask_done_count || 0,
     // The board: its column, whether it is late, and what review says about it.
     stage: board.stageOf(todo),
     overdue: board.isOverdue(todo, today),
@@ -137,6 +170,51 @@ function shapeTask(actor, todo, row, departments, managed, myDepartmentBusinesse
  * The tasks the person may see, shaped for the department board and filtered by `filters` (see utils/departmentBoard).
  * `counts` are for the department navigation: they follow every filter except the department itself.
  */
+const STEP_LIMIT = 100000;
+
+/**
+ * Every step (sub-task at any depth) under the given top-level tasks that the viewer may see, for the department
+ * tree and timeline. Flat, each with its parent_id; the client builds the tree.
+ */
+async function stepsUnder(actor, rootIds) {
+  const ids = [...new Set(rootIds)]; // every task asked for, never a first few
+  if (!ids.length) return { steps: [], truncated: false };
+  const rows = await listTodos(actor.id, {
+    actor,
+    watching: 'any',
+    where: `t.review_state <> 'rejected' AND t.id IN (
+      WITH RECURSIVE tree AS (
+        SELECT id, 1 AS depth FROM todos WHERE parent_id = ANY($5::int[])
+        UNION ALL
+        SELECT c.id, tree.depth + 1 FROM todos c JOIN tree ON c.parent_id = tree.id WHERE tree.depth < 8
+      ) SELECT id FROM tree)`,
+    params: [ids],
+    tail: `ORDER BY t.id LIMIT ${STEP_LIMIT + 1}`,
+  });
+  const steps = rows.slice(0, STEP_LIMIT).map((t) => ({
+    id: t.id,
+    parent_id: t.parent_id,
+    title: t.title,
+    status: t.status,
+    is_done: t.is_done,
+    priority: t.priority,
+    business_id: t.business_id || null,
+    start_date: t.start_date || null,
+    due_date: t.due_date,
+    done_at: t.done_at,
+    assignee_id: t.assignee_id,
+    assignee_name: t.assignee_name,
+    assignee_picture: t.assignee_picture || null,
+    owners: t.owners || [],
+    subtask_count: t.subtask_count || 0,
+    subtask_done_count: t.subtask_done_count || 0,
+    can_edit: !!t.permissions?.can_edit,
+    can_add_subtask: !!(t.permissions?.can_add_subtask ?? t.permissions?.can_edit),
+    ...workflowFields(t),
+  }));
+  return { steps, truncated: rows.length > STEP_LIMIT };
+}
+
 async function overview(actor, filters = {}) {
   await ensureDefaults();
   const [found, departments, managed, names] = await Promise.all([
@@ -226,6 +304,19 @@ async function save(actor, todo, before, { businessId, departmentId }) {
   const from = await nameOf(before.business_id, before.department_id);
   const to = await nameOf(todo.business_id || businessId, departmentId);
   if (from !== to) await logEvent({ todoId: todo.id, userId: actor.id, subjectId: todo.assignee_id, kind: 'classified', from, to });
+  // A goal belongs to one department: an open task moved to another department leaves its goal there
+  // (it shows under "Unassigned goal" in its new department). Finished tasks keep their goal.
+  if (!todo.is_done && todo.status !== 'done') {
+    const left = await db.query(
+      `DELETE FROM goal_tasks gt USING goals g
+        WHERE gt.todo_id = $1 AND g.id = gt.goal_id AND g.department_id IS DISTINCT FROM $2::int
+        RETURNING g.title`,
+      [todo.id, departmentId || null]
+    );
+    if (left.rows.length) {
+      await logEvent({ todoId: todo.id, userId: actor.id, subjectId: todo.assignee_id, kind: 'goal', from: left.rows[0].title, to: null, note: `Moved to ${to}` });
+    }
+  }
 }
 
 /**
@@ -406,5 +497,5 @@ async function analyze(actor, { again = false, ids = null } = {}) {
 
 module.exports = {
   isAdmin, mayManage, mayLabel, mayClassify, ensureDefaults, allDepartments, managedIds, structure, overview, classificationOf,
-  checkPlacement, save, classifyMany, suggestFor, analyze,
+  checkPlacement, save, classifyMany, stepsUnder, suggestFor, analyze, rowsFor, projectNames, nameOf,
 };
