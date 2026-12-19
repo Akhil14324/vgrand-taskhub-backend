@@ -78,6 +78,9 @@ const WRITE_TOOLS = [
   fn('send_for_review', 'Submit finished work for review.', { ...TASK, note: { type: 'string' }, reviewer: { type: 'string', description: 'name; empty = the usual reviewer' } }),
   fn('report_blocker', 'Say a task is stuck and why (an issue, or waiting for a person).', { ...TASK, problem: { type: 'string' }, waiting_for: { type: 'string', description: 'person it waits for, if any' } }, ['problem']),
   fn('ask_for_help', 'Ask a colleague for help on a task (they are told at once).', { ...TASK, person: { type: 'string' }, message: { type: 'string' } }, ['message']),
+  fn('submit_daily_report', 'Send today\'s daily report (the day\'s Timebox) to the people above the person ("submit my daily report", "send today\'s report"). Finished tasks are added by themselves.', {
+    notes: { type: 'string', description: 'what the person said they did today, in their words; never invent it' },
+  }),
   fn('stop_for_today', 'Stop work on a task for today and carry it to the next working day ("I will continue this tomorrow"). Call it straight away; do not ask where they stopped.', {
     ...TASK,
     where_stopped: { type: 'string', description: 'only if the person said it, in their words; never guess' },
@@ -1034,6 +1037,18 @@ async function prepare(ctx, name, a) {
       else if (t.assigned_by_id && t.assigned_by_id !== ctx.actor.id) p = { id: t.assigned_by_id, name: t.assigned_by_name };
       return { todo_id: t.id, args: { id: t.id, user_id: p ? p.id : undefined, message }, summary: `Ask ${p ? p.name : 'the people on the task'} for help on ${label(t)}: "${message}"` };
     }
+    case 'submit_daily_report': {
+      const box = await apiData(ctx, 'GET', '/timebox/day/today');
+      if (box.status === 'sent') throw new VoiceError('Today\'s report is already sent.', { code: 'noop' });
+      const done = (await apiData(ctx, 'GET', '/voice/internal/tasks?which=done_today')).tasks || [];
+      const notes = s(a.notes, 1500);
+      const planned = (box.box?.priorities || []).length + (box.box?.blocks || []).length;
+      if (!notes && !done.length && !planned) throw new VoiceError('There is nothing to report yet. Ask what they worked on today, then call this again with it in `notes`.', { code: 'missing' });
+      return {
+        args: { notes },
+        summary: `Send today's daily report: ${done.length} task${done.length === 1 ? '' : 's'} finished${done.length ? ` (${done.slice(0, 5).map((x) => x.title).join(', ')}${done.length > 5 ? ' and more' : ''})` : ''}${notes ? `; you said: ${s(notes, 200)}` : ''}. It cannot be changed after sending`,
+      };
+    }
     case 'stop_for_today': {
       const t = await resolveTask(ctx, a);
       openOnly(t);
@@ -1129,6 +1144,21 @@ async function perform(ctx, name, a) {
       const body = `${a.message} (asked by voice)`;
       await apiData(ctx, 'POST', `/todos/${a.id}/comments`, { body, mention_ids: a.user_id ? [a.user_id] : undefined });
       return { todo_id: a.id, message: 'Asked' };
+    }
+    case 'submit_daily_report': {
+      const now = await apiData(ctx, 'GET', '/timebox/day/today');
+      if (now.status === 'sent') return { message: 'Today\'s report was already sent' };
+      const done = (await apiData(ctx, 'GET', '/voice/internal/tasks?which=done_today')).tasks || [];
+      const box = now.box || {};
+      // What was already planned stays; an empty day gets its top three from the work finished, else from the words.
+      let priorities = box.priorities || [];
+      if (!priorities.length && !(box.blocks || []).length) {
+        priorities = done.length ? done.slice(0, 3).map((x) => ({ text: x.title, todo_id: x.id, done: true })) : [{ text: s(a.notes, 300), done: true }];
+      }
+      const reflection = [box.reflection, a.notes, done.length ? `Finished today: ${done.map((x) => x.title).join(', ')}` : ''].filter(Boolean).join('\n');
+      await apiData(ctx, 'PUT', '/timebox/day/today', { priorities, brain_dump: box.brain_dump || [], blocks: box.blocks || [], reflection });
+      await apiData(ctx, 'POST', '/timebox/day/today/send', {});
+      return { message: 'Daily report sent' };
     }
     case 'stop_for_today': {
       const { id, ...body } = a;

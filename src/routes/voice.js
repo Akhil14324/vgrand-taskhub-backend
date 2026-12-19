@@ -333,6 +333,7 @@ router.get('/internal/tasks', authenticate, async (req, res, next) => {
       case 'blocked': where.push(`NOT t.is_done AND (t.status = 'blocked' OR EXISTS (SELECT 1 FROM todo_blockers vb WHERE vb.todo_id = t.id AND vb.resolved_at IS NULL)) AND ${mineSql()}`); break;
       case 'in_review': where.push(`NOT t.is_done AND t.status = 'in_review' AND ${mineSql()}`); break;
       case 'done_yesterday': where.push(`t.is_done AND (t.done_at AT TIME ZONE '${ZONE}')::date = ${p(today)}::date - 1 AND (t.business_id IS NOT NULL OR ${mineSql()})`); break;
+      case 'done_today': where.push(`t.is_done AND (t.done_at AT TIME ZONE '${ZONE}')::date = ${p(today)}::date AND ${mineSql()}`); break;
       case 'done_recently': where.push(`t.is_done AND t.done_at > NOW() - INTERVAL '7 days' AND ${mineSql()}`); break;
       case 'high_priority': where.push(`NOT t.is_done AND t.priority IS NOT NULL AND t.priority <= 2 AND ${mineSql()}`); break;
       case 'similar_open': where.push(`NOT t.is_done AND t.created_at > NOW() - INTERVAL '30 days'`); break;
