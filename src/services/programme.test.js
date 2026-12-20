@@ -30,3 +30,20 @@ test('the predecessor that finishes last (the one that sets the date) comes firs
   const acts = [A(1, 'open', { early_finish: '2027-01-10' }), A(2, 'open', { early_finish: '2027-02-20' }), A(3, 'open')];
   assert.deepEqual(run(acts, [[1, 3], [2, 3]], 3), [2, 1]);
 });
+
+const { slipPastTarget, targetOpening } = require('./programme');
+const { makeCalendar } = require('./programmeSchedule');
+
+test('the slip is counted past the target opening, not past today\'s early opening', () => {
+  const cal = makeCalendar([1, 2, 3, 4, 5, 6], []);
+  assert.equal(slipPastTarget(cal, '2027-10-09', '2027-10-09'), 0);   // a 20-day delay on a step with float: the opening holds
+  assert.equal(slipPastTarget(cal, '2027-10-09', '2027-10-05'), 0);   // earlier than the target is no slip
+  assert.equal(slipPastTarget(cal, '2027-10-09', '2027-10-12'), 2);   // Mon 11 and Tue 12 (Sunday is not a working day)
+  assert.equal(Math.round(slipPastTarget(cal, '2027-10-09', '2027-10-12') * 164384), 328768);
+  assert.equal(slipPastTarget(cal, null, '2027-10-12'), 0);
+});
+
+test('the target opening is the promised date less the rain allowance in working days', () => {
+  assert.equal(targetOpening({ opening_date: '2027-10-09', rain_days: 0, work_days: [1, 2, 3, 4, 5, 6] }, []), '2027-10-09');
+  assert.equal(targetOpening({ opening_date: '2027-10-09', rain_days: 2, work_days: [1, 2, 3, 4, 5, 6] }, []), '2027-10-07');
+});

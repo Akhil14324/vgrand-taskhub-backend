@@ -337,6 +337,7 @@ router.post('/departments', route(async (req, res) => {
      VALUES ($1, $2, $3, $4, $5, (SELECT COALESCE(MAX(sort_order), 0) + 1 FROM departments WHERE business_id = $1)) RETURNING *`,
     [biz.id, site?.id || null, parent?.id || null, name, req.actor.id]
   )).rows[0];
+  await require('../services/departmentDefaults').ensureDepartmentDefaults(row.id);
   res.status(201).json({ department: row });
 }));
 

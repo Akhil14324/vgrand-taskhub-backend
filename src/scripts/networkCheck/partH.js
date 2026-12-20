@@ -1,0 +1,101 @@
+// Checks for the fixes after the code review (migration 117): delay cost, editor scope, vendor checks, repaired data, the
+// tick gate, department tasks off personal lists, check sign-off, glossary. Local scratch database only.
+const { startServer, stop, api, pg } = require('./lib');
+const ok = (c, m) => { console.log((c ? 'PASS ' : 'FAIL ') + m); if (!c) process.exitCode = 1; };
+(async () => {
+  await startServer();
+  const db = await pg();
+  const prog = require('../../services/programme');
+  const biz = (await db.query("select id from businesses where name ilike '%health%care%'")).rows[0].id;
+  const P = (await api('kaushal', 'GET', `/programmes/current?businessId=${biz}`)).body.id;
+  const programme = (await db.query('select opening_date::text d, cost_per_day, rain_days from programmes where id = $1', [P])).rows[0];
+  console.log('programme', P, 'target', programme.d, 'cost/day', programme.cost_per_day, 'rain', programme.rain_days);
+
+  // 1. Delay cost: a step with float does not move the opening; four more days on every slab does, by the days past the target.
+  const h505 = (await db.query(`select id from programme_activities where programme_id=$1 and key='H505'`, [P])).rows[0];
+  let r = await api('kaushal', 'GET', `/programmes/${P}/delay-cost?activity=${h505.id}&days=20`);
+  console.log('H505 +20 ->', JSON.stringify({ slip: r.body.opening_slip_days, rupees: r.body.rupees, new: r.body.new_early_opening, target: r.body.target_opening }));
+  ok(r.status === 200 && r.body.opening_slip_days === 0 && r.body.rupees === 0, 'H505 + 20 days: slip 0 and Rs 0');
+  ok(r.body.new_early_opening === '2027-10-09' || r.body.new_early_opening <= r.body.target_opening, 'H505 + 20 days: the opening stays on or before the target (' + r.body.new_early_opening + ')');
+  const slabs = (await db.query(`select id from programme_activities where programme_id=$1 and key ~ '^C\\.L[2-6]\\.RBR$'`, [P])).rows;
+  const w = await prog.whatIf(P, slabs.map((s) => ({ id: s.id, days: 4 })));
+  console.log('slabs +4 ->', JSON.stringify(w));
+  ok(w.early_opening === '2027-10-12' && w.slip_past_target === 2, 'four extra days per slab: opening 2027-10-12, 2 working days past the target');
+  ok(Math.round(w.slip_past_target * Number(programme.cost_per_day)) === 328768, 'and the cost is Rs 3,28,768 (' + Math.round(w.slip_past_target * Number(programme.cost_per_day)) + ')');
+
+  // 2. Editors: department tasks only, and they cannot make more editors.
+  const dept = (await db.query(`select t.id from todos t where t.business_id=$1 and hierarchy_task_department(t.id) is not null order by t.id limit 1`, [biz])).rows[0].id;
+  const plain = (await db.query(`select t.id from todos t where t.business_id=$1 and hierarchy_task_department(t.id) is null and t.parent_id is null order by t.id limit 1`, [biz])).rows[0];
+  r = await api('vamsi_krishna', 'GET', `/todos/${dept}`); ok(r.status === 200, 'an editor who is not a member sees a department task (' + r.status + ')');
+  if (plain) { r = await api('vamsi_krishna', 'GET', `/todos/${plain.id}`); ok(r.status === 404, 'but not a task outside the departments (' + r.status + ')'); }
+  const idOf = async (u) => (await db.query('select id from users where username=$1', [u])).rows[0].id;
+  const siteId = await idOf('siteeng'); const outId = await idOf('outsider');
+  r = await api('kaushal', 'POST', '/department-tools/editors', { business_id: biz, user_id: siteId }); ok(r.status === 200, 'leadership adds an editor');
+  r = await api('siteeng', 'POST', '/department-tools/editors', { business_id: biz, user_id: outId }); ok(r.status === 403, 'an editor (not a manager) cannot add another editor (' + r.status + ')');
+  r = await api('siteeng', 'GET', `/programmes/${P}/road`); ok(r.status === 200, 'the new editor sees the road at once (the cache is cleared)');
+  await api('kaushal', 'DELETE', `/department-tools/editors?business_id=${biz}&user_id=${siteId}`);
+  r = await api('vamsi_krishna', 'GET', `/programmes/${P}/road`); ok(r.status === 200, 'an editor still reads and works the road to opening');
+
+  // 3. Vendor: a quote from another category is a plain not-found; opening a vendor does not set it.
+  const quote = (await db.query(`select q.id, q.todo_id from task_quotes q order by q.id limit 1`)).rows[0];
+  if (quote) {
+    const top = (await db.query(`with recursive up as (select id, parent_id from todos where id=$1 union all select p.id, p.parent_id from todos p join up on up.parent_id=p.id) select id from up where parent_id is null`, [quote.todo_id])).rows[0].id;
+    const other = (await db.query(`select t.id from todos t where t.business_id=$1 and t.id <> $2 and t.parent_id is not null and hierarchy_task_department(t.id) is not null and t.id not in (with recursive d as (select id from todos where id=$2 union all select c.id from todos c join d on c.parent_id=d.id) select id from d) order by t.id limit 1`, [biz, top])).rows[0];
+    r = await api('kaushal', 'POST', `/department-tools/tasks/${other.id}/current-vendor`, { quote_id: quote.id }); ok(r.status === 404, 'a quote of another category cannot be used (' + r.status + ')');
+    r = await api('kaushal', 'POST', `/department-tools/tasks/${other.id}/vendor-profile`, { quote_id: quote.id }); ok(r.status === 404, 'nor opened from another category (' + r.status + ')');
+    r = await api('kaushal', 'POST', `/department-tools/tasks/${quote.todo_id}/vendor-profile`, { quote_id: quote.id });
+    const wf = (await db.query('select workflow from todos where id=$1', [quote.todo_id])).rows[0].workflow || {};
+    ok(r.status === 200 && r.body.vendor_id && !wf.vendor_id, 'opening a vendor profile makes it but does not set the current vendor');
+    r = await api('kaushal', 'POST', `/department-tools/tasks/${quote.todo_id}/current-vendor`, { quote_id: quote.id }); ok(r.status === 200, '"Set as current vendor" does');
+  }
+
+  // 4. Repaired data (migration 117).
+  const ll = (await api('kaushal', 'GET', `/programmes/${P}/long-lead`)).body;
+  ok(ll.length === 11 && ll.every((l) => l.category_todo_id), 'all 11 long-lead orders are linked to their category (' + ll.filter((l) => l.category_todo_id).length + ')');
+  ok(ll.reduce((n, l) => n + l.quotes.length, 0) > 0, 'with their quotes (' + ll.reduce((n, l) => n + l.quotes.length, 0) + ')');
+  const lost = (await db.query(`select count(*)::int n from programme_date_proposals p join todos t on t.id=p.todo_id where p.programme_id=$1 and p.status='dismissed' and p.decided_by is null and t.due_date is null and not t.is_done`, [P])).rows[0].n;
+  ok(lost === 0, 'no proposal for a task with no due date is dismissed by itself (' + lost + ')');
+  const waits = (await db.query(`select count(*)::int n from todos t join programme_activities a on a.todo_id=t.id where a.programme_id=$1 and starts_with(t.notes, a.name || E'\\nWaits for: ')`, [P])).rows[0].n;
+  ok(waits === 0, 'no frozen "Waits for" line is left in the notes');
+  const recs = (await db.query(`select count(*)::int n from todos where business_id=$1 and notes like '%--- Records (moved from tasks, 20 Dec 2026) ---%'`, [biz])).rows[0].n;
+  ok(recs >= 1, 'record items are in their category notes (' + recs + ' categories)');
+  const bin = (await db.query(`select count(*)::int n from deleted_rows where table_name='todos'`)).rows[0].n; ok(bin >= 8, 'and the 8 tasks are in the recycle bin (' + bin + ')');
+  ok((await db.query(`select count(*)::int n from glossary_terms`)).rows[0].n === 119, 'the glossary has 119 terms');
+
+  // 5. The gate on a tick: a step with open predecessors asks for a reason, from the task tick and from the Kanban.
+  const blocked = (await api('kaushal', 'GET', `/programmes/${P}/road`)).body.blocked.filter((x) => x.kind === 'work' && x.status === 'open');
+  const pick = (await db.query(`select a.id, a.todo_id from programme_activities a where a.id = any($1) and a.todo_id is not null order by a.id limit 2`, [blocked.map((b) => b.id)])).rows;
+  if (pick.length === 2) {
+    r = await api('kaushal', 'POST', `/todos/${pick[0].todo_id}/toggle`); ok(r.status === 409 && r.body.code === 'gate_open' && (r.body.blocking || []).length > 0, 'ticking a blocked step: 409 gate_open with the list (' + r.status + ')');
+    r = await api('kaushal', 'POST', `/todos/${pick[0].todo_id}/toggle`, { override_reason: 'Done on site already' }); ok(r.status === 200, 'with a reason it goes through (' + r.status + ')');
+    ok((await db.query(`select 1 from programme_events where programme_id=$1 and kind='gate_override' and ref=$2`, [P, pick[0].id])).rowCount > 0, 'and the reason is logged');
+    const doneLabel = (await db.query(`select l.id from department_status_labels l join departments d on d.id=l.department_id where d.business_id=$1 and l.maps_to='done' limit 1`, [biz])).rows[0].id;
+    r = await api('kaushal', 'POST', `/department-tools/tasks/${pick[1].todo_id}/card`, { label_id: doneLabel }); ok(r.status === 409 && r.body.code === 'gate_open', 'the Kanban move to Done asks too (' + r.status + ')');
+    r = await api('kaushal', 'POST', `/department-tools/tasks/${pick[1].todo_id}/card`, { label_id: doneLabel, override_reason: 'Checked by phone' }); ok(r.status === 200, 'and goes through with a reason (' + r.status + ')');
+  }
+
+  // 6. Department tasks never reach Inbox, Today, Upcoming or Assigned, whoever is set as lead.
+  const lead = (await db.query(`select id from users where username='kaushal'`)).rows[0].id;
+  await db.query('update todos set assignee_id=$1 where id=$2', [lead, dept]);
+  r = await api('kaushal', 'GET', '/todos');
+  const list = (r.body.todos || r.body || []);
+  const ids = list.map((t) => t.id);
+  const deptIds = (await db.query(`select id from todos where business_id=$1 and hierarchy_task_department(id) is not null`, [biz])).rows.map((x) => x.id);
+  ok(Array.isArray(list) && !ids.some((id) => deptIds.includes(id)), 'GET /todos holds no department task, even with a lead set (' + ids.length + ' tasks)');
+
+  // 7. Signing off a check is for leadership and editors.
+  const chk = (await db.query(`select id from programme_checks where programme_id=$1 and status='open' order by id limit 1`, [P])).rows[0];
+  r = await api('ashok', 'PATCH', `/programmes/${P}/checks/${chk.id}`, { status: 'na', na_reason: 'test' }); ok(r.status === 403, 'a member cannot sign off a check (' + r.status + ')');
+  r = await api('vamsi_krishna', 'PATCH', `/programmes/${P}/checks/${chk.id}`, { status: 'na', na_reason: 'test' }); ok(r.status === 200, 'an editor can (' + r.status + ')');
+
+  // 8. The glossary.
+  r = await api('ashok', 'GET', '/glossary'); ok(r.status === 200 && r.body.terms.length === 119 && r.body.can_edit === false, 'everyone reads the 119 terms (' + (r.body.terms || []).length + ')');
+  r = await api('ashok', 'POST', '/glossary', { abbr: 'XYZ', full_form: 'Test' }); ok(r.status === 403, 'a member cannot add a term (' + r.status + ')');
+  r = await api('vamsi_krishna', 'POST', '/glossary', { abbr: 'XYZ', full_form: 'Test term', meaning: 'Only a test.', aliases: ['xyzz'] }); ok(r.status === 201, 'an editor can (' + r.status + ')');
+  const created = r.body;
+  r = await api('vamsi_krishna', 'POST', '/glossary', { abbr: 'XYZ', full_form: 'Again' }); ok(r.status === 409, 'a duplicate is refused (' + r.status + ')');
+  r = await api('vamsi_krishna', 'PATCH', `/glossary/${created.id}`, { meaning: 'Changed.' }); ok(r.status === 200 && r.body.meaning === 'Changed.', 'and changed');
+  r = await api('vamsi_krishna', 'DELETE', `/glossary/${created.id}`); ok(r.status === 200, 'and removed');
+  await db.end(); stop();
+  process.exit(process.exitCode || 0); // the service modules keep their own database pool open
+})().catch((e) => { console.error(e); stop(); process.exit(1); });

@@ -106,6 +106,7 @@ router.get('/', authenticate, async (req, res, next) => {
       db.query('SELECT * FROM todo_filters WHERE owner_id = $1 ORDER BY sort_order, id', [actor.id]),
       listTodos(actor.id, {
         actor,
+        personal: true, // department tasks of a business with department editors stay out of Inbox, Today, Upcoming and Assigned (Part G4)
         where: `(t.is_done = FALSE OR t.done_at > NOW() - INTERVAL '30 days'
                  OR t.due_date >= CURRENT_DATE - 30
                  OR EXISTS (SELECT 1 FROM todos p WHERE p.id = t.parent_id AND p.is_done = FALSE))`,
@@ -704,7 +705,7 @@ router.post('/:id(\\d+)/toggle', authenticate, async (req, res, next) => {
     if (!actor) return;
     const existing = await visibleTodo(req, res, actor);
     if (!existing) return;
-    const out = await toggleTodo(actor, existing);
+    const out = await toggleTodo(actor, existing, undefined, { overrideReason: req.body?.override_reason });
     res.status(out.status).json(out.body);
   } catch (err) {
     next(err);
@@ -723,7 +724,7 @@ router.post('/:id(\\d+)/approve', authenticate, async (req, res, next) => {
 
     const note = sanitizeText(req.body.note, 1000);
     const worker = existing.submitted_by || existing.assignee_id || actor.id;
-    const rolledTo = await finishTodo(existing, actor, { doneBy: worker });
+    const rolledTo = await finishTodo(existing, actor, { doneBy: worker, skipGate: true });
     if (!rolledTo) {
       await db.query('UPDATE todos SET approved_by = $1, approved_at = NOW() WHERE id = $2', [actor.id, existing.id]);
     }

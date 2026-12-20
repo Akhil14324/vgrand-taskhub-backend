@@ -90,6 +90,9 @@ function displayTitle(u, designation, membershipTitle) {
 const ACTOR_TTL_MS = 5000;
 const actorCache = new Map(); // userId -> { at, actor }
 
+/** Drop the remembered actor so a change of role (a new department editor) shows at once, not after the cache runs out. */
+function forgetActor(userId) { actorCache.delete(userId); actorCache.delete(Number(userId)); }
+
 async function loadActor(userId) {
   const hit = actorCache.get(userId);
   if (hit && hit.at > Date.now() - ACTOR_TTL_MS) return hit.actor;
@@ -211,6 +214,7 @@ async function nextApprovers(businessId, requesterLevel, excludeUserId) {
 }
 
 module.exports = {
+  forgetActor,
   LEADERSHIP,
   DESIGNATIONS,
   OUTSIDER_LEVEL,

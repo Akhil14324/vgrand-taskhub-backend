@@ -12,16 +12,15 @@ run() {  # a fresh database, migrations 001-115, the hospital test data (111 and
   psql "$ADMIN" -qc "DROP DATABASE IF EXISTS th_netcheck" -c "CREATE DATABASE th_netcheck"
   export DATABASE_URL="$BASE/th_netcheck" NETWORK_CHECK_DATABASE_URL="$BASE/th_netcheck"
   mv src/migrations/116_hospital_network_data.sql /tmp/116.keep
-  trap 'mv /tmp/116.keep src/migrations/116_hospital_network_data.sql 2>/dev/null || true' EXIT
+  mv src/migrations/117_hospital_network_repair.sql /tmp/117.keep
+  trap 'mv /tmp/116.keep src/migrations/116_hospital_network_data.sql 2>/dev/null || true; mv /tmp/117.keep src/migrations/117_hospital_network_repair.sql 2>/dev/null || true' EXIT
   node src/migrations/run.js >/dev/null
   psql "$DATABASE_URL" -q -f scripts/hospital-test-setup.sql -c "ALTER SEQUENCE todos_id_seq RESTART WITH 5000"
   psql "$DATABASE_URL" -qc "DELETE FROM migrations WHERE filename IN ('111_hospital_departments.sql','113_hospital_phase1_data.sql')"
   node src/migrations/run.js >/dev/null
-  mv /tmp/116.keep src/migrations/116_hospital_network_data.sql; trap - EXIT
-  node src/migrations/run.js >/dev/null
+  mv /tmp/116.keep src/migrations/116_hospital_network_data.sql; mv /tmp/117.keep src/migrations/117_hospital_network_repair.sql; trap - EXIT
+  node src/migrations/run.js | grep -E "117 programme|Record item|expected phase 1|not found" || true   # 116, then the repair 117
   psql "$DATABASE_URL" -qc "UPDATE users SET must_change_password = FALSE"
   echo "== $1"; node "src/scripts/networkCheck/$1.js"
 }
-run road
-run departments
-run partF
+for part in ${@:-road departments partF partH}; do run "$part"; done   # all four, or the ones named: bash scripts/network-check.sh partH
