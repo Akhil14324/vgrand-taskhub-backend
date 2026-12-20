@@ -126,10 +126,12 @@ async function deleteTodo(actor, existing, d = real) {
  * Mark a to-do finished (or, when it repeats, roll it to its next date and start every clock again).
  * Everything below it is finished too. Returns the next due date for a repeating to-do, else null.
  */
-async function finishTodo(existing, actor, { doneBy = actor.id, reviewed = false } = {}) {
+async function finishTodo(existing, actor, { doneBy = actor.id, reviewed = false, overrideReason = null, skipGate = false } = {}) {
   // The last gate: however finishing was asked for, a task that needs review is only finished by its approval.
   const refused = await completionProblem(existing.id, actor.id, { reviewed });
   if (refused) throw Object.assign(new Error(refused.error), { statusCode: refused.status });
+  // A step of the road to opening with steps still open before it: warn (409 gate_open) unless a reason came with the tick.
+  if (!reviewed && !skipGate) await require('./programme').gateForTodo(existing.id, actor, overrideReason);
   const evt = { todoId: existing.id, userId: actor.id, subjectId: existing.assignee_id };
   const below = await descendantIds(existing.id);
   const snapshot = completionSnapshot(existing);
@@ -252,7 +254,7 @@ async function submitForReview(existing, actor) {
  * review goes "in review" instead of closing. Ticking a parent ticks everything below it; reopening a
  * sub-task reopens its finished parents. `existing` is the to-do as getTodoFor() returns it for `actor`.
  */
-async function toggleTodo(actor, existing, d = real) {
+async function toggleTodo(actor, existing, d = real, { overrideReason = null } = {}) {
   if (!existing.permissions.can_change_status) {
     return { status: 403, body: { error: 'You cannot update this one' } };
   }
@@ -303,7 +305,7 @@ async function toggleTodo(actor, existing, d = real) {
   } else if (existing.business_id && existing.requires_approval && !existing.permissions.can_edit && !d.isLeader(actor)) {
     await d.submitForReview(existing, actor);
   } else {
-    rolledTo = await d.finishTodo(existing, actor);
+    rolledTo = await d.finishTodo(existing, actor, { overrideReason });
     if (existing.business_id) await d.ensureMember(existing.id, actor.id, actor.id);
     if (!rolledTo) await d.requestStepReview(existing, actor);
   }

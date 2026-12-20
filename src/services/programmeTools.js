@@ -37,19 +37,7 @@ async function mine(actor) {
   return id;
 }
 
-/** The new opening if some activities take longer (nothing is saved). */
-async function whatIf(programmeId, additions) {
-  const programme = await prog.programmeRow(programmeId);
-  const g = await prog.graph(programmeId);
-  const today = todayInAppZone();
-  const input = prog.engineInput(g, programme, today);
-  const add = new Map(additions.map((x) => [x.id, x.days]));
-  input.activities = input.activities.map((a) => (add.has(a.id) ? { ...a, duration: a.duration + add.get(a.id) } : a));
-  const r = schedule(input);
-  const cal = makeCalendar(programme.work_days, g.holidays);
-  const base = prog.day(programme.early_opening);
-  return { early_opening: r.opening.early, float: r.opening.float, moved_working_days: base ? cal.between(toNum(base), toNum(r.opening.early)) : null };
-}
+const { whatIf } = prog;
 
 async function run(actor, name, args = {}) {
   const P = await mine(actor);
@@ -130,14 +118,13 @@ async function run(actor, name, args = {}) {
       const days = Math.max(0, parseInt(args.days, 10) || 0);
       const slabs = (await db.query(`SELECT id, key FROM programme_activities WHERE programme_id = $1 AND key ~ '^C\\.L[2-6]\\.RBR$'`, [P])).rows;
       const w = await whatIf(P, slabs.map((s) => ({ id: s.id, days })));
-      return { scenario: `Each slab from the 1st floor up takes ${days} working days longer (reinforcement step, estimate)`, new_early_opening: w.early_opening, float_working_days: w.float, opening_moves_working_days: w.moved_working_days, opening_date: prog.day(programme.opening_date), cost_per_day: perDay, rupees_estimate: perDay != null && w.moved_working_days > 0 ? Math.round(w.moved_working_days * perDay) : 0, cost_note: programme.cost_per_day_note, is_estimate: true };
+      return { scenario: `Each slab from the 1st floor up takes ${days} working days longer (reinforcement step, estimate)`, new_early_opening: w.early_opening, float_working_days: w.float, opening_moves_working_days: w.moved_working_days, opening_date: prog.day(programme.opening_date), cost_per_day: perDay, opening_slip_past_target_working_days: w.slip_past_target, target_opening: w.target_opening, rupees_estimate: perDay != null && w.slip_past_target > 0 ? Math.round(w.slip_past_target * perDay) : 0, cost_note: programme.cost_per_day_note, is_estimate: true };
     }
     const found = await prog.resolveTarget(P, args.target, { limit: 2 });
     if (!found.length) return { note: `Nothing matched "${args.target}".` };
     const days = parseInt(args.days, 10) || 30;
     const cost = await prog.delayCost(P, found[0].id, days);
-    const w = await whatIf(P, [{ id: found[0].id, days }]);
-    return { step: trim(cost.activity), delay_days_assumed: days, float_working_days_on_this_path: cost.float_days, opening_slip_working_days: cost.opening_slip_days, new_early_opening: w.early_opening, rupees_estimate: cost.rupees, cost_per_day: cost.cost_per_day, cost_note: cost.cost_note, formula: cost.formula, checks_that_cannot_be_fixed_later: cost.cannot_fix_checks, is_estimate: true };
+    return { step: trim(cost.activity), delay_days_assumed: days, float_working_days_on_this_path: cost.float_days, opening_slip_working_days: cost.opening_slip_days, target_opening: cost.target_opening, new_early_opening: cost.new_early_opening, rupees_estimate: cost.rupees, cost_per_day: cost.cost_per_day, cost_note: cost.cost_note, formula: cost.formula, checks_that_cannot_be_fixed_later: cost.cannot_fix_checks, is_estimate: true };
   }
 
   if (name === 'delay_log') return extras.delayLog(actor, P, { days: args.days, reason: args.reason });

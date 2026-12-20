@@ -11,6 +11,7 @@ const t = require('../services/deptTools');
  *   GET  /tasks/:id/links                      waits for / unblocks, with codes
  *   POST /tasks/:id/links  DELETE              { other_id, direction: waits_for | unblocks, type?, lag_days? }
  *   GET  /tasks/:id/vendors-quoted             vendors who quoted on its category and steps
+ *   POST /tasks/:id/vendor-profile             { quote_id }  makes or links the profile only (never sets the vendor)
  *   POST /tasks/:id/current-vendor             { vendor_id | quote_id }
  *   PUT  /tasks/:id/columns/:cid               { value }
  *   GET|POST /departments/:id/status-labels, PATCH /status-labels/:lid, PUT /departments/:id/status-labels/order { ids }
@@ -25,7 +26,7 @@ router.use(authenticate, async (req, res, next) => {
 });
 const h = (fn) => async (req, res) => {
   try { res.json(await fn(req)); } catch (err) {
-    if (err.statusCode) return res.status(err.statusCode).json({ error: err.message, code: err.code });
+    if (err.statusCode) return res.status(err.statusCode).json({ error: err.message, code: err.code, blocking: err.blocking });
     console.error('[department-tools]', req.method, req.path, err); res.status(500).json({ error: 'Something went wrong' });
   }
 };
@@ -40,9 +41,10 @@ router.get('/tasks/:id/links', h((req) => t.linksOf(req.actor, id(req))));
 router.post('/tasks/:id/links', h((req) => t.setLink(req.actor, id(req), { ...(req.body || {}), remove: false })));
 router.delete('/tasks/:id/links', h((req) => t.setLink(req.actor, id(req), { ...(req.body || {}), remove: true })));
 router.get('/tasks/:id/vendors-quoted', h((req) => t.vendorsQuoted(req.actor, id(req))));
+router.post('/tasks/:id/vendor-profile', h((req) => t.vendorProfileOfQuote(req.actor, id(req), req.body || {})));
 router.post('/tasks/:id/current-vendor', h((req) => t.setCurrentVendor(req.actor, id(req), req.body || {})));
 router.put('/tasks/:id/columns/:cid', h((req) => t.setValue(req.actor, id(req), id(req, 'cid'), req.body?.value)));
-router.post('/tasks/:id/card', h((req) => t.moveCard(req.actor, id(req), parseInt(req.body?.label_id, 10))));
+router.post('/tasks/:id/card', h((req) => t.moveCard(req.actor, id(req), parseInt(req.body?.label_id, 10), { overrideReason: req.body?.override_reason })));
 router.get('/departments/:id/status-labels', h((req) => t.statusLabels(req.actor, id(req))));
 router.post('/departments/:id/status-labels', h((req) => t.saveLabel(req.actor, id(req), null, req.body || {})));
 router.put('/departments/:id/status-labels/order', h((req) => t.reorderLabels(req.actor, id(req), (req.body?.ids || []).map(Number))));

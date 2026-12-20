@@ -29,9 +29,11 @@ async function programmeRow(programmeId) {
 /** The programme, only for someone who may see its business (people outside it get a plain not-found). */
 async function forActor(actor, programmeId) {
   const p = await programmeRow(programmeId);
+  // A department editor works the programme without being a member or manager of the whole business: an explicit check here.
+  const editor = !!actor.editorOf?.has(Number(p.business_id));
   const access = accessFor(actor, p.business_id);
-  if (!access.view) throw httpError(404, 'Programme not found');
-  return { programme: p, access, leader: isLeader(actor) || access.manage || !!actor.can?.('manage_businesses'), admin: isLeader(actor) || !!actor.can?.('manage_businesses') };
+  if (!access.view && !editor) throw httpError(404, 'Programme not found');
+  return { programme: p, access: { view: true, manage: access.manage || editor }, editor, leader: isLeader(actor) || access.manage || editor || !!actor.can?.('manage_businesses'), admin: isLeader(actor) || !!actor.can?.('manage_businesses') };
 }
 
 async function current(actor, businessId) {
@@ -39,7 +41,7 @@ async function current(actor, businessId) {
   const rows = (await db.query(
     `SELECT id, business_id FROM programmes WHERE archived_at IS NULL AND ($1::int IS NULL OR business_id = $1) ORDER BY id`, [biz]
   )).rows;
-  for (const r of rows) if (accessFor(actor, r.business_id).view) return r.id;
+  for (const r of rows) if (accessFor(actor, r.business_id).view || actor.editorOf?.has(Number(r.business_id))) return r.id;
   return null;
 }
 
@@ -136,20 +138,33 @@ async function recalc(programmeId, { actorId = null, reason = null } = {}) {
   return { moved, opening: { early: open.projected || open.early, float: open.float }, proposals, before: before.size };
 }
 
-/** One proposal per linked task whose due date is later than its activity's latest finish; old ones that no longer apply go. */
+/**
+ * Proposals for the due date of a linked task (the date is never written here; a person applies or dismisses it):
+ *  - the due date is LATER than the step's latest finish: propose the latest finish;
+ *  - the due date is EARLIER than the step can finish (it cannot be met): propose its early finish;
+ *  - 'Work date ...' proposals (made by migration 117 for steps starting soon) stay until the due date is the early finish.
+ * A task with no due date is never dismissed by a missing comparison (NULL compares as unknown, not as "fine"); a proposal
+ * goes only when the step is done, the task is done, or the dates no longer disagree.
+ */
 async function syncProposals(programmeId) {
   await db.query(
     `UPDATE programme_date_proposals p SET status = 'dismissed', decided_at = NOW()
        FROM programme_activities a
       WHERE p.programme_id = $1 AND p.status = 'proposed' AND a.todo_id = p.todo_id AND a.programme_id = $1
-        AND (a.status = 'done' OR a.late_finish IS NULL OR NOT EXISTS (SELECT 1 FROM todos t WHERE t.id = p.todo_id AND t.due_date > a.late_finish))`,
+        AND (a.status = 'done' OR a.late_finish IS NULL
+             OR NOT EXISTS (SELECT 1 FROM todos t WHERE t.id = p.todo_id AND NOT t.is_done
+                              AND (t.due_date IS NULL OR t.due_date > a.late_finish OR t.due_date < a.early_finish
+                                   OR (p.reason LIKE 'Work date%' AND t.due_date <> a.early_finish))))`, // a work-date proposal stays until the due date is the early finish
     [programmeId]
   );
   const made = await db.query(
     `INSERT INTO programme_date_proposals (programme_id, todo_id, from_date, to_date, reason)
-     SELECT a.programme_id, t.id, t.due_date, a.late_finish, 'Later than its latest finish in the network'
+     SELECT a.programme_id, t.id, t.due_date,
+            CASE WHEN t.due_date > a.late_finish THEN a.late_finish ELSE a.early_finish END,
+            CASE WHEN t.due_date > a.late_finish THEN 'Later than its latest finish in the network' ELSE 'Due date is earlier than the plan can finish' END
        FROM programme_activities a JOIN todos t ON t.id = a.todo_id
-      WHERE a.programme_id = $1 AND a.status <> 'done' AND NOT t.is_done AND a.late_finish IS NOT NULL AND t.due_date > a.late_finish
+      WHERE a.programme_id = $1 AND a.status <> 'done' AND NOT t.is_done AND a.late_finish IS NOT NULL AND a.early_finish IS NOT NULL
+        AND t.due_date IS NOT NULL AND (t.due_date > a.late_finish OR t.due_date < a.early_finish)
         AND NOT EXISTS (SELECT 1 FROM programme_date_proposals p WHERE p.todo_id = t.id AND p.status = 'proposed')
      RETURNING id`, [programmeId]
   );
@@ -303,9 +318,45 @@ async function unblocks(programmeId, activityId) {
   };
 }
 
+/** The opening the people agreed on, less the rain allowance (working days): what a slip is measured against. */
+function targetOpening(programme, holidays) {
+  const cal = makeCalendar(programme.work_days, holidays);
+  const open = toNum(day(programme.opening_date));
+  return toStr(programme.rain_days ? cal.add(cal.onOrBefore(open), -Number(programme.rain_days)) : open);
+}
+
+/** Working days the early opening falls after the target (0 when it is on or before it). */
+function slipPastTarget(cal, target, newEarly) {
+  if (!target || !newEarly) return 0;
+  return Math.max(0, cal.between(toNum(target), toNum(newEarly)));
+}
+
 /**
- * What a delay costs. Slip = how far the opening moves = max(0, days - total float of the path through this activity).
- * Rupees = slip x the programme's cost per day (an estimate). Also the cannot-fix checks that this activity gates.
+ * The new opening if some activities take longer (nothing is saved): the whole network is worked out again, so float
+ * on other paths, in-progress steps and calendars all count.
+ */
+async function whatIf(programmeId, additions) {
+  const programme = await programmeRow(programmeId);
+  const g = await graph(programmeId);
+  const input = engineInput(g, programme, todayInAppZone());
+  const add = new Map(additions.map((x) => [x.id, x.days]));
+  input.activities = input.activities.map((a) => (add.has(a.id) ? { ...a, duration: a.duration + add.get(a.id) } : a));
+  const r = schedule(input);
+  const cal = makeCalendar(programme.work_days, g.holidays);
+  const base = day(programme.early_opening);
+  const target = targetOpening(programme, g.holidays);
+  return {
+    early_opening: r.opening.early, float: r.opening.float, target_opening: target,
+    moved_working_days: base ? cal.between(toNum(base), toNum(r.opening.early)) : null,
+    slip_past_target: slipPastTarget(cal, target, r.opening.early),
+  };
+}
+
+/**
+ * What a delay costs. The network is worked out again with the delay added (`whatIf`); the slip is how many working days the
+ * NEW early opening falls after the TARGET opening (the date promised, less the rain allowance), never after today's early
+ * opening: a step with float can slip and the opening still holds. Rupees = slip x the programme's cost per day (an estimate).
+ * Also the cannot-fix checks that this activity gates.
  */
 async function delayCost(programmeId, activityId, days) {
   const programme = await programmeRow(programmeId);
@@ -314,17 +365,17 @@ async function delayCost(programmeId, activityId, days) {
   const a = g.activities.find((x) => x.id === Number(activityId));
   if (!a) throw httpError(404, 'Activity not found');
   const d = Math.max(0, Number(days) || 0);
-  const f = a.total_float == null ? null : a.total_float;
-  const slip = f == null ? 0 : Math.max(0, d - Math.max(0, f));
+  const w = await whatIf(programmeId, [{ id: a.id, days: d }]);
+  const slip = w.slip_past_target;
   const perDay = programme.cost_per_day == null ? null : Number(programme.cost_per_day);
   const checks = (await db.query(
     `SELECT c.key, c.title, c.status, c.due_on, t.impact FROM programme_checks c LEFT JOIN programme_check_templates t ON t.id = c.template_id
       WHERE c.gate_activity_id = $1 AND c.status = 'open' AND t.impact = 'cannot_fix' ORDER BY c.due_on NULLS LAST`, [a.id])).rows;
   return {
-    activity: slim(a, codes), days: d, float_days: f, opening_slip_days: slip,
+    activity: slim(a, codes), days: d, float_days: a.total_float == null ? null : a.total_float, opening_slip_days: slip,
     rupees: perDay == null ? null : Math.round(slip * perDay), cost_per_day: perDay, cost_note: programme.cost_per_day_note,
-    is_estimate: true, formula: 'opening moves = max(0, delay - float on this path); cost = days moved x cost per day',
-    new_opening: slip ? toStr(calendarOf(programme, g.holidays).add(toNum(day(programme.early_opening) || day(programme.opening_date)), slip)) : day(programme.early_opening),
+    is_estimate: true, formula: 'the plan is worked out again with the delay; slip = working days the new early opening falls after the target opening; cost = slip x cost per day',
+    target_opening: w.target_opening, new_early_opening: w.early_opening, new_opening: w.early_opening, float_after: w.float,
     cannot_fix_checks: checks.map((c) => ({ key: c.key, title: c.title, due_on: day(c.due_on) })),
   };
 }
@@ -471,11 +522,33 @@ async function done(actor, programmeId, activityId, { date, overrideReason, dela
     `UPDATE programme_activities SET status = 'done', actual_finish = $2, actual_start = COALESCE(actual_start, $2), remaining_days = 0, percent_complete = 100, updated_at = NOW() WHERE id = $1`,
     [a.id, when]
   );
-  await logEvent(programmeId, 'activity_done', a.id, { date: when, via: viaTodo ? 'task' : 'programme' }, actor.id);
+  await logEvent(programmeId, 'activity_done', a.id, { date: when, via: viaTodo ? 'task' : 'programme', skip_photo_reason: skipPhotoReason ? String(skipPhotoReason).slice(0, 500) : null }, actor.id);
   if (reason) await logEvent(programmeId, 'gate_override', a.id, { reason, open: blockers.map((b) => b.pred.key) }, actor.id);
   if (!viaTodo && a.todo_id) await completeTodo(a.todo_id, actor);
   await afterDone(info.programme, a, actor);
   return { ok: true };
+}
+
+/**
+ * The gate for ticking a task that is a step of the road to opening, from anywhere (a row tick, the Kanban, the task window).
+ * Open predecessors: 409 { code: 'gate_open', blocking: [...] } unless the request carries a reason; block mode refuses
+ * non-administrators. A reason is kept as a gate_override event. Tasks that are not steps, and steps already done, pass.
+ */
+async function gateForTodo(todoId, actor, overrideReason) {
+  const a = (await db.query('SELECT * FROM programme_activities WHERE todo_id = $1', [todoId])).rows[0];
+  if (!a || a.status === 'done' || a.kind === 'milestone') return null;
+  const programme = await programmeRow(a.programme_id);
+  const editor = !!actor.editorOf?.has(Number(programme.business_id));
+  const info = { admin: isLeader(actor) || editor || !!actor.can?.('manage_businesses') };
+  const g = await graph(a.programme_id);
+  const blockers = await openBlockers(g, a);
+  let reason;
+  try { reason = gateCheck(programme, info, blockers, overrideReason); } catch (err) {
+    if (err.code === 'gate_open' || err.code === 'gate_blocked') err.blocking = await describeBlockers(programme, blockers);
+    throw err;
+  }
+  if (reason) await logEvent(a.programme_id, 'gate_override', a.id, { reason, open: blockers.map((b) => b.pred.key), via: 'task' }, actor.id);
+  return reason || null;
 }
 
 async function logDelay(programmeId, activityId, days, delay, actorId) {
@@ -488,7 +561,7 @@ async function completeTodo(todoId, actor) {
   const { getTodoFor } = require('./todoQueries');
   const { finishTodo } = require('./todoWrites');
   const t = await getTodoFor(todoId, actor.id, actor);
-  if (t && !t.is_done) await finishTodo(t, actor);
+  if (t && !t.is_done) await finishTodo(t, actor, { skipGate: true });
 }
 
 /** What just became ready, who hears about it, and the new dates. */
@@ -765,7 +838,7 @@ async function dismissProposals(actor, programmeId, ids) {
 
 module.exports = {
   current, forActor, programmeRow, graph, engineInput, recalc, scheduleRecalc, ensureFresh, road, listActivities, whyBlocked, unblocks,
-  delayCost, start, done, reopen, onTodoDone, onTodoReopened, patchActivity, addLink, removeLink, updateSettings, takeBaseline,
+  gateForTodo, delayCost, whatIf, targetOpening, slipPastTarget, start, done, reopen, onTodoDone, onTodoReopened, patchActivity, addLink, removeLink, updateSettings, takeBaseline,
   resolveTarget, proposals, applyProposals, dismissProposals, announce, logEvent, editorIds, readyIds, slim, blockingPreds, codeList,
   baselineMap, day, httpError, afterDone,
 };

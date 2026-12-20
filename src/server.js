@@ -33,6 +33,7 @@ const reportRoutes = require('./routes/reports');
 const departmentRoutes = require('./routes/departments');
 const programmeRoutes = require('./routes/programmes');
 const departmentToolRoutes = require('./routes/departmentTools');
+const glossaryRoutes = require('./routes/glossary');
 const hierarchyRoutes = require('./routes/hierarchy');
 const monitorRoutes = require('./routes/monitor');
 const orgRoutes = require('./routes/org');
@@ -257,6 +258,7 @@ app.use('/api/departments/analyze', rateLimit({ windowMs: 15 * 60 * 1000, max: 6
 app.use('/api/departments/suggest', rateLimit({ windowMs: 15 * 60 * 1000, max: 60, skip: (req) => !req.body?.ai, standardHeaders: true, legacyHeaders: false, message: { error: 'Too many AI requests. Try again in a few minutes.' } }));
 app.use('/api/departments', departmentRoutes);
 app.use('/api/department-tools', rateLimit({ windowMs: 15 * 60 * 1000, max: 800, standardHeaders: true, legacyHeaders: false, message: { error: 'Too many requests. Try again in a few minutes.' } }), departmentToolRoutes);
+app.use('/api/glossary', rateLimit({ windowMs: 15 * 60 * 1000, max: 400, standardHeaders: true, legacyHeaders: false, message: { error: 'Too many requests. Try again in a few minutes.' } }), glossaryRoutes);
 app.use('/api/programmes', rateLimit({ windowMs: 15 * 60 * 1000, max: 600, standardHeaders: true, legacyHeaders: false, message: { error: 'Too many requests. Try again in a few minutes.' } }), programmeRoutes);
 app.use('/api/hierarchy', hierarchyRoutes);
 app.use('/api/monitor', monitorRoutes);
@@ -296,8 +298,12 @@ app.use((err, req, res, next) => {
   if (err.type === 'entity.parse.failed') {
     return res.status(400).json({ error: 'Invalid JSON payload' });
   }
+  // A refusal the app acts on (for example 409 gate_open with the list still open) carries its short code and details.
+  const extra = err.statusCode && typeof err.code === 'string' && /^[a-z_]+$/.test(err.code)
+    ? { code: err.code, ...(err.blocking ? { blocking: err.blocking } : {}) } : {};
   res.status(err.statusCode || 500).json({
     error: err.message || 'Internal server error',
+    ...extra,
   });
 });
 

@@ -1,8 +1,9 @@
 const db = require('../db');
 const taskCodes = require('./taskCodes');
 const prog = require('./programme');
-const { isLeader, managesBusiness } = require('../utils/org');
+const { isLeader, managesBusiness, forgetActor } = require('../utils/org');
 const { accessFor } = require('./bizAccess');
+const { mayUseVendor } = require('./vendorCentre');
 const { getTodoFor } = require('./todoQueries');
 const { logEvent, setStatus } = require('./todoTimeline');
 const { emitToUsers } = require('../utils/notify');
@@ -19,7 +20,9 @@ const MAPS = ['todo', 'in_progress', 'blocked', 'in_review', 'on_hold', 'done'];
 
 const mayEdit = (actor, businessId) => isLeader(actor) || !!actor.editorOf?.has(Number(businessId)) || managesBusiness(actor, businessId) || !!actor.can?.('manage_businesses');
 const assertEdit = (actor, businessId) => { if (!mayEdit(actor, businessId)) throw httpError(403, 'Only leadership and department editors can change this'); };
-const assertView = (actor, businessId) => { if (!accessFor(actor, Number(businessId)).view) throw httpError(404, 'Not found'); };
+const assertView = (actor, businessId) => { if (!accessFor(actor, Number(businessId)).view && !actor.editorOf?.has(Number(businessId))) throw httpError(404, 'Not found'); };
+// Adding or removing editors is for leadership and the business's managers; an editor cannot make more editors.
+const assertManageEditors = (actor, businessId) => { if (!(isLeader(actor) || managesBusiness(actor, businessId) || !!actor.can?.('manage_businesses'))) throw httpError(403, 'Only leadership and the business managers can change who the department editors are'); };
 
 async function businessOfDepartment(id) {
   const d = (await db.query('SELECT id, business_id, name, code_letter FROM departments WHERE id = $1 AND archived_at IS NULL', [id])).rows[0];
@@ -220,8 +223,12 @@ async function kanban(actor, departmentId, { category } = {}) {
   const cols = labels.map((l) => ({ ...l, cards: [] }));
   const first = new Map();
   for (const c of cols) if (!first.has(c.maps_to)) first.set(c.maps_to, c);
+  // A card sits in the column it was moved to, as long as that column still stands for its status; else the first one for it.
+  const chosen = new Map((await db.query('SELECT todo_id, label_id FROM department_item_status WHERE todo_id = ANY($1::int[])', [rows.map((r) => r.id)])).rows.map((r) => [r.todo_id, r.label_id]));
+  const byId = new Map(cols.map((c) => [c.id, c]));
   for (const r of rows) {
-    const col = first.get(statusOf(r));
+    const mine = byId.get(chosen.get(r.id));
+    const col = mine && mine.maps_to === statusOf(r) ? mine : first.get(statusOf(r));
     if (col) col.cards.push({ id: r.id, code: map.get(r.id) || null, title: r.title, due_date: r.due_date, priority: r.priority, depth: r.depth });
   }
   for (const c of cols) c.cards.sort((a, b) => (a.code || '~').localeCompare(b.code || '~', undefined, { numeric: true }));
@@ -229,7 +236,7 @@ async function kanban(actor, departmentId, { category } = {}) {
 }
 
 /** Moving a card sets the status the column stands for. Done runs the normal completion (the programme follows). */
-async function moveCard(actor, todoId, labelId) {
+async function moveCard(actor, todoId, labelId, { overrideReason = null } = {}) {
   const t = await deptTask(actor, todoId);
   assertEdit(actor, t.business_id);
   const label = (await db.query('SELECT l.*, d.business_id FROM department_status_labels l JOIN departments d ON d.id = l.department_id WHERE l.id = $1 AND l.archived_at IS NULL', [labelId])).rows[0];
@@ -238,7 +245,7 @@ async function moveCard(actor, todoId, labelId) {
   if (target === 'done') {
     if (!t.is_done) {
       const { finishTodo } = require('./todoWrites');
-      await finishTodo(t, actor);
+      await finishTodo(t, actor, { overrideReason });
     }
   } else {
     if (t.is_done) { const { reopenTodo } = require('./todoWrites'); await reopenTodo(t, actor); }
@@ -256,6 +263,8 @@ async function moveCard(actor, todoId, labelId) {
       }
     }
   }
+  // Remember the column itself: two columns can stand for the same status, and the card stays in the one it was moved to.
+  await db.query(`INSERT INTO department_item_status (todo_id, label_id) VALUES ($1, $2) ON CONFLICT (todo_id) DO UPDATE SET label_id = EXCLUDED.label_id, updated_at = NOW()`, [todoId, labelId]);
   emitToUsers(await audienceIds(todoId), 'todo:changed', { todoId, action: 'status' });
   return { ok: true };
 }
@@ -309,16 +318,18 @@ async function editors(actor, businessId) {
   return (await db.query(`SELECT e.user_id AS id, u.name, u.username, e.created_at FROM department_editors e JOIN users u ON u.id = e.user_id WHERE e.business_id = $1 ORDER BY u.name`, [businessId])).rows;
 }
 async function addEditor(actor, businessId, userId) {
-  assertEdit(actor, businessId);
+  assertManageEditors(actor, businessId);
   if (!(await db.query(`SELECT 1 FROM users WHERE id = $1 AND status <> 'inactive'`, [userId])).rowCount) throw httpError(404, 'Person not found');
   await db.query('INSERT INTO department_editors (business_id, user_id, added_by) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING', [businessId, userId, actor.id]);
+  forgetActor(userId);
   return { ok: true };
 }
 async function removeEditor(actor, businessId, userId) {
-  assertEdit(actor, businessId);
+  assertManageEditors(actor, businessId);
   const n = (await db.query('SELECT COUNT(*)::int AS n FROM department_editors WHERE business_id = $1', [businessId])).rows[0].n;
   if (n <= 1) throw httpError(400, 'Keep at least one department editor');
   await db.query('DELETE FROM department_editors WHERE business_id = $1 AND user_id = $2', [businessId, userId]);
+  forgetActor(userId);
   return { ok: true };
 }
 async function setLetter(actor, departmentId, letter) {
@@ -346,27 +357,52 @@ async function vendorsQuoted(actor, todoId) {
   return { current_vendor_id: current, current_vendor: t.workflow?.vendor || null, quotes: rows.map((q) => ({ id: q.id, todo_id: q.todo_id, vendor_id: q.vendor_id, vendor: q.profile_name || q.vendor_name, title: q.title, amount: q.amount_text, rupees: q.amount_rupees == null ? null : Number(q.amount_rupees), status: q.status, date: q.quote_date || q.quote_date_text || null })) };
 }
 
-/** "Set as current vendor": writes workflow.vendor_id and vendor. A quote with no vendor profile makes one first. */
+/** A quote of this task's category or one of its steps (the same tree as "vendors who quoted"), else null. */
+async function quoteInCategory(todoId, quoteId) {
+  return (await db.query(
+    `WITH RECURSIVE top AS (SELECT id, parent_id FROM todos WHERE id = $1 UNION ALL SELECT p.id, p.parent_id FROM todos p JOIN top ON top.parent_id = p.id),
+       root AS (SELECT id FROM top WHERE parent_id IS NULL LIMIT 1),
+       below AS (SELECT id FROM root UNION ALL SELECT c.id FROM todos c JOIN below ON c.parent_id = below.id)
+     SELECT q.id, q.vendor_id, q.vendor_name FROM task_quotes q WHERE q.id = $2 AND q.todo_id IN (SELECT id FROM below)`, [todoId, quoteId])).rows[0] || null;
+}
+
+/** The vendor profile behind a quote: its own, one of the company with the same name, or a new one. Never changes the task. */
+async function profileForQuote(actor, t, quoteId) {
+  const q = await quoteInCategory(t.id, quoteId);
+  if (!q) throw httpError(404, 'Quote not found'); // not on this task's category: the same answer as a missing quote
+  if (q.vendor_id) return q.vendor_id;
+  const found = (await db.query('SELECT id FROM vendors WHERE business_id = $1 AND LOWER(name) = LOWER($2) AND archived_at IS NULL ORDER BY id LIMIT 1', [t.business_id, q.vendor_name])).rows[0];
+  const vid = found ? found.id : (await db.query(`INSERT INTO vendors (business_id, name, kind, created_by) VALUES ($1, $2, 'vendor', $3) RETURNING id`, [t.business_id, q.vendor_name, actor.id])).rows[0].id;
+  await db.query('UPDATE task_quotes SET vendor_id = $2 WHERE id = $1 AND vendor_id IS NULL', [q.id, vid]);
+  return vid;
+}
+
+/** "Open the vendor": makes or links the profile of a quote and returns it. Does NOT set the task's current vendor. */
+async function vendorProfileOfQuote(actor, todoId, { quote_id }) {
+  const t = await deptTask(actor, todoId);
+  assertEdit(actor, t.business_id);
+  const vid = await profileForQuote(actor, t, quote_id);
+  const v = (await db.query('SELECT id, name FROM vendors WHERE id = $1 AND archived_at IS NULL', [vid])).rows[0];
+  if (!v) throw httpError(404, 'Vendor not found');
+  return { ok: true, vendor_id: v.id, vendor: v.name };
+}
+
+/**
+ * "Set as current vendor": writes workflow.vendor_id and vendor. The quote must belong to this task's category and a given
+ * vendor must be one the person may use and belong to this business (or to nobody), otherwise it is a plain not-found.
+ */
 async function setCurrentVendor(actor, todoId, { vendor_id, quote_id }) {
   const t = await deptTask(actor, todoId);
   assertEdit(actor, t.business_id);
-  let vid = vendor_id || null;
-  if (!vid && quote_id) {
-    const q = (await db.query('SELECT id, vendor_id, vendor_name FROM task_quotes WHERE id = $1', [quote_id])).rows[0];
-    if (!q) throw httpError(404, 'Quote not found');
-    vid = q.vendor_id;
-    if (!vid) {
-      const found = (await db.query('SELECT id FROM vendors WHERE business_id = $1 AND LOWER(name) = LOWER($2) AND archived_at IS NULL ORDER BY id LIMIT 1', [t.business_id, q.vendor_name])).rows[0];
-      vid = found ? found.id : (await db.query(`INSERT INTO vendors (business_id, name, kind, created_by) VALUES ($1, $2, 'vendor', $3) RETURNING id`, [t.business_id, q.vendor_name, actor.id])).rows[0].id;
-      await db.query('UPDATE task_quotes SET vendor_id = $2 WHERE id = $1 AND vendor_id IS NULL', [q.id, vid]);
-    }
-  }
-  const v = (await db.query('SELECT id, name FROM vendors WHERE id = $1 AND archived_at IS NULL', [vid])).rows[0];
-  if (!v) throw httpError(404, 'Vendor not found');
+  let vid = null;
+  if (quote_id) vid = await profileForQuote(actor, t, quote_id);
+  else if (vendor_id) vid = Number(vendor_id);
+  const v = vid ? (await db.query('SELECT id, name, business_id, created_by FROM vendors WHERE id = $1 AND archived_at IS NULL', [vid])).rows[0] : null;
+  if (!v || !mayUseVendor(actor, v) || (v.business_id && Number(v.business_id) !== Number(t.business_id))) throw httpError(404, 'Vendor not found');
   const wf = { ...(t.workflow || {}), vendor_id: v.id, vendor: v.name };
   await db.query('UPDATE todos SET workflow = $1, updated_at = NOW() WHERE id = $2', [JSON.stringify(wf), t.id]);
   emitToUsers(await audienceIds(t.id), 'todo:changed', { todoId: t.id, action: 'workflow' });
   return { ok: true, vendor_id: v.id, vendor: v.name };
 }
 
-module.exports = { codes, searchTasks, move, linksOf, setLink, statusLabels, saveLabel, reorderLabels, kanban, moveCard, listColumns, saveColumn, columnValues, setValue, editors, addEditor, removeEditor, setLetter, vendorsQuoted, setCurrentVendor, mayEdit };
+module.exports = { codes, searchTasks, move, linksOf, setLink, statusLabels, saveLabel, reorderLabels, kanban, moveCard, listColumns, saveColumn, columnValues, setValue, editors, addEditor, removeEditor, setLetter, vendorsQuoted, setCurrentVendor, vendorProfileOfQuote, mayEdit };

@@ -45,6 +45,8 @@ async function patchCheck(actor, programmeId, checkId, body) {
     `SELECT c.*, t.impact, a.todo_id AS gate_todo FROM programme_checks c LEFT JOIN programme_check_templates t ON t.id = c.template_id
        LEFT JOIN programme_activities a ON a.id = c.gate_activity_id WHERE c.id = $1 AND c.programme_id = $2`, [checkId, programmeId])).rows[0];
   if (!c) throw httpError(404, 'Check not found');
+  // Signing a check off, or saying it is not needed, is for leadership and department editors, not every member of the business.
+  if ((body.status || body.signoffs) && !info.leader) throw httpError(403, 'Only leadership and department editors can sign off a check');
   const set = []; const vals = [c.id];
   const add = (col, v) => { vals.push(v); set.push(`${col} = $${vals.length}`); };
   if (body.status) {
@@ -57,7 +59,7 @@ async function patchCheck(actor, programmeId, checkId, body) {
     add('status', body.status);
     add('done_at', body.status === 'done' ? new Date() : null); add('done_by', body.status === 'done' ? actor.id : null);
     add('na_reason', body.status === 'na' ? String(body.na_reason).trim() : null);
-    await prog.logEvent(programmeId, body.status === 'na' ? 'check_na' : 'check_done', c.id, { status: body.status, skipped_photo: body.skip_photo_reason || null }, actor.id);
+    await prog.logEvent(programmeId, body.status === 'na' ? 'check_na' : 'check_done', c.id, { status: body.status, skipped_photo: !!body.skip_photo_reason, skip_photo_reason: body.skip_photo_reason ? String(body.skip_photo_reason).slice(0, 500) : null }, actor.id);
   }
   if (body.signoffs) add('signoffs', JSON.stringify((body.signoffs || []).slice(0, 6).map((s) => ({ role: String(s.role || '').slice(0, 60), name: String(s.name || '').slice(0, 100), at: s.at || new Date().toISOString() }))));
   for (const k of ['evidence_note', 'notes', 'ref_no']) if (body[k] !== undefined) add(k, String(body[k] || '').slice(0, 2000) || null);
@@ -65,7 +67,6 @@ async function patchCheck(actor, programmeId, checkId, body) {
   if (!set.length) return { ok: true };
   await db.query(`UPDATE programme_checks SET ${set.join(', ')}, updated_at = NOW() WHERE id = $1`, vals);
   await prog.announce(programmeId, 'check', { checkId: c.id });
-  void info;
   return { ok: true };
 }
 

@@ -88,7 +88,7 @@ async function structure(actor) {
       ...b,
       mine: actor.memberships.has(b.id) || !!actor.editorOf?.has(b.id), // a department editor sees the business like a member
       can_label: mayLabel(actor, b.id) || !!actor.editorOf?.has(b.id),
-      can_manage: managesBusiness(actor, b.id) || !!actor.editorOf?.has(b.id),
+      can_manage: managesBusiness(actor, b.id),
       departments: departments.rows.filter((d) => d.business_id === b.id).map((d) => ({
         ...d,
         members: members.rows.filter((m) => m.department_id === d.id).map((m) => ({ id: m.user_id, name: m.name, is_manager: m.is_manager })),

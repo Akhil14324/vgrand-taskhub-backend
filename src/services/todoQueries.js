@@ -99,6 +99,8 @@ const TODO_SELECT = `
          (SELECT json_build_object('body', LEFT(lc.body, 300), 'author', lu.name, 'at', lc.created_at)
           FROM todo_comments lc LEFT JOIN users lu ON lu.id = lc.user_id
           WHERE lc.todo_id = t.id ORDER BY lc.created_at DESC, lc.id DESC LIMIT 1) AS latest_comment,
+         -- A step of the road to opening: the latest day it can finish without holding the opening up (the due date is its work date).
+         (SELECT pa.late_finish FROM programme_activities pa WHERE pa.todo_id = t.id ORDER BY pa.id LIMIT 1) AS can_slip_to,
          (SELECT json_agg(json_build_object('id', u.id, 'name', u.name, 'username', u.username,
                                             'profile_picture', u.profile_picture) ORDER BY m2.added_at)
           FROM todo_members m2 JOIN users u ON u.id = m2.user_id
@@ -158,7 +160,9 @@ const TODO_SELECT = `
 const VISIBLE = `(tm.user_id IS NOT NULL OR 0 = ANY($3::int[]) OR (t.business_id IS NOT NULL
     AND ($2::boolean OR t.business_id = ANY($3::int[]))
     AND (t.site_id IS NULL OR $2::boolean OR t.business_id = ANY($4::int[]) OR hierarchy_sees_task($1, t.site_id, t.project_id))
-    AND (t.review_state <> 'rejected' OR $2::boolean OR t.business_id = ANY($4::int[]))))`;
+    AND (t.review_state <> 'rejected' OR $2::boolean OR t.business_id = ANY($4::int[])))
+  -- A department editor (a negative business id in $3, see viewerParams): the department tasks of that business only.
+  OR (t.business_id IS NOT NULL AND (0 - t.business_id) = ANY($3::int[]) AND hierarchy_task_department(t.id) IS NOT NULL))`;
 
 /**
  * Department tasks stay off personal lists (Part G4 of the hospital brief): a task in a department of a business that has

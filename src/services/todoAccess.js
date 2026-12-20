@@ -38,11 +38,13 @@ function levelOf(row, prefix) {
 async function viewerParams(userId, actor = null, seeAll = false) {
   const a = actor || await loadActor(userId);
   if (!a) return [userId, false, [], []];
-  // A department editor sees the business's tasks like a member does (migration 115), without being one.
-  const memberOf = [...new Set([...a.memberships.keys(), ...(a.editorOf || [])])];
+  // A department editor (migration 115) sees the DEPARTMENT tasks of their business, not everything in it: their
+  // businesses go into the same list as negative ids, which VISIBLE reads as "department tasks only".
+  const memberOf = [...a.memberships.keys()];
+  const editsDepartments = [...(a.editorOf || [])].filter((id) => !a.memberships.has(id)).map((id) => -id);
   // A 0 in the business list is the "sees every to-do" switch (see VISIBLE in todoQueries.js).
   const sees = seeAll && typeof a.can === 'function' && a.can('view_all_todos') ? [0] : [];
-  return [a.id, isLeader(a), [...sees, ...memberOf], memberOf.filter((id) => managesBusiness(a, id) || a.editorOf?.has(id))];
+  return [a.id, isLeader(a), [...sees, ...memberOf, ...editsDepartments], memberOf.filter((id) => managesBusiness(a, id))];
 }
 
 /** Parameters that limit a query to what is literally on someone's own list (no business visibility). */
