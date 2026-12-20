@@ -55,6 +55,7 @@ router.get('/:id/activities/:aid', h(async (req) => {
     baseline, todo_id: full?.todo_id || null, note: full?.note || null, conditional: full?.condition_key || null };
 }));
 const dateOf = (v) => (/^\d{4}-\d{2}-\d{2}$/.test(String(v || '')) ? v : undefined);
+router.post('/:id/activities', h(async (req) => prog.addActivity(req.actor, pid(req), req.body || {})));
 router.post('/:id/activities/:aid/start', h(async (req) => prog.start(req.actor, pid(req), aid(req), { date: dateOf(req.body.date), overrideReason: req.body.override_reason })));
 router.post('/:id/activities/:aid/done', h(async (req) => prog.done(req.actor, pid(req), aid(req), { date: dateOf(req.body.date), overrideReason: req.body.override_reason, delay: req.body.delay, skipPhotoReason: req.body.skip_photo_reason })));
 router.post('/:id/activities/:aid/reopen', h(async (req) => prog.reopen(req.actor, pid(req), aid(req))));

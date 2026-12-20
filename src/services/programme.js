@@ -698,6 +698,72 @@ async function removeLink(actor, programmeId, { pred_id, succ_id, type = 'FS' })
   return { removed: r.rowCount };
 }
 
+const NEW_KINDS = ['work', 'decision', 'approval', 'order', 'delivery', 'gate'];
+
+/**
+ * Add a step the plan missed: the step in the network AND its task (under a work category of the department) together,
+ * with what it waits for and what waits for it, then the whole network is worked out again. Leadership and department
+ * editors only. A step with nothing after it cannot move the opening (the answer says so), so link it to what needs it.
+ * body: { name, department_id, category_todo_id, kind?, duration_days?, floor_code?, note?, waits_for?: [activityId], unblocks?: [activityId] }
+ */
+async function addActivity(actor, programmeId, body = {}) {
+  const info = await forActor(actor, programmeId);
+  if (!info.leader) throw httpError(403, 'Only leadership and department editors can add a step to the plan');
+  const programme = info.programme;
+  const name = String(body.name || '').trim().slice(0, 300);
+  if (!name) throw httpError(400, 'Give the step a name');
+  const dept = (await db.query('SELECT id FROM departments WHERE id = $1 AND business_id = $2 AND archived_at IS NULL', [parseInt(body.department_id, 10) || 0, programme.business_id])).rows[0];
+  if (!dept) throw httpError(400, 'Pick one of the departments of this business');
+  const cat = (await db.query(
+    `SELECT t.id, t.board_id FROM todos t JOIN task_classifications c ON c.todo_id = t.id
+      WHERE t.id = $1 AND c.department_id = $2 AND t.parent_id IS NULL AND t.business_id = $3`, [parseInt(body.category_todo_id, 10) || 0, dept.id, programme.business_id])).rows[0];
+  if (!cat) throw httpError(400, 'Pick a work category of that department');
+  const kind = body.kind || 'work';
+  if (!NEW_KINDS.includes(kind)) throw httpError(400, 'Kind must be work, decision, approval, order, delivery or gate');
+  const duration = Math.max(0, Math.min(2000, body.duration_days == null || body.duration_days === '' ? 1 : parseInt(body.duration_days, 10)));
+  if (!Number.isFinite(duration)) throw httpError(400, 'Duration must be a number of working days');
+  const floor = body.floor_code ? (await db.query('SELECT id FROM programme_floors WHERE programme_id = $1 AND code = $2', [programmeId, String(body.floor_code)])).rows[0] : null;
+  const ids = (v) => [...new Set((Array.isArray(v) ? v : []).map(Number).filter((n) => Number.isInteger(n) && n > 0))].slice(0, 30);
+  const preds = ids(body.waits_for); const succs = ids(body.unblocks);
+  const known = new Set((await db.query('SELECT id FROM programme_activities WHERE programme_id = $1 AND id = ANY($2::int[])', [programmeId, [...preds, ...succs]])).rows.map((r) => r.id));
+  if ([...preds, ...succs].some((x) => !known.has(x))) throw httpError(404, 'A step you picked is not in this plan');
+  const links = (await db.query('SELECT pred_id AS pred, succ_id AS succ FROM programme_links WHERE programme_id = $1', [programmeId])).rows;
+  for (const p of preds) for (const s of succs) if (p === s || wouldCycle(links, p, s)) throw httpError(409, 'Those links would make a loop', { code: 'cycle' });
+
+  const client = await db.pool.connect();
+  let activityId; let todoId;
+  try {
+    await client.query('BEGIN');
+    const n = (await client.query(`SELECT COALESCE(MAX(SUBSTRING(key FROM 5)::int), 0) + 1 AS n FROM programme_activities WHERE programme_id = $1 AND key ~ '^NEW\\.[0-9]+$'`, [programmeId])).rows[0].n;
+    todoId = (await client.query(
+      `INSERT INTO todos (created_by, title, notes, parent_id, business_id, board_id, labels, status, priority, is_done, review_state, item_type)
+       VALUES ($1, $2, $3, $4, $5, $6, ARRAY['Hospital'], 'todo', 3, FALSE, 'accepted', 'task') RETURNING id`,
+      [actor.id, name.slice(0, 500), String(body.note || '').slice(0, 2000), cat.id, programme.business_id, cat.board_id])).rows[0].id;
+    activityId = (await client.query(
+      `INSERT INTO programme_activities (programme_id, key, no, name, department_id, floor_id, kind, duration_days, status, todo_id, note, is_estimate, feeds_opening)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'open', $9, $10, TRUE, TRUE) RETURNING id`,
+      [programmeId, `NEW.${n}`, `N${String(n).padStart(4, '0')}`, name, dept.id, floor ? floor.id : null, kind, duration, todoId, String(body.note || '').slice(0, 2000) || null])).rows[0].id;
+    for (const p of preds) await client.query(`INSERT INTO programme_links (programme_id, pred_id, succ_id, type, lag_days) VALUES ($1, $2, $3, 'FS', 0) ON CONFLICT DO NOTHING`, [programmeId, p, activityId]);
+    for (const s of succs) await client.query(`INSERT INTO programme_links (programme_id, pred_id, succ_id, type, lag_days) VALUES ($1, $2, $3, 'FS', 0) ON CONFLICT DO NOTHING`, [programmeId, activityId, s]);
+    await client.query('COMMIT');
+  } catch (err) { await client.query('ROLLBACK').catch(() => {}); throw err; } finally { client.release(); }
+
+  taskCodes.clear(programme.business_id);
+  await logEvent(programmeId, 'activity_added', activityId, { name, kind, duration, waits_for: preds, unblocks: succs }, actor.id);
+  const out = await recalc(programmeId, { actorId: actor.id, reason: `added ${name}` });
+  const a = (await db.query('SELECT * FROM programme_activities WHERE id = $1', [activityId])).rows[0];
+  // Its due date is its work date (the early finish), like the other steps; the latest allowed date stays on the activity (can_slip_to).
+  if (a.early_finish) await db.query('UPDATE todos SET due_date = $2 WHERE id = $1', [todoId, a.early_finish]);
+  await announce(programmeId, 'activity_added', { activityId });
+  const codes = await codesOf(programme.business_id);
+  return {
+    id: activityId, key: a.key, todo_id: todoId, code: codes.get(todoId) || null, early_start: day(a.early_start), early_finish: day(a.early_finish),
+    late_finish: day(a.late_finish), total_float: a.total_float, is_critical: a.is_critical,
+    opening: out.opening, moves_the_opening: succs.length > 0,
+    note: succs.length ? null : 'Nothing waits for this step yet, so it cannot move the opening. Link what needs it to finish first.',
+  };
+}
+
 const SETTINGS = {
   opening_date: (v) => v, data_date: (v) => v, site_start_date: (v) => v || null, site_start_confirmed: Boolean,
   gate_mode: (v) => { if (!['warn', 'block'].includes(v)) throw httpError(400, 'Gate mode is warn or block'); return v; },
@@ -838,7 +904,7 @@ async function dismissProposals(actor, programmeId, ids) {
 
 module.exports = {
   current, forActor, programmeRow, graph, engineInput, recalc, scheduleRecalc, ensureFresh, road, listActivities, whyBlocked, unblocks,
-  gateForTodo, delayCost, whatIf, targetOpening, slipPastTarget, start, done, reopen, onTodoDone, onTodoReopened, patchActivity, addLink, removeLink, updateSettings, takeBaseline,
+  addActivity, gateForTodo, delayCost, whatIf, targetOpening, slipPastTarget, start, done, reopen, onTodoDone, onTodoReopened, patchActivity, addLink, removeLink, updateSettings, takeBaseline,
   resolveTarget, proposals, applyProposals, dismissProposals, announce, logEvent, editorIds, readyIds, slim, blockingPreds, codeList,
   baselineMap, day, httpError, afterDone,
 };

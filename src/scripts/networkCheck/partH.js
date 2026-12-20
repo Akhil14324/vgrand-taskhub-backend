@@ -88,6 +88,28 @@ const ok = (c, m) => { console.log((c ? 'PASS ' : 'FAIL ') + m); if (!c) process
   r = await api('ashok', 'PATCH', `/programmes/${P}/checks/${chk.id}`, { status: 'na', na_reason: 'test' }); ok(r.status === 403, 'a member cannot sign off a check (' + r.status + ')');
   r = await api('vamsi_krishna', 'PATCH', `/programmes/${P}/checks/${chk.id}`, { status: 'na', na_reason: 'test' }); ok(r.status === 200, 'an editor can (' + r.status + ')');
 
+  // 9. Add a step the plan missed: the step and its task together, linked, and the plan worked out again.
+  const cat = (await db.query(`select t.id, c.department_id from todos t join task_classifications c on c.todo_id=t.id where t.business_id=$1 and t.parent_id is null and c.department_id is not null order by t.id limit 1`, [biz])).rows[0];
+  const pre = (await db.query(`select id, key from programme_activities where programme_id=$1 and key='C.L1.RBR'`, [P])).rows[0];
+  const post = (await db.query(`select id from programme_activities where programme_id=$1 and key='C.L1.POUR'`, [P])).rows[0];
+  const before = (await api('kaushal', 'GET', `/programmes/${P}/road`)).body;
+  r = await api('ashok', 'POST', `/programmes/${P}/activities`, { name: 'x', department_id: cat.department_id, category_todo_id: cat.id }); ok(r.status === 403, 'a member cannot add a step (' + r.status + ')');
+  r = await api('kaushal', 'POST', `/programmes/${P}/activities`, { name: '', department_id: cat.department_id, category_todo_id: cat.id }); ok(r.status === 400, 'a step needs a name (' + r.status + ')');
+  r = await api('kaushal', 'POST', `/programmes/${P}/activities`, { name: 'Extra shuttering inspection', department_id: cat.department_id, category_todo_id: cat.id, duration_days: 6, waits_for: [pre.id], unblocks: [post.id] });
+  console.log('added ->', JSON.stringify(r.body));
+  ok(r.status === 200 && r.body.todo_id && r.body.key.startsWith('NEW.') && r.body.code, 'step and task made together, with a code (' + r.body.code + ')');
+  const added = r.body;
+  const link = (await db.query('select count(*)::int n from programme_links where programme_id=$1 and ((pred_id=$2 and succ_id=$3) or (pred_id=$3 and succ_id=$4))', [P, pre.id, added.id, post.id])).rows[0].n;
+  ok(link === 2, 'it waits for the one before and holds up the one after');
+  const act = (await db.query('select early_start, early_finish from programme_activities where id=$1', [added.id])).rows[0];
+  ok(!!act.early_finish, 'its dates are worked out at once');
+  const due = (await db.query('select due_date::text d from todos where id=$1', [added.todo_id])).rows[0].d; ok(due === added.early_finish, 'its due date is its work date (' + due + ')');
+  r = await api('kaushal', 'POST', `/programmes/${P}/activities`, { name: 'Loop', department_id: cat.department_id, category_todo_id: cat.id, waits_for: [post.id], unblocks: [pre.id] }); ok(r.status === 409, 'a step that would make a loop is refused (' + r.status + ')');
+  r = await api('kaushal', 'POST', `/programmes/${P}/activities`, { name: 'Alone', department_id: cat.department_id, category_todo_id: cat.id, duration_days: 3 });
+  ok(r.status === 200 && r.body.moves_the_opening === false && /cannot move the opening/.test(r.body.note), 'a step with nothing after it says it cannot move the opening');
+  const after = (await api('kaushal', 'GET', `/programmes/${P}/road`)).body;
+  console.log('opening before', before.early_opening, 'after', after.early_opening);
+
   // 8. The glossary.
   r = await api('ashok', 'GET', '/glossary'); ok(r.status === 200 && r.body.terms.length === 119 && r.body.can_edit === false, 'everyone reads the 119 terms (' + (r.body.terms || []).length + ')');
   r = await api('ashok', 'POST', '/glossary', { abbr: 'XYZ', full_form: 'Test' }); ok(r.status === 403, 'a member cannot add a term (' + r.status + ')');
