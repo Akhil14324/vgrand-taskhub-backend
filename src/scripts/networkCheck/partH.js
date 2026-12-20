@@ -110,6 +110,31 @@ const ok = (c, m) => { console.log((c ? 'PASS ' : 'FAIL ') + m); if (!c) process
   const after = (await api('kaushal', 'GET', `/programmes/${P}/road`)).body;
   console.log('opening before', before.early_opening, 'after', after.early_opening);
 
+  // 10. Fix a wrong step: rename, change kind and floor, move to another category, then take it out (the chain stays whole).
+  r = await api('ashok', 'PATCH', `/programmes/${P}/activities/${added.id}`, { name: 'Hacked' }); ok(r.status === 403, 'a member cannot rename a step (' + r.status + ')');
+  r = await api('kaushal', 'PATCH', `/programmes/${P}/activities/${added.id}`, { name: 'Shuttering inspection (second)', kind: 'gate', floor_code: 'F1' });
+  ok(r.status === 200, 'rename, kind and floor change (' + r.status + ')');
+  const row = (await db.query('select a.name, a.kind, f.code floor, t.title from programme_activities a left join programme_floors f on f.id=a.floor_id join todos t on t.id=a.todo_id where a.id=$1', [added.id])).rows[0];
+  ok(row.name === 'Shuttering inspection (second)' && row.title === row.name && row.kind === 'gate' && row.floor === 'F1', 'the step and its task now agree: ' + JSON.stringify(row));
+  r = await api('kaushal', 'PATCH', `/programmes/${P}/activities/${added.id}`, { kind: 'milestone' }); ok(r.status === 400, 'a step cannot become a milestone (' + r.status + ')');
+  const other = (await db.query(`select t.id from todos t join task_classifications c on c.todo_id=t.id where t.business_id=$1 and t.parent_id is null and c.department_id=$2 and t.id <> $3 order by t.id limit 1`, [biz, cat.department_id, cat.id])).rows[0];
+  if (other) {
+    r = await api('kaushal', 'PATCH', `/programmes/${P}/activities/${added.id}`, { department_id: cat.department_id, category_todo_id: other.id });
+    ok(r.status === 200 && (await db.query('select parent_id from todos where id=$1', [added.todo_id])).rows[0].parent_id === other.id, 'moved to another category of the department, its task with it');
+  }
+  r = await api('kaushal', 'PATCH', `/programmes/${P}/activities/${added.id}`, { department_id: cat.department_id, category_todo_id: 99999999 }); ok(r.status === 400, 'a category that is not the department\'s is refused (' + r.status + ')');
+  r = await api('ashok', 'DELETE', `/programmes/${P}/activities/${added.id}`); ok(r.status === 403, 'a member cannot remove a step (' + r.status + ')');
+  const msId = (await db.query(`select id from programme_activities where programme_id=$1 and kind='milestone' limit 1`, [P])).rows[0].id;
+  r = await api('kaushal', 'DELETE', `/programmes/${P}/activities/${msId}`); ok(r.status === 400, 'a milestone cannot be removed (' + r.status + ')');
+  const doneAct = (await db.query(`select id from programme_activities where programme_id=$1 and status='done' and kind <> 'milestone' limit 1`, [P])).rows[0];
+  if (doneAct) { r = await api('kaushal', 'DELETE', `/programmes/${P}/activities/${doneAct.id}`); ok(r.status === 409, 'a finished step cannot be removed (' + r.status + ')'); }
+  r = await api('kaushal', 'DELETE', `/programmes/${P}/activities/${added.id}`);
+  console.log('removed ->', JSON.stringify(r.body));
+  ok(r.status === 200 && r.body.reconnected >= 1, 'the step is removed and what was before it is linked to what was after it (' + r.body.reconnected + ' link)');
+  const gone = (await db.query('select (select count(*)::int from programme_activities where id=$1) a, (select count(*)::int from todos where id=$2) t, (select count(*)::int from deleted_rows where table_name=\'todos\' and (data->>\'id\')::int=$2) b', [added.id, added.todo_id])).rows[0];
+  ok(gone.a === 0 && gone.t === 0 && gone.b >= 1, 'its task is in the recycle bin');
+  const direct = (await db.query('select count(*)::int n from programme_links where pred_id=$1 and succ_id=$2', [pre.id, post.id])).rows[0].n; ok(direct === 1, 'the chain stays whole: before -> after');
+
   // 8. The glossary.
   r = await api('ashok', 'GET', '/glossary'); ok(r.status === 200 && r.body.terms.length === 119 && r.body.can_edit === false, 'everyone reads the 119 terms (' + (r.body.terms || []).length + ')');
   r = await api('ashok', 'POST', '/glossary', { abbr: 'XYZ', full_form: 'Test' }); ok(r.status === 403, 'a member cannot add a term (' + r.status + ')');

@@ -50,3 +50,7 @@ Early opening 2027-09-23, 14 working days of float, 65 critical steps. Blood sto
 ## Adding a missed step (2026-12-20)
 
 `POST /api/programmes/:id/activities { name, department_id, category_todo_id, kind?, duration_days?, floor_code?, note?, waits_for?: [activityId], unblocks?: [activityId] }` (leadership and department editors). In one transaction it makes the step (key `NEW.n`) and its task under the work category, links it finish-to-start both ways, refuses loops (409 `cycle`), then works the whole plan out again and sets the task's due date to the early finish. A step with nothing after it cannot move the opening; the answer says so (`moves_the_opening`). The code (for example C11.18) follows the other steps of the category. Checked by `network:check partH`.
+
+## Fixing and removing a step (2026-12-20)
+
+`PATCH /api/programmes/:id/activities/:aid` also takes `name`, `kind` (not to or from a milestone), `floor_code` (empty clears it), and `department_id` with `category_todo_id` (the task moves under that category and goes to the end of it). The task's title follows the name. `DELETE /api/programmes/:id/activities/:aid?reconnect=false|true` (default true) takes the step out: its task goes to the recycle bin, every step before it is linked finish-to-start to every step after it, and the plan is worked out again. Refused for milestones and the opening (400) and for finished steps (409 `already_done`). Leadership and department editors only. Checked by `network:check partH`.

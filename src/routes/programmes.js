@@ -59,6 +59,7 @@ router.post('/:id/activities', h(async (req) => prog.addActivity(req.actor, pid(
 router.post('/:id/activities/:aid/start', h(async (req) => prog.start(req.actor, pid(req), aid(req), { date: dateOf(req.body.date), overrideReason: req.body.override_reason })));
 router.post('/:id/activities/:aid/done', h(async (req) => prog.done(req.actor, pid(req), aid(req), { date: dateOf(req.body.date), overrideReason: req.body.override_reason, delay: req.body.delay, skipPhotoReason: req.body.skip_photo_reason })));
 router.post('/:id/activities/:aid/reopen', h(async (req) => prog.reopen(req.actor, pid(req), aid(req))));
+router.delete('/:id/activities/:aid', h(async (req) => prog.removeActivity(req.actor, pid(req), aid(req), { reconnect: req.query.reconnect !== 'false' })));
 router.patch('/:id/activities/:aid', h(async (req) => prog.patchActivity(req.actor, pid(req), aid(req), req.body || {})));
 router.post('/:id/links', h(async (req) => prog.addLink(req.actor, pid(req), req.body || {})));
 router.delete('/:id/links', h(async (req) => prog.removeLink(req.actor, pid(req), req.body || {})));
