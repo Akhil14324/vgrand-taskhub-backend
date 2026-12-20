@@ -21,7 +21,17 @@ async function listChecks(actor, programmeId, { floor, status } = {}) {
        LEFT JOIN programme_floors f ON f.id = c.floor_id LEFT JOIN programme_activities a ON a.id = c.gate_activity_id
       WHERE c.programme_id = $1 AND ($2::text IS NULL OR f.code = $2) AND ($3::text IS NULL OR c.status = $3)
       ORDER BY c.due_on NULLS LAST, c.id`, [programmeId, floor || null, status || null])).rows;
+  // The site photos on the task of the step a check gates: pour checklists show them beside the sign-offs.
+  const gateTodos = [...new Set(rows.map((c) => c.gate_todo).filter(Boolean))];
+  const photos = new Map();
+  if (gateTodos.length) {
+    for (const a of (await db.query(`SELECT id, todo_id, url, filename, mime FROM todo_attachments WHERE todo_id = ANY($1::int[]) AND draft = FALSE AND comment_id IS NULL AND (mime LIKE 'image/%') ORDER BY id`, [gateTodos])).rows) {
+      if (!photos.has(a.todo_id)) photos.set(a.todo_id, []);
+      photos.get(a.todo_id).push({ id: a.id, url: a.url, filename: a.filename });
+    }
+  }
   return rows.map((c) => ({
+    photos: photos.get(c.gate_todo) || [], gate_todo: c.gate_todo || null,
     id: c.id, key: c.key, title: c.title, status: c.status, impact: c.impact, if_missed: c.if_missed, before: c.before_text, authority: c.authority,
     floor: c.floor_code, due_on: day(c.due_on), start_by: day(c.start_by), done_at: c.done_at, na_reason: c.na_reason, evidence_note: c.evidence_note,
     signoffs: c.signoffs || [], ref_no: c.ref_no, applied_on: day(c.applied_on), expected_on: day(c.expected_on), received_on: day(c.received_on), notes: c.notes,

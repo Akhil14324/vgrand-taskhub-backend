@@ -75,6 +75,13 @@ async function visit(userIds, fromId, kind, extra = {}) {
 async function notify(userIds, { type, title, body, data = {} }, { store = true, push = true, exclude = [] } = {}) {
   const ids = uniqueIds(userIds, exclude);
   if (ids.length === 0) return;
+  // A department task shows its code (C12.07) in front of the text, so people can tell which step it is.
+  if (data && data.todoId && !data.code) {
+    try {
+      const code = await require('../services/taskCodes').codeFor(data.todoId);
+      if (code) { data = { ...data, code }; if (body && !String(body).includes(code)) body = `${code}  ${body}`; }
+    } catch { /* a notification never waits on a code */ }
+  }
   const actor = currentActorId();
   if (actor) visit(ids, actor, type, { todoId: data.todoId || null, text: String(body || '').slice(0, 90) }).catch(() => {});
   try {
