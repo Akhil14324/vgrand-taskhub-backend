@@ -2,7 +2,10 @@ const express = require('express');
 const db = require('../db');
 const { authenticate } = require('../middleware/auth');
 const { loadActor } = require('../utils/org');
-const { isAdminActor } = require('../services/knowledge/access');
+const { isAdminActor, canSee } = require('../services/knowledge/access');
+const { driveFromEnv } = require('../utils/googleDrive');
+const drive = require('../utils/googleDrive');
+const { stripPrefix } = require('../services/knowledge/search');
 const { knowledgeConfig } = require('../services/knowledge/config');
 const { runSync, requeue, syncState } = require('../services/knowledge/sync');
 const { hasVector } = require('../services/knowledge/vector');
@@ -12,17 +15,54 @@ const { hasVector } = require('../services/knowledge/vector');
 const router = express.Router();
 
 router.use(authenticate, async (req, res, next) => {
+  try { req.actor = await loadActor(req.user.id); next(); } catch (err) { next(err); }
+});
+const adminOnly = (req, res, next) => (isAdminActor(req.actor) ? next() : res.status(403).json({ error: 'Only administrators can manage the document library' }));
+
+// ---- viewing a file inside TaskHub (any person who may see the file; read-only, nothing is stored) ----------------
+const GOOGLE_NATIVE = new Set([drive.GOOGLE_DOC, drive.GOOGLE_SHEET, drive.GOOGLE_SLIDES]);
+async function visibleFile(req, res) {
+  const f = (await db.query("SELECT * FROM knowledge_files WHERE file_id = $1 AND status <> 'deleted'", [String(req.params.id)])).rows[0];
+  if (!f || !canSee(req.actor, f.business_id)) { res.status(404).json({ error: 'File not found' }); return null; }
+  return f;
+}
+
+// GET /api/knowledge/files/:id/content: the file itself for PDFs and pictures, a PDF export for Google Docs / Sheets /
+// Slides. Word and Excel files answer 415: the app then shows their text (/text).
+router.get('/files/:id/content', async (req, res, next) => {
   try {
-    const actor = await loadActor(req.user.id);
-    if (!isAdminActor(actor)) return res.status(403).json({ error: 'Only administrators can manage the document library' });
-    req.actor = actor;
-    next();
+    const f = await visibleFile(req, res);
+    if (!f) return;
+    const client = driveFromEnv();
+    if (!client) return res.status(503).json({ error: 'Google Drive is not connected' });
+    const max = knowledgeConfig().maxFileMb * 1048576;
+    const mime = f.mime_type || '';
+    let buf; let type;
+    if (GOOGLE_NATIVE.has(mime)) { buf = await client.exportFile(f.file_id, 'application/pdf', { maxBytes: max }); type = 'application/pdf'; }
+    else if (mime === 'application/pdf' || mime.startsWith('image/')) { buf = await client.download(f.file_id, { maxBytes: max }); type = mime; }
+    else return res.status(415).json({ error: 'This type opens as text', as: 'text' });
+    res.set({ 'Content-Type': type, 'Content-Disposition': `inline; filename*=UTF-8''${encodeURIComponent(f.name)}`, 'Cache-Control': 'private, max-age=300', 'X-Content-Type-Options': 'nosniff' });
+    res.send(buf);
+  } catch (err) {
+    if (err.code === 'too_big') return res.status(413).json({ error: err.message });
+    if (err.code === 'not_found' || err.code === 'forbidden') return res.status(404).json({ error: 'Drive no longer has this file' });
+    next(err);
+  }
+});
+
+// GET /api/knowledge/files/:id/text: the stored text of the file (Word, Excel and anything not shown as a picture).
+router.get('/files/:id/text', async (req, res, next) => {
+  try {
+    const f = await visibleFile(req, res);
+    if (!f) return;
+    const rows = (await db.query('SELECT text FROM knowledge_chunks WHERE file_id = $1 ORDER BY chunk_no', [f.file_id])).rows;
+    res.json({ name: f.name, path: f.path, link: f.web_link, text: rows.map((r) => stripPrefix(r.text)).join('\n\n') });
   } catch (err) { next(err); }
 });
 
 const num = (v) => Number(v || 0);
 
-router.get('/status', async (req, res, next) => {
+router.get('/status', adminOnly, async (req, res, next) => {
   try {
     const cfg = knowledgeConfig();
     const [sources, byStatus, failed, chunks, sizes, month, runs] = await Promise.all([
@@ -59,13 +99,13 @@ function startSync(trigger) {
   return true;
 }
 
-router.post('/sync', (req, res) => {
+router.post('/sync', adminOnly, (req, res) => {
   const cfg = knowledgeConfig();
   if (!cfg.enabled) return res.status(409).json({ error: cfg.disabledByEnv ? 'KNOWLEDGE_ENABLED is false' : `${cfg.missing.join(', ')} is not set on the server` });
   res.status(202).json({ started: startSync('admin'), running: true });
 });
 
-router.post('/reindex', async (req, res, next) => {
+router.post('/reindex', adminOnly, async (req, res, next) => {
   try {
     const cfg = knowledgeConfig();
     if (!cfg.enabled) return res.status(409).json({ error: `${cfg.missing.join(', ') || 'KNOWLEDGE_ENABLED'} is not set on the server` });

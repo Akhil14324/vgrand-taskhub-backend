@@ -347,6 +347,16 @@ const ok = (msg) => console.log(`  ok  ${msg}`);
   assert.equal((await adminGet(12, '/status')).status, 403);
   const st = await (await adminGet(5, '/status')).json();
   assert.equal(st.files.indexed >= 8, true); assert.ok(st.table_sizes.length >= 4); assert.ok(st.this_month.cost_usd >= 0);
+  const getAs = (id, path) => fetch(`http://127.0.0.1:${aPort}/api/knowledge${path}`, { headers: { authorization: `Bearer ${tok(id)}` } });
+  let v = await getAs(10, '/files/f1/content');
+  assert.equal(v.status, 200); assert.equal(v.headers.get('content-type'), 'application/pdf'); assert.ok((await v.text()).startsWith('%PDF'));
+  assert.equal((await getAs(12, '/files/f1/content')).status, 404, 'a person outside the business cannot open it');
+  assert.equal((await getAs(10, '/files/f4/content')).status, 415, 'Excel opens as text');
+  v = await (await getAs(10, '/files/f4/text')).json();
+  assert.ok(v.text.includes('| Bharath | 757088 | 40 | 18927 |'));
+  assert.equal((await getAs(12, '/files/f4/text')).status, 404);
+  assert.equal((await getAs(10, '/status')).status, 403, 'status stays administrators only');
+  ok('files open inside the app: PDF bytes for a member, 404 for an outsider, text for Excel');
   ok('assistant answers with Drive links as sources; an outsider gets nothing; the status endpoint is for administrators only');
 
   // 8. cost
@@ -358,5 +368,12 @@ const ok = (msg) => console.log(`  ok  ${msg}`);
   const sizes = await q("SELECT relname, pg_size_pretty(pg_total_relation_size(c.oid)) size FROM pg_class c WHERE relname IN ('knowledge_files','knowledge_chunks') AND relkind = 'r'");
   console.log('  table sizes:', sizes.map((x) => `${x.relname} ${x.size}`).join(', '));
   console.log('\nAll checks passed.');
+  // For a look in the app: KNOWLEDGE_FIXTURE_KEEP=/path/to/file keeps the stand-in servers running and writes the
+  // settings a local backend needs (GOOGLE_DRIVE_*, OPENAI_*) to that file.
+  if (process.env.KNOWLEDGE_FIXTURE_KEEP) {
+    require('fs').writeFileSync(process.env.KNOWLEDGE_FIXTURE_KEEP, JSON.stringify({ GOOGLE_DRIVE_SA_JSON: process.env.GOOGLE_DRIVE_SA_JSON, GOOGLE_DRIVE_API_BASE: process.env.GOOGLE_DRIVE_API_BASE, GOOGLE_DRIVE_TOKEN_URL: process.env.GOOGLE_DRIVE_TOKEN_URL, OPENAI_BASE_URL: process.env.OPENAI_BASE_URL }));
+    console.log('Stand-in servers kept running.');
+    return;
+  }
   process.exit(0);
 })().catch((err) => { console.error('\nFAILED:', err.stack || err); process.exit(1); });
