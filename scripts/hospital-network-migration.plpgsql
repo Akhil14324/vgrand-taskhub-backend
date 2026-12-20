@@ -1,0 +1,307 @@
+  biz INT; owner_user INT; board INT; prog INT; x JSONB; y JSONB; r RECORD;
+  dept_id INT; depts JSONB := '{}'::jsonb; floors JSONB := '{}'::jsonb; blocks JSONB := '{}'::jsonb; acts JSONB := '{}'::jsonb;
+  cats JSONB := '{}'::jsonb; tkeys JSONB := '{}'::jsonb; templates JSONB := '{}'::jsonb;
+  cat_id INT; new_id INT; act_id INT; todo INT; who INT; uname TEXT; letter TEXT; cur_letter TEXT; found_id INT;
+  n_acts INT := 0; n_links INT := 0; n_new INT := 0; n_p1 INT := 0; n_p2 INT := 0; n_p3 INT := 0; n_keys INT := 0; n_cats_new INT := 0;
+  n_blocks INT := 0; n_block_links INT := 0; n_checks INT := 0; n_templates INT := 0; n_ll INT := 0; n_issues INT := 0;
+  n_conf INT := 0; n_prop INT := 0; n_cleared INT := 0; n_notes INT := 0; n_cond INT := 0; n_editors INT := 0; n_pos INT := 0;
+  n_with_todo INT := 0; n_cat_cleared INT := 0;
+  waits TEXT; prio INT; due DATE; note_text TEXT; done_now BOOLEAN; inserted BOOLEAN;
+  marker TEXT := '--- From earlier planning (Claude, 18-20 Dec 2026; to check) ---';
+  baseline_id INT; tpl_id INT; gate_id INT; vname TEXT; vid INT; plain TEXT; tid INT;
+BEGIN
+  SELECT id INTO biz FROM businesses WHERE name ILIKE '%health%care%' AND archived_at IS NULL ORDER BY id LIMIT 1;
+  IF biz IS NULL THEN
+    RAISE NOTICE 'No hospital business found: the road to opening is not loaded';
+    RETURN;
+  END IF;
+  SELECT id INTO owner_user FROM users WHERE status = 'active' AND (LOWER(username) = 'owner' OR role = 'super_admin')
+    ORDER BY (LOWER(username) = 'owner') DESC NULLS LAST, id LIMIT 1;
+  IF owner_user IS NULL THEN SELECT id INTO owner_user FROM users WHERE status = 'active' ORDER BY id LIMIT 1; END IF;
+  SELECT id INTO board FROM boards WHERE business_id = biz AND is_default ORDER BY id LIMIT 1;
+
+  -- Departments by name and their code letters. Letters are cleared on the one that holds one before they are set.
+  FOR r IN SELECT key, value FROM jsonb_each_text(data->'nomenclature'->'letters') LOOP
+    SELECT id, code_letter INTO dept_id, cur_letter FROM departments
+      WHERE business_id = biz AND LOWER(name) = LOWER(r.key) AND archived_at IS NULL ORDER BY id LIMIT 1;
+    IF dept_id IS NULL THEN
+      INSERT INTO departments (business_id, name, sort_order, created_by)
+      VALUES (biz, r.key, (SELECT COALESCE(MAX(sort_order), 0) + 1 FROM departments WHERE business_id = biz), owner_user)
+      RETURNING id INTO dept_id;
+      cur_letter := NULL;
+    END IF;
+    depts := depts || jsonb_build_object(r.key, dept_id);
+    IF cur_letter IS DISTINCT FROM r.value THEN
+      UPDATE departments SET code_letter = NULL WHERE business_id = biz AND UPPER(code_letter) = r.value AND id <> dept_id;
+      UPDATE departments SET code_letter = r.value WHERE id = dept_id;
+    END IF;
+    -- A department made here gets the standard status columns too.
+    INSERT INTO department_status_labels (department_id, label, color, maps_to, sort_order)
+    SELECT dept_id, s.label, s.color, s.maps_to, s.ord
+    FROM (VALUES (1, 'Not started', 'grey', 'todo'), (2, 'Working on it', 'amber', 'in_progress'),
+      (3, 'Waiting on vendor', 'red', 'blocked'), (4, 'For approval', 'purple', 'in_review'),
+      (5, 'On hold', 'slate', 'on_hold'), (6, 'Done', 'green', 'done')) AS s(ord, label, color, maps_to)
+    WHERE NOT EXISTS (SELECT 1 FROM department_status_labels z WHERE z.department_id = dept_id);
+  END LOOP;
+
+  -- Programme, stages, floors, blocks, conditions
+  INSERT INTO programmes (business_id, name, opening_date, data_date, site_start_date, site_start_confirmed, gate_mode,
+                          cost_per_day, cost_per_day_note, source, created_by)
+  VALUES (biz, data->'programme'->>'name', (data->'programme'->>'opening_date')::date, (data->>'data_date')::date,
+          (data->'programme'->>'site_start_date')::date, COALESCE((data->'programme'->>'site_start_confirmed')::boolean, FALSE),
+          COALESCE(data->'programme'->>'gate_mode', 'warn'), (data->'programme'->>'cost_per_day')::numeric,
+          data->'programme'->>'cost_per_day_note', data->'programme'->>'source', owner_user)
+  ON CONFLICT (business_id, name) DO NOTHING;
+  SELECT id INTO prog FROM programmes WHERE business_id = biz AND name = data->'programme'->>'name';
+
+  FOR x IN SELECT * FROM jsonb_array_elements(data->'stages') LOOP
+    INSERT INTO programme_stages (programme_id, code, name, sort, note)
+    VALUES (prog, x->>'code', x->>'name', (regexp_replace(x->>'code', '\D', '', 'g'))::int, x->>'note')
+    ON CONFLICT (programme_id, code) DO NOTHING;
+  END LOOP;
+  FOR x IN SELECT * FROM jsonb_array_elements(data->'floors') LOOP
+    INSERT INTO programme_floors (programme_id, code, name, sort) VALUES (prog, x->>'code', x->>'name', (x->>'sort')::int)
+    ON CONFLICT (programme_id, code) DO NOTHING;
+  END LOOP;
+  FOR r IN SELECT id, code FROM programme_floors WHERE programme_id = prog LOOP floors := floors || jsonb_build_object(r.code, r.id); END LOOP;
+
+  FOR x IN SELECT * FROM jsonb_array_elements(data->'blocks') LOOP
+    INSERT INTO programme_blocks (programme_id, key, department_id, name, sort)
+    VALUES (prog, x->>'id', (depts->>(x->>'department'))::int, x->>'name', (regexp_replace(x->>'id', '\D', '', 'g'))::int)
+    ON CONFLICT (programme_id, key) DO NOTHING;
+    IF FOUND THEN n_blocks := n_blocks + 1; END IF;
+  END LOOP;
+  FOR r IN SELECT id, key FROM programme_blocks WHERE programme_id = prog LOOP blocks := blocks || jsonb_build_object(r.key, r.id); END LOOP;
+  FOR x IN SELECT * FROM jsonb_array_elements(data->'block_links') LOOP
+    CONTINUE WHEN blocks->>(x->>'from_block') IS NULL OR blocks->>(x->>'to_block') IS NULL;
+    INSERT INTO programme_block_links (programme_id, from_block_id, to_block_id, link_count, example_from, example_to)
+    VALUES (prog, (blocks->>(x->>'from_block'))::int, (blocks->>(x->>'to_block'))::int, (x->>'links')::int, x->>'example_from', x->>'example_to')
+    ON CONFLICT (from_block_id, to_block_id) DO NOTHING;
+    IF FOUND THEN n_block_links := n_block_links + 1; END IF;
+  END LOOP;
+  FOR x IN SELECT * FROM jsonb_array_elements(data->'conditions') LOOP
+    INSERT INTO programme_conditions (programme_id, key, name, is_on, note, feeds_key, activity_keys)
+    VALUES (prog, x->>'key', x->>'name', COALESCE((x->>'default')::boolean, FALSE), x->>'note', x->>'feeds',
+            ARRAY(SELECT jsonb_array_elements_text(x->'activities')))
+    ON CONFLICT (programme_id, key) DO NOTHING;
+    IF FOUND THEN n_cond := n_cond + 1; END IF;
+  END LOOP;
+
+  -- Work categories: the top-level task of each department. The 5 that do not exist yet are made here.
+  FOR x IN SELECT * FROM jsonb_array_elements(data->'categories') LOOP
+    dept_id := (depts->>(x->>'department'))::int;
+    SELECT o.id INTO cat_id FROM todos o JOIN task_classifications c ON c.todo_id = o.id
+     WHERE c.department_id = dept_id AND o.parent_id IS NULL AND o.business_id = biz AND LOWER(o.title) = LOWER(x->>'name')
+     ORDER BY o.id LIMIT 1;
+    IF cat_id IS NULL AND NOT COALESCE((x->>'existing_in_taskhub')::boolean, TRUE) THEN
+      INSERT INTO todos (created_by, title, notes, business_id, board_id, labels, status, priority, is_done, review_state, item_type)
+      VALUES (owner_user, x->>'name', '', biz, board, ARRAY['Hospital'], 'todo', 3, FALSE, 'accepted', 'task')
+      RETURNING id INTO cat_id;
+      INSERT INTO task_classifications (todo_id, department_id, confirmed_by, confirmed_at) VALUES (cat_id, dept_id, owner_user, NOW())
+      ON CONFLICT (todo_id) DO NOTHING;
+      n_cats_new := n_cats_new + 1;
+    ELSIF cat_id IS NULL THEN
+      RAISE NOTICE 'Category % (%) not found in TaskHub: its steps are loaded without a task', x->>'code', x->>'name';
+    END IF;
+    IF cat_id IS NOT NULL THEN
+      cats := cats || jsonb_build_object(x->>'code', cat_id);
+      INSERT INTO department_positions (todo_id, position) VALUES (cat_id, (x->>'number')::int) ON CONFLICT (todo_id) DO NOTHING;
+    END IF;
+  END LOOP;
+
+  -- The phase 1 tasks (409): category by department and title, task by title under it. Not found = NOTICE.
+  FOR x IN SELECT * FROM jsonb_array_elements(data->'mapping') LOOP
+    dept_id := (depts->>(x->>'department'))::int;
+    SELECT o.id INTO cat_id FROM todos o JOIN task_classifications c ON c.todo_id = o.id
+     WHERE c.department_id = dept_id AND o.parent_id IS NULL AND o.business_id = biz AND LOWER(o.title) = LOWER(x->>'category')
+     ORDER BY o.id LIMIT 1;
+    found_id := NULL;
+    IF cat_id IS NOT NULL THEN
+      SELECT o.id INTO found_id FROM todos o WHERE o.parent_id = cat_id AND LOWER(o.title) = LOWER(x->>'title') ORDER BY o.id LIMIT 1;
+    END IF;
+    IF found_id IS NULL THEN
+      RAISE NOTICE 'Phase 1 task % (%) not found: that activity is loaded without a task', x->>'key', x->>'title';
+    ELSE
+      INSERT INTO programme_task_keys (programme_id, key, todo_id) VALUES (prog, x->>'key', found_id) ON CONFLICT (programme_id, key) DO NOTHING;
+      IF FOUND THEN n_keys := n_keys + 1; END IF;
+    END IF;
+  END LOOP;
+  FOR r IN SELECT key, todo_id FROM programme_task_keys WHERE programme_id = prog LOOP tkeys := tkeys || jsonb_build_object(r.key, r.todo_id); END LOOP;
+
+  -- Activities. An activity that is a phase 1 task points at it; every other step gets a task now.
+  FOR x IN SELECT * FROM jsonb_array_elements(data->'activities') LOOP
+    todo := NULL;
+    IF jsonb_array_length(COALESCE(x->'hkeys', '[]'::jsonb)) > 0 THEN todo := (tkeys->>(x->'hkeys'->>0))::int; END IF;
+    INSERT INTO programme_activities (programme_id, key, no, name, department_id, block_id, area, floor_id, kind, duration_days, status,
+      todo_id, snet, note, is_estimate, condition_key, is_opening, feeds_opening, early_start, early_finish, late_start, late_finish,
+      total_float, is_critical)
+    VALUES (prog, x->>'key', x->>'no', x->>'name', (depts->>(x->>'department'))::int, (blocks->>COALESCE(x->>'block', ''))::int,
+      x->>'area', (floors->>COALESCE(x->>'floor', ''))::int, x->>'kind', COALESCE((x->>'duration')::int, 0), x->>'status',
+      todo, (x->>'snet')::date, NULLIF(x->>'note', ''), COALESCE((x->>'estimate')::boolean, TRUE), x->>'conditional',
+      x->>'key' = 'MS.OPEN', COALESCE((x->>'feeds_opening')::boolean, TRUE),
+      (x->>'early_start')::date, (x->>'early_finish')::date, (x->>'late_start')::date, (x->>'late_finish')::date,
+      (x->>'float')::int, COALESCE((x->>'critical')::boolean, FALSE))
+    ON CONFLICT (programme_id, key) DO NOTHING;
+    inserted := FOUND;
+    SELECT id, todo_id INTO act_id, found_id FROM programme_activities WHERE programme_id = prog AND key = x->>'key';
+    acts := acts || jsonb_build_object(x->>'key', act_id);
+    IF inserted THEN n_acts := n_acts + 1; END IF;
+    todo := found_id;
+
+    IF inserted AND todo IS NULL AND x->>'kind' <> 'milestone' THEN
+      cat_id := (cats->>COALESCE(x->>'category_code', ''))::int;
+      IF cat_id IS NULL THEN
+        RAISE NOTICE 'Step % has no category task: loaded without a task', x->>'key';
+      ELSE
+        done_now := x->>'status' = 'done';
+        prio := COALESCE((x->>'priority')::int, CASE WHEN COALESCE((x->>'critical')::boolean, FALSE) THEN 2 ELSE 3 END);
+        due := COALESCE((x->>'todo_due')::date, (x->>'late_finish')::date);
+        SELECT string_agg(c, ', ') INTO waits FROM jsonb_array_elements_text(COALESCE(x->'preds_codes', '[]'::jsonb)) AS c;
+        note_text := (x->>'name') || E'\nWaits for: ' || COALESCE(waits, 'nothing')
+          || CASE WHEN COALESCE(x->>'note', '') <> '' THEN E'\n' || (x->>'note') ELSE '' END;
+        INSERT INTO todos (created_by, title, notes, parent_id, business_id, board_id, labels, status, priority, is_done, done_at, done_by,
+                           due_date, review_state, item_type)
+        VALUES (owner_user, LEFT(x->>'name', 500), note_text, cat_id, biz, board, ARRAY['Hospital'],
+                CASE WHEN done_now THEN 'done' ELSE 'todo' END, prio, done_now, CASE WHEN done_now THEN NOW() END,
+                CASE WHEN done_now THEN owner_user END, due, 'accepted', 'task')
+        RETURNING id INTO todo;
+        UPDATE programme_activities SET todo_id = todo WHERE id = act_id;
+        n_new := n_new + 1;
+        IF prio = 1 THEN n_p1 := n_p1 + 1; ELSIF prio = 2 THEN n_p2 := n_p2 + 1; ELSE n_p3 := n_p3 + 1; END IF;
+      END IF;
+    END IF;
+    IF todo IS NOT NULL AND x->>'position' IS NOT NULL THEN
+      INSERT INTO department_positions (todo_id, position) VALUES (todo, (x->>'position')::int) ON CONFLICT (todo_id) DO NOTHING;
+      IF FOUND THEN n_pos := n_pos + 1; END IF;
+    END IF;
+  END LOOP;
+
+  -- Links
+  FOR x IN SELECT * FROM jsonb_array_elements(data->'activities') LOOP
+    FOR y IN SELECT * FROM jsonb_array_elements(COALESCE(x->'preds', '[]'::jsonb)) LOOP
+      CONTINUE WHEN acts->>(y->>'pred') IS NULL;
+      INSERT INTO programme_links (programme_id, pred_id, succ_id, type, lag_days)
+      VALUES (prog, (acts->>(y->>'pred'))::int, (acts->>(x->>'key'))::int, COALESCE(y->>'type', 'FS'), COALESCE((y->>'lag')::int, 0))
+      ON CONFLICT (pred_id, succ_id, type) DO NOTHING;
+      IF FOUND THEN n_links := n_links + 1; END IF;
+    END LOOP;
+  END LOOP;
+
+  -- Checkpoints
+  FOR x IN SELECT * FROM jsonb_array_elements(data->'templates') LOOP
+    INSERT INTO programme_check_templates (programme_id, code, stage, kind, scope, title, before_text, if_missed, impact, authority, lead_days)
+    VALUES (prog, x->>'code', x->>'stage', x->>'kind', x->>'scope', x->>'title', x->>'before_text', x->>'if_missed', x->>'impact',
+            x->>'authority', (x->>'lead_days')::int)
+    ON CONFLICT (programme_id, code) DO NOTHING;
+    IF FOUND THEN n_templates := n_templates + 1; END IF;
+  END LOOP;
+  FOR r IN SELECT id, code FROM programme_check_templates WHERE programme_id = prog LOOP templates := templates || jsonb_build_object(r.code, r.id); END LOOP;
+  FOR x IN SELECT * FROM jsonb_array_elements(data->'checks') LOOP
+    uname := x->>'owner_username';
+    who := NULL;
+    IF uname IS NOT NULL THEN SELECT id INTO who FROM users WHERE LOWER(username) = LOWER(uname) ORDER BY id LIMIT 1; END IF;
+    INSERT INTO programme_checks (programme_id, key, template_id, floor_id, title, gate_activity_id, due_on, start_by, owner_id)
+    VALUES (prog, x->>'key', (templates->>COALESCE(x->>'template', ''))::int, (floors->>COALESCE(x->>'floor', ''))::int, x->>'title',
+            (acts->>COALESCE(x->>'gate_activity', ''))::int, (x->>'due')::date, (x->>'start_by')::date, who)
+    ON CONFLICT (programme_id, key) DO NOTHING;
+    IF FOUND THEN n_checks := n_checks + 1; END IF;
+  END LOOP;
+
+  -- Long-lead items, with the quotes that already exist on their category
+  FOR x IN SELECT * FROM jsonb_array_elements(data->'long_lead') LOOP
+    tid := (tkeys->>COALESCE(x->>'category_key', ''))::int;
+    INSERT INTO programme_long_lead (programme_id, code, item, lead_weeks, need_on, order_by, need_milestone, category_todo_id, status, notes)
+    VALUES (prog, x->>'code', x->>'item', (x->>'lead_weeks')::int, (x->>'need_on')::date, (x->>'order_by')::date, x->>'need_on_milestone',
+            tid, 'not_ordered', x->>'note')
+    ON CONFLICT (programme_id, code) DO NOTHING;
+    IF FOUND THEN
+      n_ll := n_ll + 1;
+      SELECT id INTO found_id FROM programme_long_lead WHERE programme_id = prog AND code = x->>'code';
+      FOR y IN SELECT * FROM jsonb_array_elements(COALESCE(x->'quotes', '[]'::jsonb)) LOOP
+        INSERT INTO programme_long_lead_quotes (long_lead_id, quote_id)
+        SELECT found_id, q.id FROM task_quotes q
+         WHERE q.todo_id = tid AND LOWER(q.vendor_name) = LOWER(COALESCE(y->>'vendor', '')) AND LOWER(q.title) = LOWER(COALESCE(y->>'title', ''))
+        ON CONFLICT DO NOTHING;
+      END LOOP;
+    END IF;
+  END LOOP;
+
+  -- Drawing points, conflicts, date proposals
+  FOR x IN SELECT * FROM jsonb_array_elements(data->'issues') LOOP
+    INSERT INTO programme_issues (programme_id, code, title, detail, raised_with, status, close_by)
+    VALUES (prog, x->>'code', x->>'title',
+            COALESCE(x->>'detail', '') || CASE WHEN x->>'must_close_before' IS NOT NULL THEN ' (Must be settled before ' || (x->>'must_close_before') || '.)' ELSE '' END,
+            x->>'raised_with', COALESCE(x->>'status', 'open'), (x->>'close_by')::date)
+    ON CONFLICT (programme_id, code) DO NOTHING;
+    IF FOUND THEN n_issues := n_issues + 1; END IF;
+  END LOOP;
+  FOR x IN SELECT * FROM jsonb_array_elements(data->'conflicts') LOOP
+    INSERT INTO programme_conflicts (programme_id, code, title, detail, todo_ids)
+    VALUES (prog, x->>'code', x->>'title', x->>'detail',
+            ARRAY(SELECT (tkeys->>t)::int FROM jsonb_array_elements_text(COALESCE(x->'tasks', '[]'::jsonb)) AS t WHERE tkeys->>t IS NOT NULL))
+    ON CONFLICT (programme_id, code) DO NOTHING;
+    IF FOUND THEN n_conf := n_conf + 1; END IF;
+  END LOOP;
+  FOR x IN SELECT * FROM jsonb_array_elements(data->'date_proposals') LOOP
+    tid := (tkeys->>(x->>'key'))::int;
+    CONTINUE WHEN tid IS NULL;
+    CONTINUE WHEN EXISTS (SELECT 1 FROM programme_date_proposals p WHERE p.todo_id = tid AND p.to_date = (x->>'to_date')::date);
+    INSERT INTO programme_date_proposals (programme_id, todo_id, from_date, to_date, reason, status)
+    VALUES (prog, tid, (x->>'from_date')::date, (x->>'to_date')::date, x->>'reason', 'proposed');
+    n_prop := n_prop + 1;
+  END LOOP;
+
+  -- Baseline taken from the loaded dates
+  INSERT INTO programme_baselines (programme_id, name, taken_by) VALUES (prog, 'Baseline 21 Dec 2026', owner_user)
+  ON CONFLICT (programme_id, name) DO NOTHING;
+  IF FOUND THEN
+    SELECT id INTO baseline_id FROM programme_baselines WHERE programme_id = prog AND name = 'Baseline 21 Dec 2026';
+    INSERT INTO programme_baseline_rows (baseline_id, activity_id, early_start, early_finish)
+    SELECT baseline_id, id, early_start, early_finish FROM programme_activities WHERE programme_id = prog;
+  END IF;
+
+  -- G4: department tasks have no owner. The old owners are kept so it can be undone.
+  FOR r IN SELECT DISTINCT todo_id AS id FROM programme_task_keys WHERE programme_id = prog
+           UNION SELECT (value)::int FROM jsonb_each_text(cats) WHERE key IN
+             (SELECT c->>'code' FROM jsonb_array_elements(data->'categories') c WHERE COALESCE((c->>'existing_in_taskhub')::boolean, TRUE)) LOOP
+    INSERT INTO department_owner_backup (todo_id, assignee_id, members)
+    SELECT t.id, t.assignee_id,
+           COALESCE((SELECT jsonb_agg(to_jsonb(m)) FROM todo_members m WHERE m.todo_id = t.id), '[]'::jsonb)
+    FROM todos t WHERE t.id = r.id
+    ON CONFLICT (todo_id) DO NOTHING;
+    IF FOUND THEN
+      UPDATE todos SET assignee_id = NULL, assigned_at = NULL WHERE id = r.id;
+      DELETE FROM todo_members WHERE todo_id = r.id AND is_owner;
+      n_cleared := n_cleared + 1;
+    END IF;
+  END LOOP;
+
+  -- G8: the planning notes, appended once and added as one note entry
+  FOR x IN SELECT * FROM jsonb_array_elements(data->'categories') LOOP
+    CONTINUE WHEN COALESCE(x->>'planning_note', '') = '' OR cats->>(x->>'code') IS NULL;
+    cat_id := (cats->>(x->>'code'))::int;
+    plain := regexp_replace(x->>'planning_note', '^From earlier planning \(Claude, 18-20 Dec 2026; to check\):\s*', '');
+    IF EXISTS (SELECT 1 FROM todos WHERE id = cat_id AND notes NOT LIKE '%' || marker || '%') THEN
+      UPDATE todos SET notes = CASE WHEN COALESCE(notes, '') = '' THEN '' ELSE notes || E'\n\n' END || marker || E'\n' || plain WHERE id = cat_id;
+      INSERT INTO todo_comments (todo_id, user_id, body, kind) VALUES (cat_id, owner_user, marker || E'\n' || plain, 'comment');
+      n_notes := n_notes + 1;
+    END IF;
+  END LOOP;
+
+  -- G6: the four people with full control of the hospital's department tasks
+  FOREACH uname IN ARRAY ARRAY['kaushal', 'akhil', 'vamsi_krishna', 'deepika_m'] LOOP
+    SELECT id INTO who FROM users WHERE LOWER(username) = uname ORDER BY id LIMIT 1;
+    IF who IS NULL THEN
+      RAISE NOTICE 'User % not found: not made a department editor', uname;
+    ELSE
+      INSERT INTO department_editors (business_id, user_id, added_by) VALUES (biz, who, owner_user) ON CONFLICT DO NOTHING;
+      IF FOUND THEN n_editors := n_editors + 1; END IF;
+    END IF;
+  END LOOP;
+
+  SELECT COUNT(*) INTO n_with_todo FROM programme_activities WHERE programme_id = prog AND todo_id IS NOT NULL;
+  RAISE NOTICE 'Road to opening: % activities (% with a task), % links, % blocks, % block links, % task keys, % new tasks (% critical, % high, % normal), % new categories, % positions',
+    n_acts, n_with_todo, n_links, n_blocks, n_block_links, n_keys, n_new, n_p1, n_p2, n_p3, n_cats_new, n_pos;
+  RAISE NOTICE 'Road to opening: % checks, % templates, % long-lead, % issues, % conflicts, % date proposals, % conditions, % owners cleared, % planning notes, % editors',
+    n_checks, n_templates, n_ll, n_issues, n_conf, n_prop, n_cond, n_cleared, n_notes, n_editors;
+END
