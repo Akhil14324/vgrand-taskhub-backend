@@ -572,7 +572,7 @@ router.get('/:id(\\d+)', authenticate, withActor, boardParam('view'), async (req
     const mine = isMine(board);
     const scope = boardItems(board, `(NOT t.is_done OR t.done_at > NOW() - INTERVAL '60 days')`);
     let items = await listTodos(actor.id, {
-      actor,
+      actor, personal: mine, // department tasks stay off personal boards (G4)
       where: scope.where,
       params: scope.params,
       // Items with no saved position come last, in the order they were added (a new task lands at the bottom).

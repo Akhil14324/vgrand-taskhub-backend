@@ -569,9 +569,24 @@ async function patchActivity(actor, programmeId, activityId, body) {
   if (body.snet !== undefined) add('snet', body.snet || null);
   if (body.note !== undefined) add('note', String(body.note || '').slice(0, 2000) || null);
   if (!set.length) return { ok: true };
+  // Moving dates (a longer duration, a later earliest start): when it now finishes later than the baseline, say why.
+  let lateDays = 0;
+  if (body.duration_days != null || body.duration != null || body.snet !== undefined) {
+    const programme = info.programme;
+    const g = await graph(programmeId);
+    const input = engineInput(g, programme, todayInAppZone());
+    const mine = input.activities.find((x) => x.id === a.id);
+    if (body.duration_days != null || body.duration != null) mine.duration = Math.max(0, Math.min(2000, parseInt(body.duration_days ?? body.duration, 10)));
+    if (body.snet !== undefined) mine.snet = body.snet || null;
+    const sim = schedule(input);
+    const base = (await baselineMap(programmeId)).get(a.id);
+    const ef = sim.byId?.get(a.id)?.early_finish;
+    if (base && base.ef && ef) lateDays = Math.max(0, makeCalendar(programme.work_days, g.holidays).between(toNum(base.ef), toNum(ef)));
+    if (lateDays > 0 && !body.delay?.reason) throw httpError(409, `This finishes ${lateDays} working days after the baseline. What caused it?`, { code: 'delay_reason', days: lateDays });
+  }
   await db.query(`UPDATE programme_activities SET ${set.join(', ')}, updated_at = NOW() WHERE id = $1`, vals);
   for (const [kind, payload] of events) await logEvent(programmeId, kind, a.id, { ...payload, delay: body.delay || null }, actor.id);
-  if (body.delay?.reason) await logDelay(programmeId, a.id, Math.abs(Number(body.delay.days) || 0), body.delay, actor.id);
+  if (body.delay?.reason && lateDays > 0) await logDelay(programmeId, a.id, lateDays, body.delay, actor.id);
   scheduleRecalc(programmeId, { actorId: actor.id, reason: `edited ${a.key}` });
   return { ok: true };
 }

@@ -71,6 +71,7 @@ async function searchTasks(actor, businessId, q, { limit = 30 } = {}) {
 async function move(actor, todoId, { parent_id, index } = {}) {
   const t = await deptTask(actor, todoId);
   assertEdit(actor, t.business_id);
+  taskCodes.clear(t.business_id);
   const before = await taskCodes.codesFor(t.business_id);
   const from = before.get(t.id);
   if (!from) throw httpError(400, 'This task has no place in a department yet');

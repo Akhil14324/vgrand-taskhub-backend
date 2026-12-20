@@ -101,7 +101,7 @@ async function planFor(actor, personId) {
   // Mine: given to me, or a personal to-do I am on that nobody in particular holds. Also what I coordinate,
   // which only adds follow-ups.
   const open = await listTodos(actor.id, {
-    actor,
+    actor, personal: true,
     where: `NOT t.is_done AND (t.assignee_id = $5
       OR (t.business_id IS NULL AND t.assignee_id IS NULL AND EXISTS (SELECT 1 FROM todo_members pm
             WHERE pm.todo_id = t.id AND pm.user_id = $5 AND pm.dumped_at IS NULL AND NOT COALESCE(pm.watching, FALSE)))

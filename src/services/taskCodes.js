@@ -7,7 +7,7 @@ const db = require('../db');
  * so moving C3.12 above C3.10 renumbers the codes and every "waits for" / "unblocks" follows by itself.
  */
 
-const TTL_MS = 60 * 1000;
+const TTL_MS = 10 * 1000; // short: a task made a moment ago must get its code soon
 const cache = new Map(); // businessId -> { at, byId: Map(id -> code), byCode: Map(CODE -> id), parent: Map, kids: Map }
 
 const pad2 = (n) => String(n).padStart(2, '0');

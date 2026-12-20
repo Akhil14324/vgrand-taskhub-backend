@@ -30,14 +30,14 @@ router.get('/work', authenticate, async (req, res, next) => {
     const mineOrCoordinated = `(${mine} OR (t.workflow->>'coordinator_id') = $5::text)`;
     const [open, review, blockedOnMe, drafts] = await Promise.all([
       listTodos(actor.id, {
-        actor,
+        actor, personal: true,
         where: `NOT t.is_done AND ${mineOrCoordinated}`,
         params: [actor.id],
         tail: 'ORDER BY LEAST(t.due_date, t.deadline_date) NULLS LAST, t.priority, t.created_at LIMIT 600',
       }),
       // Finished work waiting for my approval, and steps waiting for my "go ahead".
       listTodos(actor.id, {
-        actor,
+        actor, personal: true,
         where: `NOT t.is_done AND (t.status = 'in_review' OR (t.step_state = 'awaiting_review' AND EXISTS (
                   SELECT 1 FROM todos p WHERE p.id = t.parent_id AND p.created_by = $5)))`,
         params: [actor.id],
@@ -45,7 +45,7 @@ router.get('/work', authenticate, async (req, res, next) => {
       }),
       // Someone is stuck until I do my part.
       listTodos(actor.id, {
-        actor,
+        actor, personal: true,
         where: `NOT t.is_done AND EXISTS (SELECT 1 FROM todo_blockers bl WHERE bl.todo_id = t.id AND bl.resolved_at IS NULL AND bl.blocked_by_user_id = $5)`,
         params: [actor.id],
         tail: 'ORDER BY t.updated_at DESC LIMIT 100',

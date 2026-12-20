@@ -1,4 +1,5 @@
 const db = require('../db');
+const { NOT_DEPT_TASK } = require('../services/todoQueries');
 const { notify } = require('../utils/notify');
 const { APP_TIMEZONE, todayInAppZone } = require('../utils/recurrence');
 const {
@@ -37,7 +38,7 @@ async function closeDay(today, settings) {
     `SELECT * FROM (
        SELECT ${STATE_COLS}, hierarchy_task_department(t.id) AS department_id
          FROM todos t
-        WHERE NOT t.is_done AND t.business_id IS NOT NULL AND t.review_state = 'accepted'
+        WHERE NOT t.is_done AND t.business_id IS NOT NULL AND t.review_state = 'accepted' AND ${NOT_DEPT_TASK('t')}
           AND (t.status = 'in_progress' OR LEAST(t.due_date, t.deadline_date) <= $1::date)
           AND NOT EXISTS (SELECT 1 FROM work_carry w WHERE w.todo_id = t.id AND w.day = $1::date)
      ) x WHERE x.department_id IS NOT NULL
