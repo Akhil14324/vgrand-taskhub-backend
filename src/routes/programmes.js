@@ -51,6 +51,7 @@ router.get('/:id/activities/:aid', h(async (req) => {
   const full = (await db.query('SELECT a.*, l.ref_no, l.valid_until FROM programme_activities a LEFT JOIN programme_licences l ON l.activity_id = a.id WHERE a.id = $1', [aid(req)])).rows[0];
   const baseline = (await prog.baselineMap(pid(req))).get(aid(req)) || null;
   return { ...why, unblocks: un, checks: checks.map((c) => ({ ...c, due_on: prog.day(c.due_on) })), licence: full?.ref_no ? { ref_no: full.ref_no, valid_until: prog.day(full.valid_until) } : null,
+    photos: full?.todo_id ? (await db.query(`SELECT id, url, filename FROM todo_attachments WHERE todo_id = $1 AND draft = FALSE AND comment_id IS NULL AND mime LIKE 'image/%' ORDER BY id`, [full.todo_id])).rows : [],
     baseline, todo_id: full?.todo_id || null, note: full?.note || null, conditional: full?.condition_key || null };
 }));
 const dateOf = (v) => (/^\d{4}-\d{2}-\d{2}$/.test(String(v || '')) ? v : undefined);
