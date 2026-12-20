@@ -651,7 +651,40 @@ async function patchActivity(actor, programmeId, activityId, body) {
   if (body.percent_complete !== undefined) add('percent_complete', body.percent_complete == null ? null : Math.max(0, Math.min(100, parseInt(body.percent_complete, 10))));
   if (body.snet !== undefined) add('snet', body.snet || null);
   if (body.note !== undefined) add('note', String(body.note || '').slice(0, 2000) || null);
-  if (!set.length) return { ok: true };
+  // Fixing a wrong step: its name, kind, floor, and the department and work category it belongs to (its task follows).
+  const afterSave = [];
+  if (body.name !== undefined) {
+    const nm = String(body.name || '').trim().slice(0, 300);
+    if (!nm) throw httpError(400, 'A step needs a name');
+    if (nm !== a.name) { add('name', nm); events.push(['activity_renamed', { from: a.name, to: nm }]); if (a.todo_id) afterSave.push(() => db.query('UPDATE todos SET title = $2, updated_at = NOW() WHERE id = $1', [a.todo_id, nm.slice(0, 500)])); }
+  }
+  if (body.kind !== undefined && body.kind !== a.kind) {
+    if (a.kind === 'milestone' || body.kind === 'milestone' || !NEW_KINDS.includes(body.kind)) throw httpError(400, a.kind === 'milestone' ? 'A milestone stays a milestone' : 'Kind must be work, decision, approval, order, delivery or gate');
+    add('kind', body.kind); events.push(['activity_kind_changed', { from: a.kind, to: body.kind }]);
+  }
+  if (body.floor_code !== undefined) {
+    const fl = body.floor_code ? (await db.query('SELECT id FROM programme_floors WHERE programme_id = $1 AND code = $2', [programmeId, String(body.floor_code)])).rows[0] : null;
+    if (body.floor_code && !fl) throw httpError(400, 'That floor is not in this plan');
+    add('floor_id', fl ? fl.id : null);
+  }
+  if (body.department_id !== undefined || body.category_todo_id !== undefined) {
+    const deptId = parseInt(body.department_id ?? a.department_id, 10) || 0;
+    const dept = (await db.query('SELECT id FROM departments WHERE id = $1 AND business_id = $2 AND archived_at IS NULL', [deptId, info.programme.business_id])).rows[0];
+    if (!dept) throw httpError(400, 'Pick one of the departments of this business');
+    if (dept.id !== a.department_id) { add('department_id', dept.id); events.push(['activity_department_changed', { from: a.department_id, to: dept.id }]); }
+    if (body.category_todo_id !== undefined && a.todo_id) {
+      const cat = (await db.query(
+        `SELECT t.id FROM todos t JOIN task_classifications c ON c.todo_id = t.id WHERE t.id = $1 AND c.department_id = $2 AND t.parent_id IS NULL AND t.business_id = $3`,
+        [parseInt(body.category_todo_id, 10) || 0, dept.id, info.programme.business_id])).rows[0];
+      if (!cat) throw httpError(400, 'Pick a work category of that department');
+      afterSave.push(async () => {
+        await db.query('UPDATE todos SET parent_id = $2, updated_at = NOW() WHERE id = $1 AND parent_id IS DISTINCT FROM $2', [a.todo_id, cat.id]);
+        await db.query('DELETE FROM department_positions WHERE todo_id = $1', [a.todo_id]); // it goes to the end of its new category
+        taskCodes.clear(info.programme.business_id);
+      });
+    }
+  }
+  if (!set.length && !afterSave.length) return { ok: true };
   // Moving dates (a longer duration, a later earliest start): when it now finishes later than the baseline, say why.
   let lateDays = 0;
   if (body.duration_days != null || body.duration != null || body.snet !== undefined) {
@@ -667,7 +700,9 @@ async function patchActivity(actor, programmeId, activityId, body) {
     if (base && base.ef && ef) lateDays = Math.max(0, makeCalendar(programme.work_days, g.holidays).between(toNum(base.ef), toNum(ef)));
     if (lateDays > 0 && !body.delay?.reason) throw httpError(409, `This finishes ${lateDays} working days after the baseline. What caused it?`, { code: 'delay_reason', days: lateDays });
   }
-  await db.query(`UPDATE programme_activities SET ${set.join(', ')}, updated_at = NOW() WHERE id = $1`, vals);
+  if (set.length) await db.query(`UPDATE programme_activities SET ${set.join(', ')}, updated_at = NOW() WHERE id = $1`, vals);
+  for (const fn of afterSave) await fn();
+  if (afterSave.length) taskCodes.clear(info.programme.business_id);
   for (const [kind, payload] of events) await logEvent(programmeId, kind, a.id, { ...payload, delay: body.delay || null }, actor.id);
   if (body.delay?.reason && lateDays > 0) await logDelay(programmeId, a.id, lateDays, body.delay, actor.id);
   scheduleRecalc(programmeId, { actorId: actor.id, reason: `edited ${a.key}` });
@@ -696,6 +731,42 @@ async function removeLink(actor, programmeId, { pred_id, succ_id, type = 'FS' })
   const r = await db.query('DELETE FROM programme_links WHERE programme_id = $1 AND pred_id = $2 AND succ_id = $3 AND type = $4 RETURNING id', [programmeId, pred_id, succ_id, type]);
   if (r.rowCount) { await logEvent(programmeId, 'link_removed', r.rows[0].id, { pred_id, succ_id, type }, actor.id); scheduleRecalc(programmeId, { actorId: actor.id, reason: 'link removed' }); }
   return { removed: r.rowCount };
+}
+
+/**
+ * Take a step out of the plan (a wrong or duplicate one). Its task goes to the recycle bin (restorable). With `reconnect`
+ * (the default) every step before it is linked to every step after it, so the chain stays whole and nothing is cut loose.
+ * Not for a milestone, the opening, or a step that is already done (reopen it first if it was a mistake).
+ */
+async function removeActivity(actor, programmeId, activityId, { reconnect = true } = {}) {
+  const info = await forActor(actor, programmeId);
+  if (!info.leader) throw httpError(403, 'Only leadership and department editors can remove a step');
+  const a = await loadActivity(programmeId, activityId);
+  if (a.is_opening || a.kind === 'milestone') throw httpError(400, 'A milestone cannot be removed');
+  if (a.status === 'done') throw httpError(409, 'It is already done. Reopen it first if it was a mistake', { code: 'already_done' });
+  const into = (await db.query('SELECT pred_id FROM programme_links WHERE succ_id = $1', [a.id])).rows.map((r) => r.pred_id);
+  const out = (await db.query('SELECT succ_id FROM programme_links WHERE pred_id = $1', [a.id])).rows.map((r) => r.succ_id);
+  const client = await db.pool.connect();
+  let joined = 0;
+  try {
+    await client.query('BEGIN');
+    await client.query('DELETE FROM programme_links WHERE pred_id = $1 OR succ_id = $1', [a.id]);
+    if (reconnect) {
+      for (const p of into) for (const s of out) {
+        if (p === s) continue;
+        const r = await client.query(`INSERT INTO programme_links (programme_id, pred_id, succ_id, type, lag_days) VALUES ($1, $2, $3, 'FS', 0) ON CONFLICT DO NOTHING`, [programmeId, p, s]);
+        joined += r.rowCount;
+      }
+    }
+    await client.query('DELETE FROM programme_activities WHERE id = $1', [a.id]);
+    if (a.todo_id) await client.query('DELETE FROM todos WHERE id = $1', [a.todo_id]); // the normal delete: kept in the recycle bin
+    await client.query('COMMIT');
+  } catch (err) { await client.query('ROLLBACK').catch(() => {}); throw err; } finally { client.release(); }
+  taskCodes.clear(info.programme.business_id);
+  await logEvent(programmeId, 'activity_removed', null, { key: a.key, name: a.name, todo_id: a.todo_id, reconnected: joined, before: into.length, after: out.length }, actor.id);
+  const res = await recalc(programmeId, { actorId: actor.id, reason: `removed ${a.name}` });
+  await announce(programmeId, 'activity_removed', { activityId: a.id });
+  return { ok: true, reconnected: joined, opening: res.opening };
 }
 
 const NEW_KINDS = ['work', 'decision', 'approval', 'order', 'delivery', 'gate'];
@@ -904,7 +975,7 @@ async function dismissProposals(actor, programmeId, ids) {
 
 module.exports = {
   current, forActor, programmeRow, graph, engineInput, recalc, scheduleRecalc, ensureFresh, road, listActivities, whyBlocked, unblocks,
-  addActivity, gateForTodo, delayCost, whatIf, targetOpening, slipPastTarget, start, done, reopen, onTodoDone, onTodoReopened, patchActivity, addLink, removeLink, updateSettings, takeBaseline,
+  addActivity, removeActivity, gateForTodo, delayCost, whatIf, targetOpening, slipPastTarget, start, done, reopen, onTodoDone, onTodoReopened, patchActivity, addLink, removeLink, updateSettings, takeBaseline,
   resolveTarget, proposals, applyProposals, dismissProposals, announce, logEvent, editorIds, readyIds, slim, blockingPreds, codeList,
   baselineMap, day, httpError, afterDone,
 };
