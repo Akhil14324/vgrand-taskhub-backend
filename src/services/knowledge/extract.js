@@ -46,6 +46,7 @@ function fetchBytes(client, file, method, maxBytes) {
 
 function htmlToText(html) {
   return String(html)
+    .replace(/<(td|th)\b[^>]*>\s*<p>/gi, '<$1>').replace(/<\/p>\s*<\/(td|th)>/gi, '</$1>')
     .replace(/<\/(td|th)>\s*/gi, ' | ').replace(/<tr\b[^>]*>/gi, '\n| ').replace(/<\/tr>/gi, '')
     .replace(/<\/(p|h[1-6]|li|div|table)>/gi, '\n').replace(/<br\s*\/?>/gi, '\n')
     .replace(/<[^>]+>/g, '')

@@ -25,6 +25,10 @@ test('Word tables become Markdown rows with a header rule', () => {
   assert.equal(text, 'Quote\n\n| Item | Amount |\n| --- | --- |\n| Lift | Rs 12,00,000 + GST |');
 });
 
+test('Word cells that hold paragraphs stay on one row', () => {
+  assert.equal(withTableRules(htmlToText('<table><tr><td><p>Item</p></td><td><p>Amount</p></td></tr><tr><td><p>Lift</p></td><td><p>Rs 5</p></td></tr></table>')), '| Item | Amount |\n| --- | --- |\n| Lift | Rs 5 |');
+});
+
 test('classification is made safe: unknown kinds become other, bad dates are dropped', () => {
   const c = cleanClassification({ kind: 'Quotation', vendor: ' KONE ', doc_date: '2026-13-45', summary: 'x'.repeat(2000), amounts: ['Rs 1', 2] });
   assert.equal(c.kind, 'quotation');
