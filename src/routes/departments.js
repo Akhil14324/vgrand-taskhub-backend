@@ -9,6 +9,7 @@ const { departmentPlan } = require('../services/departmentPlan');
 const rules = require('../utils/classify');
 const board = require('../utils/departmentBoard');
 const { departmentWork, reconciliation, canStoreChoices } = require('../services/departmentWork');
+const { departmentCards } = require('../services/departmentCards');
 
 /**
  * /api/departments: Business & department classification (migration 079). The rules are in services/departments.js.
@@ -181,6 +182,14 @@ router.get('/work', route(async (req, res) => {
   const departmentId = req.query.department_id === 'none' ? null : int(req.query.department_id);
   if (!businessId || (!departmentId && req.query.department_id !== 'none')) return res.status(400).json({ error: 'Pick a department' });
   res.json(await departmentWork(req.actor, { businessId, departmentId }));
+}));
+
+// The Work view of one department in one light answer (services/departmentCards.js): items, quote counts, open decisions.
+router.get('/cards', route(async (req, res) => {
+  const businessId = int(req.query.business_id);
+  const departmentId = req.query.department_id === 'none' ? null : int(req.query.department_id);
+  if (!businessId || (!departmentId && req.query.department_id !== 'none')) return res.status(400).json({ error: 'Pick a department' });
+  res.json(await departmentCards(req.actor, { businessId, departmentId }));
 }));
 
 router.get('/reconciliation', route(async (req, res) => {

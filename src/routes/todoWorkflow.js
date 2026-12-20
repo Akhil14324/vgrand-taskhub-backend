@@ -47,8 +47,7 @@ async function load(req, res) {
 }
 
 // The person doing it, its coordinator and anyone who may edit it keep the contact details up to date.
-const mayUpdate = (todo, actor) => !!todo.permissions?.can_edit || todo.assignee_id === actor.id
-  || todo.workflow?.coordinator_id === actor.id || (todo.is_member && !todo.watching);
+const { mayUpdate } = require('../utils/taskAccess');
 
 router.put('/:id(\\d+)/workflow', authenticate, async (req, res, next) => {
   try {
@@ -193,10 +192,17 @@ router.post('/:id(\\d+)/communications', authenticate, async (req, res, next) =>
     if (files.length) await db.query('UPDATE todo_attachments SET draft = FALSE WHERE id = ANY($1::int[])', [files]).catch(() => {});
 
     const w = out.value || {};
+    // A contact can be about another vendor than the task's own (a vendor that quoted but is not selected yet).
+    let talkedTo = w.vendor_id || w.contractor_id || null;
+    if (b.vendor_id && parseInt(b.vendor_id, 10) !== talkedTo) {
+      const v = (await db.query('SELECT id, name, business_id, created_by FROM vendors WHERE id = $1 AND archived_at IS NULL', [parseInt(b.vendor_id, 10) || 0])).rows[0];
+      if (!v || !mayUseVendor(actor, v)) return res.status(400).json({ error: 'That vendor was not found' });
+      talkedTo = v.id;
+    }
     const row = (await db.query(
       `INSERT INTO vendor_communications (todo_id, vendor_id, channel, status_after, notes, response, committed_date, follow_up, attachment_ids, created_by)
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING id`,
-      [todo.id, w.vendor_id || w.contractor_id || null, b.channel, status, notes || null, response || null,
+      [todo.id, talkedTo, b.channel, status, notes || null, response || null,
         has(b, 'committed_date') ? w.committed_date || null : null, w.follow_up || null, files, actor.id]
     )).rows[0];
     await db.query('UPDATE todos SET workflow = $1, updated_at = NOW() WHERE id = $2', [out.value ? JSON.stringify(out.value) : null, todo.id]);

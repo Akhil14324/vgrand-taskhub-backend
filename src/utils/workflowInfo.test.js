@@ -80,3 +80,10 @@ test('escalationRules: defaults, an override, a broken value', () => {
   assert.deepStrictEqual(escalationRules({ ESCALATION_RULES: '{"1":0,"3":5,"9":1}' }), { 1: 0, 3: 5 });
   assert.deepStrictEqual(escalationRules({ ESCALATION_RULES: 'nope' }), { 1: 1, 2: 3 });
 });
+
+test('a pending entry can be a decision; unknown kinds fall back to other', () => {
+  const { PENDING_KINDS } = require('./workflowInfo');
+  assert.deepStrictEqual(PENDING_KINDS, ['drawing', 'quotation', 'document', 'decision', 'other']);
+  const { value } = cleanWorkflow({ pending: [{ text: 'Pour date', kind: 'decision' }, { text: 'x', kind: 'weird' }] });
+  assert.deepStrictEqual(value.pending.map((x) => x.kind), ['decision', 'other']);
+});
