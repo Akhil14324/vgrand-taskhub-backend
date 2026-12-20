@@ -32,6 +32,7 @@ const h = (fn) => async (req, res) => {
 const id = (req, k = 'id') => parseInt(req.params[k], 10);
 const biz = (req) => parseInt(req.query.business_id || req.body?.business_id, 10);
 
+router.get('/me', h(async (req) => ({ editor: t.mayEdit(req.actor, biz(req)) })));
 router.get('/codes', h((req) => t.codes(req.actor, biz(req))));
 router.get('/search', h((req) => t.searchTasks(req.actor, biz(req), req.query.q)));
 router.post('/tasks/:id/move', h((req) => t.move(req.actor, id(req), req.body || {})));

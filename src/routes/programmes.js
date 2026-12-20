@@ -39,7 +39,7 @@ const pid = (req) => parseInt(req.params.id, 10);
 const aid = (req) => parseInt(req.params.aid, 10);
 
 router.get('/current', h(async (req) => ({ id: await prog.current(req.actor, req.query.businessId) })));
-router.get('/:id/road', h(async (req) => { await prog.forActor(req.actor, pid(req)); return prog.road(pid(req)); }));
+router.get('/:id/road', h(async (req) => { const info = await prog.forActor(req.actor, pid(req)); return { ...(await prog.road(pid(req))), may_edit: !!info.leader, is_admin: !!info.admin }; }));
 router.get('/:id/activities', h(async (req) => { await prog.forActor(req.actor, pid(req)); await prog.ensureFresh(pid(req)); return prog.listActivities(pid(req), { ...req.query, critical: req.query.critical === '1' }); }));
 
 router.get('/:id/activities/:aid', h(async (req) => {
@@ -69,6 +69,32 @@ router.get('/:id/resolve', h(async (req) => {
   return { matches: found.map((a) => prog.slim(a, codes)) };
 }));
 
+// The flowchart: work blocks with their numbers, and the links between blocks (level 1); every link (level 2, focus mode).
+router.get('/:id/connections', h(async (req) => {
+  await prog.forActor(req.actor, pid(req));
+  await prog.ensureFresh(pid(req));
+  const db = require('../db');
+  const P = pid(req);
+  const [blocks, links, deps, acts] = await Promise.all([
+    db.query(`SELECT b.id, b.key, b.name, b.department_id, b.sort FROM programme_blocks b WHERE b.programme_id = $1 ORDER BY b.sort`, [P]),
+    db.query(`SELECT bl.from_block_id AS "from", bl.to_block_id AS "to", bl.link_count AS count, bl.example_from, bl.example_to FROM programme_block_links bl WHERE bl.programme_id = $1`, [P]),
+    db.query(`SELECT d.id, d.name, d.code_letter AS letter FROM departments d WHERE d.id IN (SELECT department_id FROM programme_activities WHERE programme_id = $1) ORDER BY d.sort_order, d.id`, [P]),
+    db.query(`SELECT block_id, COUNT(*)::int AS steps, COUNT(*) FILTER (WHERE status = 'done')::int AS done, COUNT(*) FILTER (WHERE is_critical AND status <> 'done')::int AS critical,
+                     MIN(early_start) AS first_start, MAX(early_finish) AS last_finish,
+                     COUNT(*) FILTER (WHERE status = 'open' AND late_start < CURRENT_DATE)::int AS late
+                FROM programme_activities WHERE programme_id = $1 AND kind <> 'milestone' GROUP BY block_id`, [P]),
+  ]);
+  const stats = new Map(acts.rows.map((r) => [r.block_id, r]));
+  return {
+    departments: deps.rows,
+    blocks: blocks.rows.map((b) => { const s = stats.get(b.id) || {}; return { ...b, steps: s.steps || 0, done: s.done || 0, critical: s.critical || 0, late: s.late || 0, first_start: prog.day(s.first_start), last_finish: prog.day(s.last_finish) }; }),
+    links: links.rows,
+  };
+}));
+router.get('/:id/links', h(async (req) => {
+  await prog.forActor(req.actor, pid(req));
+  return (await require('../db').query('SELECT pred_id AS pred, succ_id AS succ, type, lag_days AS lag FROM programme_links WHERE programme_id = $1', [pid(req)])).rows;
+}));
 router.get('/:id/checks', h(async (req) => extras.listChecks(req.actor, pid(req), req.query)));
 router.patch('/:id/checks/:cid', h(async (req) => extras.patchCheck(req.actor, pid(req), parseInt(req.params.cid, 10), req.body || {})));
 router.get('/:id/long-lead', h(async (req) => extras.listLongLead(req.actor, pid(req))));

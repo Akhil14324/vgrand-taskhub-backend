@@ -71,7 +71,7 @@ async function structure(actor) {
   const [businesses, departments, members] = await Promise.all([
     db.query('SELECT id, name, color FROM businesses ORDER BY sort_order, name'),
     db.query(
-      `SELECT d.id, d.business_id, d.site_id, s.name AS site_name, d.parent_id, d.name, d.sort_order
+      `SELECT d.id, d.business_id, d.site_id, s.name AS site_name, d.parent_id, d.name, d.sort_order, d.code_letter
        FROM departments d LEFT JOIN sites s ON s.id = d.site_id
        WHERE d.archived_at IS NULL AND s.archived_at IS NULL ORDER BY s.name NULLS FIRST, d.sort_order, d.name`
     ),
@@ -86,9 +86,9 @@ async function structure(actor) {
     ai: configured(),
     businesses: businesses.rows.map((b) => ({
       ...b,
-      mine: actor.memberships.has(b.id),
-      can_label: mayLabel(actor, b.id),
-      can_manage: managesBusiness(actor, b.id),
+      mine: actor.memberships.has(b.id) || !!actor.editorOf?.has(b.id), // a department editor sees the business like a member
+      can_label: mayLabel(actor, b.id) || !!actor.editorOf?.has(b.id),
+      can_manage: managesBusiness(actor, b.id) || !!actor.editorOf?.has(b.id),
       departments: departments.rows.filter((d) => d.business_id === b.id).map((d) => ({
         ...d,
         members: members.rows.filter((m) => m.department_id === d.id).map((m) => ({ id: m.user_id, name: m.name, is_manager: m.is_manager })),

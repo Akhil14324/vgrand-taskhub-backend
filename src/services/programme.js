@@ -240,16 +240,26 @@ async function listActivities(programmeId, filters = {}) {
   return { activities: rows, floors: [...floors.values()], departments: g.departments, blocks: g.blocks.map((b) => ({ id: b.id, key: b.key, name: b.name, department_id: b.department_id })) };
 }
 
-/** What each predecessor still has to do before this one may start, driving one first (the one that sets the early start). */
-function blockingPreds(a, g, byId) {
+/**
+ * What each predecessor still has to do before this one may start, the one that sets the early date first. A milestone
+ * that is not a task of its own (the data date, "structure complete") is only a marker: what waits for it waits for what
+ * is still open before it, so it never shows as a blocker itself.
+ */
+function blockingPreds(a, g, byId, seen = new Set()) {
   const out = [];
   for (const l of g.links.filter((x) => x.succ_id === a.id)) {
     const p = byId.get(l.pred_id);
-    if (!p) continue;
-    if (l.type === 'FS' && p.status !== 'done') out.push({ pred: p, link: l });
+    if (!p || seen.has(p.id)) continue;
+    if (p.kind === 'milestone' && !p.todo_id) {
+      if (p.status === 'done') continue;
+      seen.add(p.id);
+      for (const inner of blockingPreds(p, g, byId, seen)) out.push({ pred: inner.pred, link: l });
+    } else if (l.type === 'FS' && p.status !== 'done') out.push({ pred: p, link: l });
     else if (l.type === 'SS' && p.status === 'open') out.push({ pred: p, link: l });
   }
-  return out.sort((x, y) => (day(y.pred.early_finish) || '').localeCompare(day(x.pred.early_finish) || ''));
+  const uniq = new Map();
+  for (const b of out) if (!uniq.has(b.pred.id)) uniq.set(b.pred.id, b);
+  return [...uniq.values()].sort((x, y) => (day(y.pred.early_finish) || '').localeCompare(day(x.pred.early_finish) || ''));
 }
 
 async function whyBlocked(programmeId, activityId, { depth = 2 } = {}) {
