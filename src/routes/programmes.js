@@ -99,13 +99,16 @@ router.get('/:id/links', h(async (req) => {
   return (await require('../db').query('SELECT pred_id AS pred, succ_id AS succ, type, lag_days AS lag FROM programme_links WHERE programme_id = $1', [pid(req)])).rows;
 }));
 router.get('/:id/checks', h(async (req) => extras.listChecks(req.actor, pid(req), req.query)));
+router.post('/:id/checks', h(async (req) => extras.addCheck(req.actor, pid(req), req.body || {})));
 router.patch('/:id/checks/:cid', h(async (req) => extras.patchCheck(req.actor, pid(req), parseInt(req.params.cid, 10), req.body || {})));
 router.get('/:id/long-lead', h(async (req) => extras.listLongLead(req.actor, pid(req))));
+router.post('/:id/long-lead', h(async (req) => extras.addLongLead(req.actor, pid(req), req.body || {})));
 router.patch('/:id/long-lead/:lid', h(async (req) => extras.patchLongLead(req.actor, pid(req), parseInt(req.params.lid, 10), req.body || {})));
 router.get('/:id/issues', h(async (req) => extras.listIssues(req.actor, pid(req))));
 router.post('/:id/issues', h(async (req) => extras.addIssue(req.actor, pid(req), req.body || {})));
 router.patch('/:id/issues/:iid', h(async (req) => extras.patchIssue(req.actor, pid(req), parseInt(req.params.iid, 10), req.body || {})));
 router.get('/:id/conflicts', h(async (req) => extras.listConflicts(req.actor, pid(req))));
+router.post('/:id/conflicts', h(async (req) => extras.addConflict(req.actor, pid(req), req.body || {})));
 router.patch('/:id/conflicts/:cid', h(async (req) => extras.resolveConflict(req.actor, pid(req), parseInt(req.params.cid, 10), req.body || {})));
 router.get('/:id/proposals', h(async (req) => prog.proposals(req.actor, pid(req))));
 router.post('/:id/proposals/apply', h(async (req) => prog.applyProposals(req.actor, pid(req), (req.body?.ids || []).map(Number))));

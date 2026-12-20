@@ -54,3 +54,7 @@ Early opening 2027-09-23, 14 working days of float, 65 critical steps. Blood sto
 ## Fixing and removing a step (2026-12-20)
 
 `PATCH /api/programmes/:id/activities/:aid` also takes `name`, `kind` (not to or from a milestone), `floor_code` (empty clears it), and `department_id` with `category_todo_id` (the task moves under that category and goes to the end of it). The task's title follows the name. `DELETE /api/programmes/:id/activities/:aid?reconnect=false|true` (default true) takes the step out: its task goes to the recycle bin, every step before it is linked finish-to-start to every step after it, and the plan is worked out again. Refused for milestones and the opening (400) and for finished steps (409 `already_done`). Leadership and department editors only. Checked by `network:check partH`.
+
+## Adding orders, checks and conflicts (2026-12-20)
+
+`POST /api/programmes/:id/long-lead { item, need_on | need_on_activity_id, lead_weeks?, order_by?, category_todo_id?, notes? }` (code L01, L02 ...; order-by is need date less lead weeks when not given, and labelled an estimate), `POST /api/programmes/:id/checks { title, due_on?, gate_activity_id?, template_id?, floor_code?, notes? }` (key CHK.n; due date defaults to the gate step's latest start), `POST /api/programmes/:id/conflicts { title, detail?, todo_ids? }` (code K1, K2 ...). Leadership and department editors only. `POST /issues` (drawing points) already existed. Checked by `network:check partH`.
