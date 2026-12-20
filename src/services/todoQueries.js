@@ -161,6 +161,16 @@ const VISIBLE = `(tm.user_id IS NOT NULL OR 0 = ANY($3::int[]) OR (t.business_id
     AND (t.review_state <> 'rejected' OR $2::boolean OR t.business_id = ANY($4::int[]))))`;
 
 /**
+ * Department tasks stay off personal lists (Part G4 of the hospital brief): a task in a department of a business that has
+ * department editors, or anything under one, never shows in My work, Top three, personal boards, today and inbox lists,
+ * carry-forward or personal reminders, whoever is set as its lead. They show in Departments, the road to opening, search,
+ * the assistant and the daily brief. Businesses without department editors are not affected.
+ */
+const NOT_DEPT_TASK = (a = 't') => `NOT (${a}.business_id IS NOT NULL
+    AND EXISTS (SELECT 1 FROM department_editors de WHERE de.business_id = ${a}.business_id)
+    AND hierarchy_task_department(${a}.id) IS NOT NULL)`;
+
+/**
  * Decorated rows for a viewer. `where` may use $5 and up; `tail` is appended (ORDER BY / LIMIT).
  * Pass `listOnly: true` to see only what is on the viewer's own list.
  * `dumped`: 'hide' (default) leaves out what the viewer sent to their Dump, 'only' returns just that, 'any' both.
@@ -168,11 +178,11 @@ const VISIBLE = `(tm.user_id IS NOT NULL OR 0 = ANY($3::int[]) OR (t.business_id
 const DUMPED = { hide: 'tm.dumped_at IS NULL', only: 'tm.dumped_at IS NOT NULL', any: 'TRUE' };
 // Following a to-do I handed to someone (migration 064): hidden from normal lists, returned on request.
 const WATCHING = { hide: 'tm.watching IS NOT TRUE', only: 'tm.watching IS TRUE', any: 'TRUE' };
-async function listTodos(userId, { where = 'TRUE', params = [], tail = '', actor = null, listOnly = false, seeAll = false, dumped = 'hide', watching = 'hide' } = {}) {
+async function listTodos(userId, { where = 'TRUE', params = [], tail = '', actor = null, listOnly = false, seeAll = false, dumped = 'hide', watching = 'hide', personal = false } = {}) {
   const a = actor || await loadActor(userId);
   const viewer = listOnly ? listOnlyParams(userId) : await viewerParams(userId, a, seeAll);
   const result = await db.query(
-    `${TODO_SELECT} WHERE ${VISIBLE} AND ${DUMPED[dumped] || DUMPED.hide} AND ${WATCHING[watching] || WATCHING.hide} AND (${where}) ${tail}`,
+    `${TODO_SELECT} WHERE ${VISIBLE} AND ${DUMPED[dumped] || DUMPED.hide} AND ${WATCHING[watching] || WATCHING.hide} AND (${where})${personal ? ` AND ${NOT_DEPT_TASK('t')}` : ''} ${tail}`,
     [...viewer, ...params]
   );
   return result.rows.map((row) => decorateTodo(row, a));
@@ -250,6 +260,7 @@ async function heightOf(todoId) {
 }
 
 module.exports = {
+  NOT_DEPT_TASK,
   TODO_SELECT,
   VISIBLE,
   listTodos,

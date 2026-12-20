@@ -160,7 +160,7 @@ async function centreFor(actor, { scope, businessId, departmentId, personId } = 
 
 /** Business ids whose vendors this person may see and use: their own businesses (level 0: all). */
 function vendorScope(actor) {
-  return actor.global === 0 ? null : [...actor.memberships.keys()];
+  return actor.global === 0 ? null : [...new Set([...actor.memberships.keys(), ...(actor.editorOf || [])])];
 }
 
 /** The companies this person can file vendors under: { id, name }. */
@@ -196,7 +196,7 @@ async function listVendors(actor, { q, businessId, includeArchived = false } = {
 function mayUseVendor(actor, vendor) {
   if (!vendor) return false;
   if (actor.global === 0) return true;
-  if (vendor.business_id) return actor.memberships.has(Number(vendor.business_id));
+  if (vendor.business_id) return actor.memberships.has(Number(vendor.business_id)) || !!actor.editorOf?.has(Number(vendor.business_id));
   return vendor.created_by === actor.id;
 }
 

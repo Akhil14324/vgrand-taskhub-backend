@@ -10,6 +10,7 @@ const { businessHealth } = require('../services/insights');
 const { atRisk } = require('../services/risk');
 const { callApi, mustCall } = require('../services/automation/internalApi');
 const { DOCUMENT_TOOLS, DOCUMENT_NAMES, DOCUMENT_RULES, runDocumentTool } = require('../services/knowledge/tools');
+const { PROGRAMME_TOOLS, PROGRAMME_NAMES, PROGRAMME_RULES, runProgrammeTool } = require('../services/programmeTools');
 
 // /api/assistant: a chief of staff you can talk to. It answers from the person's own view of the data and
 // never changes anything on its own: changes come back as proposals the person confirms, and are then made
@@ -39,6 +40,8 @@ const READ_TOOLS = [
   fn('recall', 'Search the company memory (to-dos, comments, updates, meeting summaries and decisions) to answer "what did we decide / who did / when did" questions.', { question: { type: 'string' } }, ['question']),
   // Google Drive documents: quotations, floor plans, BOQs, the bank report (services/knowledge).
   ...DOCUMENT_TOOLS,
+  // The hospital's road to opening (services/programme.js): schedule, sequence, what blocks what, cost of delay.
+  ...PROGRAMME_TOOLS,
 ];
 
 const WRITE_TOOLS = [
@@ -126,6 +129,7 @@ async function recall(actor, question) {
 
 async function runRead(actor, name, args, sources) {
   if (DOCUMENT_NAMES.has(name)) return runDocumentTool(actor, name, args, sources);
+  if (PROGRAMME_NAMES.has(name)) return runProgrammeTool(actor, name, args);
   switch (name) {
     case 'search_todos': return searchTodos(actor, args);
     case 'my_plan': return (await callApi(actor.id, 'GET', '/plan')).data;
@@ -165,7 +169,7 @@ function systemPrompt(actor) {
     + 'For several changes, call the tool several times. Reply in short plain sentences with no markdown, no lists of ids, as if speaking aloud. '
     + 'When you proposed changes, say briefly what you propose and that it needs their OK. If something is not possible or not allowed, say so plainly. '
     + 'Dates are YYYY-MM-DD when calling tools; turn "tomorrow" or "next Friday" into real dates from today. '
-    + `${DOCUMENT_RULES} Recall stays the tool for tasks, comments and meetings; use it together with the document tools when a question needs both. When you used documents, end with their file names (the app shows each one as a tappable Drive link under your answer).`;
+    + `${DOCUMENT_RULES} ${PROGRAMME_RULES} Recall stays the tool for tasks, comments and meetings; use it together with the document tools when a question needs both. When you used documents, end with their file names (the app shows each one as a tappable Drive link under your answer).`;
 }
 
 // POST /api/assistant/chat — { messages: [{ role: 'user' | 'assistant', content }] } -> { reply, proposals: [{ tool, args, summary }], sources: [{ file_id, name, link, kind }] }

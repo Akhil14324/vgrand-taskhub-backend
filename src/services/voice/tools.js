@@ -27,6 +27,7 @@ const AREA = {
 };
 
 const { DOCUMENT_TOOLS, DOCUMENT_NAMES, runDocumentTool } = require('../knowledge/tools');
+const { PROGRAMME_TOOLS, PROGRAMME_NAMES, runProgrammeTool } = require('../programmeTools');
 
 const READ_TOOLS = [
   fn('my_day', 'The person\'s work to do now: the top 3 tasks they can start, in the order My Work gives (real priorities, deadlines, dependencies, and work that holds up others first). Only those 3 are shown and read; the rest wait in the queue. Use it for a general "what are my tasks", "what should I do", "what work is pending", "plan my day", "whom should I call", and with `area` / `section` for the same question about one department, company, board, goal, work category or part of their work ("what is pending in Hospital?", "what should we do next in Construction?", "next plans in Architecture", "my to-dos"). Pass all: true only when the person asks for all / every task. For a specific kind of task (today\'s, overdue, high priority, this week...) use find_tasks with that `which` instead.', {
@@ -47,6 +48,7 @@ const READ_TOOLS = [
   fn('department_goals', 'Department goals and how far along they are.'),
   fn('find_person', 'Look up a colleague by name.', { name: { type: 'string' } }, ['name']),
   ...DOCUMENT_TOOLS,
+  ...PROGRAMME_TOOLS,
   fn('set_language', 'Remember the language the person wants to talk in, or "auto" to follow whatever they speak. No confirmation needed.', {
     lang: { type: 'string', enum: [...Object.keys(LANGS), 'auto'] },
   }, ['lang']),
@@ -805,6 +807,7 @@ async function topThreeFor(ctx, args = {}) {
 
 async function runRead(ctx, name, args) {
   if (DOCUMENT_NAMES.has(name)) return runDocumentTool(ctx.actor, name, args, ctx.sources);
+  if (PROGRAMME_NAMES.has(name)) return runProgrammeTool(ctx.actor, name, args);
   const listTool = name === 'my_day' || name === 'find_tasks';
   const named = listTool && !!(args?.area || args?.section) && !args?.person && !args?.words;
   // A named kind of list ("today's tasks", "pending tasks"...): only those tasks, whichever list tool the AI chose.

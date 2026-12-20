@@ -170,6 +170,8 @@ async function finishTodo(existing, actor, { doneBy = actor.id, reviewed = false
   await clearWarnings(existing.id);
   await logEvent({ ...evt, kind: 'completed', meta: snapshot });
   await releaseDependents(existing.id, actor);
+  // A task that is a step of a programme (the hospital's road to opening) finishes its activity too. Never blocks a tick.
+  await require('./programme').onTodoDone(existing.id, actor);
   return null;
 }
 
@@ -203,6 +205,7 @@ async function reopenTodo(existing, actor) {
   );
   await setStatus(existing.id, target);
   await logEvent({ todoId: existing.id, userId: actor.id, subjectId: existing.assignee_id, kind: 'reopened', to: target });
+  await require('./programme').onTodoReopened(existing.id, actor);
 
   let parentId = existing.parent_id;
   while (parentId) {

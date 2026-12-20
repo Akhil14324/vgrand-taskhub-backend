@@ -5,9 +5,10 @@ const { isLeader, managesBusiness } = require('../utils/org');
  * anyone in the business, and leadership, can see it; managers of the business, and leadership, plan it.
  */
 function accessFor(actor, businessId) {
+  const editor = !!actor.editorOf?.has(Number(businessId)); // a department editor (migration 115) sees and manages it
   return {
-    view: isLeader(actor) || actor.memberships.has(businessId),
-    manage: isLeader(actor) || managesBusiness(actor, businessId),
+    view: isLeader(actor) || actor.memberships.has(businessId) || editor,
+    manage: isLeader(actor) || managesBusiness(actor, businessId) || editor,
   };
 }
 

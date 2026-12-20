@@ -13,7 +13,8 @@
     "test": "node --test",
     "knowledge:sync": "node src/scripts/knowledge.js sync",
     "knowledge:reindex": "node src/scripts/knowledge.js reindex",
-    "knowledge:check": "node src/scripts/knowledgeFixture.js"
+    "knowledge:check": "node src/scripts/knowledgeFixture.js",
+    "network:check": "bash scripts/network-check.sh"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",

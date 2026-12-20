@@ -31,6 +31,8 @@ const knowledgeRoutes = require('./routes/knowledge');
 const voiceRoutes = require('./routes/voice');
 const reportRoutes = require('./routes/reports');
 const departmentRoutes = require('./routes/departments');
+const programmeRoutes = require('./routes/programmes');
+const departmentToolRoutes = require('./routes/departmentTools');
 const hierarchyRoutes = require('./routes/hierarchy');
 const monitorRoutes = require('./routes/monitor');
 const orgRoutes = require('./routes/org');
@@ -66,6 +68,7 @@ const { scheduleProcessAlerts } = require('./jobs/processAlerts');
 const { scheduleWorkflowAlerts } = require('./jobs/workflowAlerts');
 const { scheduleCarryForward } = require('./jobs/carryForward');
 const { scheduleKnowledgeSync } = require('./jobs/knowledgeSync');
+const { scheduleProgrammeLookahead } = require('./jobs/programmeLookahead');
 const { installUsageLog } = require('./services/knowledge/usage');
 const { scheduleFocusQueue } = require('./jobs/focusQueue');
 const carryRoutes = require('./routes/carry');
@@ -253,6 +256,8 @@ app.use('/api/departments/analyze', rateLimit({ windowMs: 15 * 60 * 1000, max: 6
 // Only suggestions that ask the AI are counted; the free ones typed against as a task is written are not.
 app.use('/api/departments/suggest', rateLimit({ windowMs: 15 * 60 * 1000, max: 60, skip: (req) => !req.body?.ai, standardHeaders: true, legacyHeaders: false, message: { error: 'Too many AI requests. Try again in a few minutes.' } }));
 app.use('/api/departments', departmentRoutes);
+app.use('/api/department-tools', rateLimit({ windowMs: 15 * 60 * 1000, max: 800, standardHeaders: true, legacyHeaders: false, message: { error: 'Too many requests. Try again in a few minutes.' } }), departmentToolRoutes);
+app.use('/api/programmes', rateLimit({ windowMs: 15 * 60 * 1000, max: 600, standardHeaders: true, legacyHeaders: false, message: { error: 'Too many requests. Try again in a few minutes.' } }), programmeRoutes);
 app.use('/api/hierarchy', hierarchyRoutes);
 app.use('/api/monitor', monitorRoutes);
 app.use('/api/engage', engageRoutes);
@@ -342,6 +347,7 @@ if (require.main === module) {
       scheduleWorkflowAlerts();
       scheduleCarryForward();
       scheduleKnowledgeSync();
+      scheduleProgrammeLookahead();
       scheduleFocusQueue();
       scheduleDailyBrief();
       scheduleErpApprovals();

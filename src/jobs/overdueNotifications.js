@@ -1,4 +1,5 @@
 const db = require('../db');
+const { NOT_DEPT_TASK } = require('../services/todoQueries');
 const { formatOverdueMessage } = require('../utils/dates');
 const { notify } = require('../utils/notify');
 const { levelWithDesignation } = require('../utils/org');
@@ -24,7 +25,7 @@ async function sendOverdueNotifications() {
               b.name AS business_name
        FROM todos t
        JOIN businesses b ON b.id = t.business_id
-       WHERE t.due_date < CURRENT_DATE
+       WHERE ${NOT_DEPT_TASK('t')} AND t.due_date < CURRENT_DATE
          AND t.is_done = FALSE
          AND t.status NOT IN ('done', 'on_hold', 'in_review')
          AND t.review_state = 'accepted'
