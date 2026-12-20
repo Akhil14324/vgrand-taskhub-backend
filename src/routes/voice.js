@@ -161,7 +161,7 @@ router.post('/turn', authenticate, async (req, res, next) => {
       heardLang: heardLang || (!text && b.lang_hint ? normalizeLang(b.lang_hint) : null), event, attachmentIds: fileIdsOf(b.attachment_ids),
       activeTask: parseInt(b.active_task, 10) || null, // the card being explained or shown alone: "this task"
       call: (method, path, body) => callApi(req.user.id, method, path, body),
-      chat: ({ messages, tools }) => chatTools({ messages, tools, temperature: 0.2, maxTokens: 700 }),
+      chat: ({ messages, tools }) => chatTools({ messages, tools, temperature: 0.2, maxTokens: 700, purpose: 'voice' }),
     });
     res.json(await withAudio(out, wantSpeech, rate));
   } catch (err) {

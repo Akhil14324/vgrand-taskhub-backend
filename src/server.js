@@ -27,6 +27,7 @@ const dumpRoutes = require('./routes/dump');
 const planRoutes = require('./routes/plan');
 const workflowRoutes = require('./routes/workflows');
 const assistantRoutes = require('./routes/assistant');
+const knowledgeRoutes = require('./routes/knowledge');
 const voiceRoutes = require('./routes/voice');
 const reportRoutes = require('./routes/reports');
 const departmentRoutes = require('./routes/departments');
@@ -64,6 +65,8 @@ const taskPoolRoutes = require('./routes/taskPool');
 const { scheduleProcessAlerts } = require('./jobs/processAlerts');
 const { scheduleWorkflowAlerts } = require('./jobs/workflowAlerts');
 const { scheduleCarryForward } = require('./jobs/carryForward');
+const { scheduleKnowledgeSync } = require('./jobs/knowledgeSync');
+const { installUsageLog } = require('./services/knowledge/usage');
 const { scheduleFocusQueue } = require('./jobs/focusQueue');
 const carryRoutes = require('./routes/carry');
 const { scheduleDailyBrief } = require('./jobs/dailyBrief');
@@ -102,6 +105,7 @@ if (!JWT_SECRET || JWT_SECRET.length < 32 || JWT_SECRET === 'change-this-to-a-st
 }
 
 const app = express();
+installUsageLog(); // what indexing and document answers cost goes to ai_usage
 app.set('trust proxy', 1);
 
 const allowedOrigins = (process.env.CLIENT_URL || 'http://localhost:5173')
@@ -242,6 +246,7 @@ app.use('/api/workflows', workflowRoutes);
 app.use('/api/pool', taskPoolRoutes);
 app.use('/api/assistant', rateLimit({ windowMs: 15 * 60 * 1000, max: 120, standardHeaders: true, legacyHeaders: false, message: { error: 'Too many requests to the assistant. Try again in a few minutes.' } }), assistantRoutes);
 // The voice assistant's own tools call /api/voice/internal/* through the loopback, which the limiter already skips.
+app.use('/api/knowledge', rateLimit({ windowMs: 15 * 60 * 1000, max: 120, standardHeaders: true, legacyHeaders: false, message: { error: 'Too many requests. Try again in a few minutes.' } }), knowledgeRoutes);
 app.use('/api/voice', rateLimit({ windowMs: 15 * 60 * 1000, max: 300, skip: (req) => isInternal(req), keyGenerator: (req) => { const id = callerId(req); return id ? `u:${id}` : req.ip; }, standardHeaders: true, legacyHeaders: false, message: { error: 'Too many voice requests. Try again in a few minutes.' } }), voiceRoutes);
 app.use('/api/reports', reportRoutes);
 app.use('/api/departments/analyze', rateLimit({ windowMs: 15 * 60 * 1000, max: 60, standardHeaders: true, legacyHeaders: false, message: { error: 'Too many analysis requests. Try again in a few minutes.' } }));
@@ -336,6 +341,7 @@ if (require.main === module) {
       scheduleProcessAlerts();
       scheduleWorkflowAlerts();
       scheduleCarryForward();
+      scheduleKnowledgeSync();
       scheduleFocusQueue();
       scheduleDailyBrief();
       scheduleErpApprovals();

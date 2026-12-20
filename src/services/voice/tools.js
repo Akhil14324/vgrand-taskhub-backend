@@ -26,6 +26,8 @@ const AREA = {
   section: { type: 'string', enum: ['my_todos', 'assigned', 'vendor_followups', 'everything'], description: 'a part of their own work they named: my_todos = their personal to-do list; assigned = tasks someone gave them; vendor_followups = vendor / contractor follow-ups; everything = all their own work again ("my tasks", "overall"), leaving a place talked about before' },
 };
 
+const { DOCUMENT_TOOLS, DOCUMENT_NAMES, runDocumentTool } = require('../knowledge/tools');
+
 const READ_TOOLS = [
   fn('my_day', 'The person\'s work to do now: the top 3 tasks they can start, in the order My Work gives (real priorities, deadlines, dependencies, and work that holds up others first). Only those 3 are shown and read; the rest wait in the queue. Use it for a general "what are my tasks", "what should I do", "what work is pending", "plan my day", "whom should I call", and with `area` / `section` for the same question about one department, company, board, goal, work category or part of their work ("what is pending in Hospital?", "what should we do next in Construction?", "next plans in Architecture", "my to-dos"). Pass all: true only when the person asks for all / every task. For a specific kind of task (today\'s, overdue, high priority, this week...) use find_tasks with that `which` instead.', {
     all: { type: 'boolean', description: 'only when the person asked for all of their tasks, not just the top ones' },
@@ -44,6 +46,7 @@ const READ_TOOLS = [
   fn('vendor_followups', 'Vendor and contractor follow-ups: who to call, what is overdue, meetings, what they hold up.'),
   fn('department_goals', 'Department goals and how far along they are.'),
   fn('find_person', 'Look up a colleague by name.', { name: { type: 'string' } }, ['name']),
+  ...DOCUMENT_TOOLS,
   fn('set_language', 'Remember the language the person wants to talk in, or "auto" to follow whatever they speak. No confirmation needed.', {
     lang: { type: 'string', enum: [...Object.keys(LANGS), 'auto'] },
   }, ['lang']),
@@ -801,6 +804,7 @@ async function topThreeFor(ctx, args = {}) {
 }
 
 async function runRead(ctx, name, args) {
+  if (DOCUMENT_NAMES.has(name)) return runDocumentTool(ctx.actor, name, args, ctx.sources);
   const listTool = name === 'my_day' || name === 'find_tasks';
   const named = listTool && !!(args?.area || args?.section) && !args?.person && !args?.words;
   // A named kind of list ("today's tasks", "pending tasks"...): only those tasks, whichever list tool the AI chose.
