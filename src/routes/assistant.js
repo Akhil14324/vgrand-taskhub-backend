@@ -9,6 +9,7 @@ const { chatTools, configured } = require('../utils/openai');
 const { businessHealth } = require('../services/insights');
 const { atRisk } = require('../services/risk');
 const { callApi, mustCall } = require('../services/automation/internalApi');
+const { DOCUMENT_TOOLS, DOCUMENT_NAMES, DOCUMENT_RULES, runDocumentTool } = require('../services/knowledge/tools');
 
 // /api/assistant: a chief of staff you can talk to. It answers from the person's own view of the data and
 // never changes anything on its own: changes come back as proposals the person confirms, and are then made
@@ -36,6 +37,8 @@ const READ_TOOLS = [
   fn('team_status', 'How each business is doing this week (leaders only): finished, open, overdue, stuck.'),
   fn('find_person', 'Look up a colleague by name or username.', { name: { type: 'string' } }, ['name']),
   fn('recall', 'Search the company memory (to-dos, comments, updates, meeting summaries and decisions) to answer "what did we decide / who did / when did" questions.', { question: { type: 'string' } }, ['question']),
+  // Google Drive documents: quotations, floor plans, BOQs, the bank report (services/knowledge).
+  ...DOCUMENT_TOOLS,
 ];
 
 const WRITE_TOOLS = [
@@ -121,7 +124,8 @@ async function recall(actor, question) {
   }));
 }
 
-async function runRead(actor, name, args) {
+async function runRead(actor, name, args, sources) {
+  if (DOCUMENT_NAMES.has(name)) return runDocumentTool(actor, name, args, sources);
   switch (name) {
     case 'search_todos': return searchTodos(actor, args);
     case 'my_plan': return (await callApi(actor.id, 'GET', '/plan')).data;
@@ -160,10 +164,11 @@ function systemPrompt(actor) {
     + 'You cannot change anything yourself: to create, move, complete, assign, comment or add steps, call the matching tool, which only PROPOSES the change for the person to confirm. '
     + 'For several changes, call the tool several times. Reply in short plain sentences with no markdown, no lists of ids, as if speaking aloud. '
     + 'When you proposed changes, say briefly what you propose and that it needs their OK. If something is not possible or not allowed, say so plainly. '
-    + 'Dates are YYYY-MM-DD when calling tools; turn "tomorrow" or "next Friday" into real dates from today.';
+    + 'Dates are YYYY-MM-DD when calling tools; turn "tomorrow" or "next Friday" into real dates from today. '
+    + `${DOCUMENT_RULES} Recall stays the tool for tasks, comments and meetings; use it together with the document tools when a question needs both. When you used documents, end with their file names (the app shows each one as a tappable Drive link under your answer).`;
 }
 
-// POST /api/assistant/chat — { messages: [{ role: 'user' | 'assistant', content }] } -> { reply, proposals: [{ tool, args, summary }] }
+// POST /api/assistant/chat — { messages: [{ role: 'user' | 'assistant', content }] } -> { reply, proposals: [{ tool, args, summary }], sources: [{ file_id, name, link, kind }] }
 router.post('/chat', authenticate, async (req, res, next) => {
   try {
     if (!configured()) return res.status(503).json({ error: 'The assistant is not switched on yet. Ask the owner to add the OpenAI key.' });
@@ -175,9 +180,10 @@ router.post('/chat', authenticate, async (req, res, next) => {
 
     const messages = [{ role: 'system', content: systemPrompt(actor) }, ...history];
     const proposals = [];
+    const sources = [];
     let reply = '';
     for (let turn = 0; turn < 6; turn += 1) {
-      const msg = await chatTools({ messages, tools: [...READ_TOOLS, ...WRITE_TOOLS] });
+      const msg = await chatTools({ messages, tools: [...READ_TOOLS, ...WRITE_TOOLS], purpose: 'assistant' });
       if (!msg.tool_calls || !msg.tool_calls.length) { reply = String(msg.content || '').trim(); break; }
       messages.push({ role: 'assistant', content: msg.content || null, tool_calls: msg.tool_calls });
       for (const call of msg.tool_calls) {
@@ -189,16 +195,16 @@ router.post('/chat', authenticate, async (req, res, next) => {
             proposals.push({ tool: call.function.name, args, summary: await describe(actor, call.function.name, args) });
             result = { status: 'proposed, waiting for the person to confirm' };
           } else {
-            result = await runRead(actor, call.function.name, args);
+            result = await runRead(actor, call.function.name, args, sources);
           }
         } catch (err) {
           result = { error: err.message };
         }
-        messages.push({ role: 'tool', tool_call_id: call.id, content: JSON.stringify(result).slice(0, 12000) });
+        messages.push({ role: 'tool', tool_call_id: call.id, content: JSON.stringify(result).slice(0, call.function.name === 'open_document' ? 56000 : 14000) });
       }
     }
     if (!reply) reply = proposals.length ? 'Here is what I would do. Please check it.' : 'I could not work that out. Try asking another way.';
-    res.json({ reply, proposals });
+    res.json({ reply, proposals, sources });
   } catch (err) {
     if (err.status) return res.status(err.status).json({ error: err.message });
     next(err);

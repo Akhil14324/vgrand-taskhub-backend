@@ -113,6 +113,7 @@ function systemPrompt({ actor, lang, focus, pending }) {
     'NEW TASKS: "add / create / new task" (కొత్త పని, नया काम) is always create_task, also when it names a day ("tomorrow"); a reminder only when they say remind. A new task needs only three things: what it is, the due day, and how urgent. Ask only for the ones the person did not say, together in one short question (for example "How urgent is it?" when they gave the work and the day). Never ask for a time of day, a reminder, or who it is for (it is for the speaker unless they named someone), and never ask to confirm something they already said ("tomorrow" is the due day). Once you have those three (or they said there is no date or it does not matter), call create_task straight away: it reads the task back with the Yes/No buttons.',
     'DAILY REPORT: "submit / send my daily report" is submit_daily_report. Call it straight away, with `notes` only when they said what they did.',
     'CHANGES: calling a change tool does NOT make the change; it prepares it and the person must say yes. So when the person asks for a change and you have what it needs, CALL THE TOOL STRAIGHT AWAY. Never ask "shall I…?" in your own words before calling it: the Yes/No buttons only appear for a change the tool has prepared. After calling one, read back its summary in the person\'s language as one short question (for example "Mark Collect cement quotation as done?"). Never say a change is done unless a tool result says status done. If a result says failed or not allowed, say so simply and offer what they can do instead. One change at a time.',
+    'DOCUMENTS: for questions about quotes, prices, vendors, floor plans, the BOQ, the bank report (DPR) or agreements, call search_documents first (open_document for a whole file, list_documents for what exists). Never invent a number: say amounts exactly as the file gives them, with or without GST as written. Say the file names you used in a few words (the app shows them with links on the screen). If two files disagree, say so. If nothing is found, say which words you searched. Document answers are read aloud, so keep them short.',
     'If a tool says the person may not do something, never look for another way around it.',
     list ? `Tasks just talked about (already on the screen): ${list}.` : '',
     focus.scope && focus.scope.label ? `Place talked about: ${focus.scope.label} (follow-ups without a place stay there).` : '',
@@ -236,7 +237,7 @@ async function turn(opts) {
     s.lang = lang;
 
     const ctx = {
-      actor, focus: s.focus, call: opts.call, show: null, heard,
+      actor, focus: s.focus, call: opts.call, show: null, heard, sources: [],
       listKind: listKind(heard) || (teluguInOtherLetters ? listKind(romanize(heard)) : null),
       wantsAll: wantsAll(heard),
       setLanguage: async (value) => {
@@ -415,7 +416,7 @@ async function turn(opts) {
           }
         }
         if (process.env.VOICE_DEBUG === '1') console.log(`[voice]   -> ${JSON.stringify(out ?? null).slice(0, 300)}`);
-        messages.push({ role: 'tool', tool_call_id: callItem.id, content: JSON.stringify(out ?? null).slice(0, 12000) });
+        messages.push({ role: 'tool', tool_call_id: callItem.id, content: JSON.stringify(out ?? null).slice(0, name === 'open_document' ? 56000 : 14000) });
       }
       if (step === MAX_STEPS - 1) messages.push({ role: 'system', content: 'Answer the person now with what you have.' });
     }
@@ -449,6 +450,7 @@ async function turn(opts) {
       lang: s.lang,
       pending: s.pending ? { id: s.pending.id, summary: s.pending.summary, tool: s.pending.tool, files: s.pending.files || null } : null,
       show: ctx.show || null,
+      sources: ctx.sources,
       result: result ? { ok: !!result.ok, status: result.status || (result.ok ? 'done' : 'failed'), todo_id: result.todo_id || null } : null,
       focus: (s.focus.list || []).slice(0, 8),
       active: !!s.focus.active,
