@@ -198,6 +198,11 @@ async function savePayment(actor, programmeId, id, body) {
   if (!id) {
     if (!String(body.package || '').trim()) throw httpError(400, 'Name the package');
     const r = await db.query(`INSERT INTO programme_payment_milestones (programme_id, package, activity_id, vendor_id, percent, amount, notes) VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id`, [programmeId, ...f]);
+    // The work that triggers it may already be done: it is due at once.
+    if (f[1]) {
+      const done = (await db.query(`SELECT 1 FROM programme_activities WHERE id = $1 AND status = 'done'`, [f[1]])).rowCount;
+      if (done) await paymentsDue(programmeId, f[1], actor.id);
+    }
     return { id: r.rows[0].id };
   }
   const set = []; const vals = [id, programmeId];
