@@ -39,6 +39,36 @@ async function listChecks(actor, programmeId, { floor, status } = {}) {
   }));
 }
 
+const isDate = (v) => typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v);
+const addDays = (dateStr, n) => toStr(toNum(dateStr) + n);
+
+/**
+ * Add a check the plan missed (a pour checklist for a new floor, a pressure test). It can be tied to the step it must
+ * be done before (`gate_activity_id`) and to a floor; with a check type (`template_id`) it also says what happens if it is missed.
+ * body: { title, due_on?, gate_activity_id?, template_id?, floor_code?, notes? }. Leadership and department editors.
+ */
+async function addCheck(actor, programmeId, body = {}) {
+  const info = await prog.forActor(actor, programmeId); lead(info);
+  const title = String(body.title || '').trim().slice(0, 300);
+  if (!title) throw httpError(400, 'Give the check a name');
+  const gate = body.gate_activity_id ? (await db.query('SELECT id, late_start, early_start FROM programme_activities WHERE id = $1 AND programme_id = $2', [parseInt(body.gate_activity_id, 10) || 0, programmeId])).rows[0] : null;
+  if (body.gate_activity_id && !gate) throw httpError(404, 'That step is not in this plan');
+  const tpl = body.template_id ? (await db.query('SELECT id FROM programme_check_templates WHERE id = $1 AND programme_id = $2', [parseInt(body.template_id, 10) || 0, programmeId])).rows[0] : null;
+  if (body.template_id && !tpl) throw httpError(404, 'That check type is not in this plan');
+  const floor = body.floor_code ? (await db.query('SELECT id FROM programme_floors WHERE programme_id = $1 AND code = $2', [programmeId, String(body.floor_code)])).rows[0] : null;
+  if (body.floor_code && !floor) throw httpError(400, 'That floor is not in this plan');
+  if (body.due_on && !isDate(body.due_on)) throw httpError(400, 'Write the date as YYYY-MM-DD');
+  const due = body.due_on || (gate && prog.day(gate.late_start)) || null;
+  if (!due) throw httpError(400, 'Say when it is due, or the step it must be done before');
+  const n = (await db.query(`SELECT COALESCE(MAX(SUBSTRING(key FROM 5)::int), 0) + 1 AS n FROM programme_checks WHERE programme_id = $1 AND key ~ '^CHK\\.[0-9]+$'`, [programmeId])).rows[0].n;
+  const r = await db.query(
+    `INSERT INTO programme_checks (programme_id, key, template_id, floor_id, title, gate_activity_id, due_on, notes) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id, key`,
+    [programmeId, `CHK.${n}`, tpl ? tpl.id : null, floor ? floor.id : null, title, gate ? gate.id : null, due, String(body.notes || '').slice(0, 2000) || null]);
+  await prog.logEvent(programmeId, 'check_added', r.rows[0].id, { title, due, gate: gate ? gate.id : null }, actor.id);
+  await prog.announce(programmeId, 'check', { checkId: r.rows[0].id });
+  return { id: r.rows[0].id, key: r.rows[0].key, due_on: due };
+}
+
 async function patchCheck(actor, programmeId, checkId, body) {
   const info = await prog.forActor(actor, programmeId);
   const c = (await db.query(
@@ -89,6 +119,34 @@ async function listLongLead(actor, programmeId) {
   return out;
 }
 
+/**
+ * Add a long-lead order the plan missed (a lift, a generator, a scanner). `order_by` is the date it must be ordered by; leave it
+ * out and it is worked out as the date it is needed on site less the lead time in weeks (an estimate).
+ * body: { item, need_on (YYYY-MM-DD), lead_weeks, order_by?, category_todo_id?, need_on_activity_id?, notes? }.
+ */
+async function addLongLead(actor, programmeId, body = {}) {
+  const info = await prog.forActor(actor, programmeId); lead(info);
+  const item = String(body.item || '').trim().slice(0, 300);
+  if (!item) throw httpError(400, 'Say what has to be ordered');
+  const act = body.need_on_activity_id ? (await db.query('SELECT id, early_start FROM programme_activities WHERE id = $1 AND programme_id = $2', [parseInt(body.need_on_activity_id, 10) || 0, programmeId])).rows[0] : null;
+  if (body.need_on_activity_id && !act) throw httpError(404, 'That step is not in this plan');
+  const needOn = body.need_on || (act && prog.day(act.early_start)) || null;
+  if (!needOn || !isDate(needOn)) throw httpError(400, 'Say the date it is needed on site (YYYY-MM-DD)');
+  const weeks = body.lead_weeks == null || body.lead_weeks === '' ? null : Math.max(0, Math.min(200, parseInt(body.lead_weeks, 10)));
+  if (body.lead_weeks != null && body.lead_weeks !== '' && !Number.isFinite(weeks)) throw httpError(400, 'The lead time is a number of weeks');
+  if (body.order_by && !isDate(body.order_by)) throw httpError(400, 'Write the order-by date as YYYY-MM-DD');
+  const orderBy = body.order_by || (weeks != null ? addDays(needOn, -7 * weeks) : null);
+  const cat = body.category_todo_id ? (await db.query('SELECT id FROM todos WHERE id = $1 AND business_id = $2 AND parent_id IS NULL', [parseInt(body.category_todo_id, 10) || 0, info.programme.business_id])).rows[0] : null;
+  if (body.category_todo_id && !cat) throw httpError(400, 'Pick a work category of this business');
+  const n = (await db.query(`SELECT COALESCE(MAX(SUBSTRING(code FROM 2)::int), 0) + 1 AS n FROM programme_long_lead WHERE programme_id = $1 AND code ~ '^L[0-9]+$'`, [programmeId])).rows[0].n;
+  const r = await db.query(
+    `INSERT INTO programme_long_lead (programme_id, code, item, lead_weeks, need_on, order_by, need_on_activity_id, category_todo_id, status, notes)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'not_ordered', $9) RETURNING id, code`,
+    [programmeId, `L${String(n).padStart(2, '0')}`, item, weeks, needOn, orderBy, act ? act.id : null, cat ? cat.id : null, String(body.notes || '').slice(0, 2000) || null]);
+  await prog.logEvent(programmeId, 'long_lead_added', r.rows[0].id, { item, need_on: needOn, order_by: orderBy }, actor.id);
+  return { id: r.rows[0].id, code: r.rows[0].code, order_by: orderBy, is_estimate: !body.order_by };
+}
+
 async function patchLongLead(actor, programmeId, id, body) {
   const info = await prog.forActor(actor, programmeId); lead(info);
   const set = []; const vals = [id, programmeId];
@@ -136,6 +194,19 @@ async function listConflicts(actor, programmeId) {
   await prog.forActor(actor, programmeId);
   return (await db.query(`SELECT * FROM programme_conflicts WHERE programme_id = $1 ORDER BY (status = 'resolved'), id`, [programmeId])).rows;
 }
+/** Raise a clash between plans (a duct against a beam, two drawings that disagree). body: { title, detail?, todo_ids? }. */
+async function addConflict(actor, programmeId, body = {}) {
+  const info = await prog.forActor(actor, programmeId); lead(info);
+  const title = String(body.title || '').trim().slice(0, 300);
+  if (!title) throw httpError(400, 'Give the conflict a title');
+  const todoIds = [...new Set((Array.isArray(body.todo_ids) ? body.todo_ids : []).map(Number).filter((x) => Number.isInteger(x) && x > 0))].slice(0, 10);
+  const n = (await db.query(`SELECT COALESCE(MAX(SUBSTRING(code FROM 2)::int), 0) + 1 AS n FROM programme_conflicts WHERE programme_id = $1 AND code ~ '^K[0-9]+$'`, [programmeId])).rows[0].n;
+  const r = await db.query(`INSERT INTO programme_conflicts (programme_id, code, title, detail, todo_ids) VALUES ($1, $2, $3, $4, $5) RETURNING id, code`,
+    [programmeId, `K${n}`, title, String(body.detail || '').slice(0, 2000) || null, todoIds]);
+  await prog.logEvent(programmeId, 'conflict_added', r.rows[0].id, { title }, actor.id);
+  return r.rows[0];
+}
+
 async function resolveConflict(actor, programmeId, id, body) {
   const info = await prog.forActor(actor, programmeId); lead(info);
   if (body.status === 'open') { await db.query(`UPDATE programme_conflicts SET status = 'open', resolution = NULL, resolved_by = NULL, resolved_at = NULL WHERE id = $1 AND programme_id = $2`, [id, programmeId]); return { ok: true }; }
@@ -343,7 +414,7 @@ async function exportXlsx(actor, programmeId) {
 }
 
 module.exports = {
-  listChecks, patchCheck, listLongLead, patchLongLead, listIssues, addIssue, patchIssue, listConflicts, resolveConflict,
+  listChecks, addCheck, patchCheck, listLongLead, addLongLead, patchLongLead, listIssues, addIssue, patchIssue, listConflicts, addConflict, resolveConflict,
   listHolidays, addHoliday, removeHoliday, delayLog, listLicences, saveLicence, listPayments, savePayment, paymentsDue,
   gantt, events, weeklySheet, exportXlsx,
 };

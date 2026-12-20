@@ -135,6 +135,24 @@ const ok = (c, m) => { console.log((c ? 'PASS ' : 'FAIL ') + m); if (!c) process
   ok(gone.a === 0 && gone.t === 0 && gone.b >= 1, 'its task is in the recycle bin');
   const direct = (await db.query('select count(*)::int n from programme_links where pred_id=$1 and succ_id=$2', [pre.id, post.id])).rows[0].n; ok(direct === 1, 'the chain stays whole: before -> after');
 
+  // 11. Add what the plan missed: a long-lead order, a check, a conflict (and a drawing point).
+  const gateAct = (await db.query(`select id, late_start::text ls from programme_activities where programme_id=$1 and key='C.L1.POUR'`, [P])).rows[0];
+  const llBefore = (await api('kaushal', 'GET', `/programmes/${P}/long-lead`)).body.length;
+  r = await api('ashok', 'POST', `/programmes/${P}/long-lead`, { item: 'x', need_on: '2027-06-01', lead_weeks: 10 }); ok(r.status === 403, 'a member cannot add an order (' + r.status + ')');
+  r = await api('kaushal', 'POST', `/programmes/${P}/long-lead`, { item: '', need_on: '2027-06-01' }); ok(r.status === 400, 'an order needs a name (' + r.status + ')');
+  r = await api('kaushal', 'POST', `/programmes/${P}/long-lead`, { item: 'Linear accelerator shielding door', need_on: '2027-06-01', lead_weeks: 10, category_todo_id: cat.id });
+  ok(r.status === 200 && r.body.order_by === '2027-03-23' && /^L\d+$/.test(r.body.code), 'a long-lead order: order-by is the need date less 10 weeks (' + JSON.stringify(r.body) + ')');
+  const llAfter = (await api('kaushal', 'GET', `/programmes/${P}/long-lead`)).body; ok(llAfter.length === llBefore + 1 && llAfter.some((l) => l.category_todo_id === cat.id && l.item.startsWith('Linear')), 'it shows in Orders with its category');
+  r = await api('kaushal', 'POST', `/programmes/${P}/checks`, { title: 'Pressure test of the oxygen riser', gate_activity_id: gateAct.id, floor_code: 'F1' });
+  ok(r.status === 200 && /^CHK\.\d+$/.test(r.body.key) && r.body.due_on === gateAct.ls, 'a check tied to a step takes its latest start as the due date (' + JSON.stringify(r.body) + ')');
+  r = await api('kaushal', 'POST', `/programmes/${P}/checks`, { title: 'No date, no step' }); ok(r.status === 400, 'a check needs a date or a step (' + r.status + ')');
+  r = await api('ashok', 'POST', `/programmes/${P}/checks`, { title: 'x', due_on: '2027-01-01' }); ok(r.status === 403, 'a member cannot add a check (' + r.status + ')');
+  const fl = (await api('kaushal', 'GET', `/programmes/${P}/checks?floor=F1`)).body; ok(fl.some((c) => c.title === 'Pressure test of the oxygen riser'), 'it shows on its floor');
+  r = await api('kaushal', 'POST', `/programmes/${P}/conflicts`, { title: 'Duct runs through the beam on the 2nd floor', detail: 'Shown on the HVAC and structure drawings' });
+  ok(r.status === 200 && /^K\d+$/.test(r.body.code), 'a conflict is raised (' + JSON.stringify(r.body) + ')');
+  ok((await api('kaushal', 'GET', `/programmes/${P}/conflicts`)).body.some((c) => c.title.startsWith('Duct runs') && c.status === 'open'), 'and shows as open');
+  r = await api('kaushal', 'POST', `/programmes/${P}/issues`, { title: 'Where does the liquid oxygen tank go?', raised_with: 'Architect' }); ok(r.status === 200 || r.status === 201, 'a drawing point is added (' + r.status + ')');
+
   // 8. The glossary.
   r = await api('ashok', 'GET', '/glossary'); ok(r.status === 200 && r.body.terms.length === 119 && r.body.can_edit === false, 'everyone reads the 119 terms (' + (r.body.terms || []).length + ')');
   r = await api('ashok', 'POST', '/glossary', { abbr: 'XYZ', full_form: 'Test' }); ok(r.status === 403, 'a member cannot add a term (' + r.status + ')');
