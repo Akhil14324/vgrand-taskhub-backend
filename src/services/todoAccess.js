@@ -38,10 +38,11 @@ function levelOf(row, prefix) {
 async function viewerParams(userId, actor = null, seeAll = false) {
   const a = actor || await loadActor(userId);
   if (!a) return [userId, false, [], []];
-  const memberOf = [...a.memberships.keys()];
+  // A department editor sees the business's tasks like a member does (migration 115), without being one.
+  const memberOf = [...new Set([...a.memberships.keys(), ...(a.editorOf || [])])];
   // A 0 in the business list is the "sees every to-do" switch (see VISIBLE in todoQueries.js).
   const sees = seeAll && typeof a.can === 'function' && a.can('view_all_todos') ? [0] : [];
-  return [a.id, isLeader(a), [...sees, ...memberOf], memberOf.filter((id) => managesBusiness(a, id))];
+  return [a.id, isLeader(a), [...sees, ...memberOf], memberOf.filter((id) => managesBusiness(a, id) || a.editorOf?.has(id))];
 }
 
 /** Parameters that limit a query to what is literally on someone's own list (no business visibility). */
@@ -91,8 +92,19 @@ function personalPermissions(row) {
 /** The more senior of a business level and a scoped role over this task (branch, department, team; migration 094). */
 const scoped = (level, scope) => (scope ? Math.min(level, scope) : level);
 
+/** A department editor may do everything on a department task (G6): nothing blocks them, gates only warn. */
+function editorPermissions(row, actor) {
+  return {
+    can_edit: true, can_delete: true, can_leave: false, can_request_delete: false, can_change_status: true, can_hold: true,
+    can_assign: true, can_approve: row.status === 'in_review' && row.submitted_by !== actor.id, can_review: false,
+    can_warn: !row.is_done, can_nudge: !row.is_done && !!row.assignee_id && row.assignee_id !== actor.id,
+    can_comment: true, can_add_subtask: true, can_decline: false, is_department_editor: true,
+  };
+}
+
 function businessPermissions(row, actor) {
   const bid = row.business_id;
+  if (row.department_id && actor.editorOf?.has(Number(bid))) return editorPermissions(row, actor);
   const myLevel = scoped(actorLevelIn(actor, bid), row._my_scope_level);
   const creatorLevel = scoped(levelOf(row, 'creator'), row._creator_scope_level);
   const assigneeLevel = row.assignee_id ? scoped(levelOf(row, 'assignee'), row._assignee_scope_level) : null;
