@@ -67,6 +67,7 @@ const { scheduleProcessAlerts } = require('./jobs/processAlerts');
 const { scheduleWorkflowAlerts } = require('./jobs/workflowAlerts');
 const { scheduleCarryForward } = require('./jobs/carryForward');
 const { scheduleKnowledgeSync } = require('./jobs/knowledgeSync');
+const { scheduleProgrammeLookahead } = require('./jobs/programmeLookahead');
 const { installUsageLog } = require('./services/knowledge/usage');
 const { scheduleFocusQueue } = require('./jobs/focusQueue');
 const carryRoutes = require('./routes/carry');
@@ -344,6 +345,7 @@ if (require.main === module) {
       scheduleWorkflowAlerts();
       scheduleCarryForward();
       scheduleKnowledgeSync();
+      scheduleProgrammeLookahead();
       scheduleFocusQueue();
       scheduleDailyBrief();
       scheduleErpApprovals();

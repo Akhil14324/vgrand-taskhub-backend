@@ -671,12 +671,25 @@ async function resolveTarget(programmeId, text, { limit = 5 } = {}) {
   const floor = FLOOR_WORDS.find(([re]) => re.test(lower))?.[1];
   const stop = new Set(['the', 'a', 'an', 'of', 'for', 'floor', 'level', 'what', 'is', 'why', 'cant', "can't", 'we', 'start', 'blocking', 'to', 'and', 'in', 'on', 'my']);
   const words = lower.replace(/[^a-z0-9. ]/g, ' ').split(/\s+/).filter((w) => w && !stop.has(w) && !/^(1st|2nd|3rd|4th|first|second|third|fourth|ground|cellar|basement|roof|gf|f\d)$/.test(w));
+  // Plain names people use for the equipment packages: a CT or MRI is bought as "Radiology and imaging".
+  const SYN = { ct: ['radiology', 'imaging'], mri: ['radiology', 'imaging'], xray: ['radiology', 'imaging'], 'x-ray': ['radiology', 'imaging'], cath: ['radiology', 'imaging'], scanner: ['radiology', 'imaging'] };
+  for (const w of [...words]) for (const x of SYN[w] || []) if (!words.includes(x)) words.push(x);
   const scored = g.activities.filter((a) => a.kind !== 'milestone' || /structure|building|licen/i.test(q)).map((a) => {
     const hay = `${a.name} ${a.area || ''} ${a.block_name || ''}`.toLowerCase();
     let s = 0;
-    for (const w of words) if (hay.includes(w)) s += 2;
+    // Short words (CT, MRI, OT) must be whole words; longer ones match from the start of a word ("lift" finds "lifts").
+    for (const w of words) {
+      const re = new RegExp(w.length < 4 ? `\\b${w.replace(/\./g, '\\.')}\\b` : `\\b${w.replace(/\./g, '\\.')}`);
+      if (re.test(hay)) s += 2;
+    }
     if (floor && a.floor_code === floor) s += 3; else if (floor && a.floor_code && a.floor_code !== floor) s -= 4;
     if (a.status !== 'done') s += 0.5;
+    // What kind of step the words ask for: a decision, an order, an approval, the pour of a slab.
+    if (/\b(decision|decide)\b/.test(lower) && a.kind === 'decision') s += 3;
+    if (/\b(order|buy|purchase)\b/.test(lower) && (a.kind === 'order' || /purchase order|order placed/i.test(a.name))) s += 3;
+    if (/\b(approval|licen[cs]e|noc|permission|permit)\b/.test(lower) && a.kind === 'approval') s += 3;
+    if (words.includes('slab') && /\bpour\b/.test(a.name.toLowerCase()) && !/checklist/i.test(a.name)) s += 1.5;
+    s -= Math.min(1, a.name.length / 400); // between equals, the plainer name wins
     return { a, s };
   }).filter((x) => x.s > (words.length ? 1 : 2)).sort((x, y) => y.s - x.s || (day(x.a.early_start) || '').localeCompare(day(y.a.early_start) || ''));
   for (const x of scored.slice(0, limit)) out.push(x.a);
