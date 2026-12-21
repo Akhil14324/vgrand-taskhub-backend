@@ -153,6 +153,17 @@ const ok = (c, m) => { console.log((c ? 'PASS ' : 'FAIL ') + m); if (!c) process
   ok((await api('kaushal', 'GET', `/programmes/${P}/conflicts`)).body.some((c) => c.title.startsWith('Duct runs') && c.status === 'open'), 'and shows as open');
   r = await api('kaushal', 'POST', `/programmes/${P}/issues`, { title: 'Where does the liquid oxygen tank go?', raised_with: 'Architect' }); ok(r.status === 200 || r.status === 201, 'a drawing point is added (' + r.status + ')');
 
+  // 12. "Why" questions: the assistant's why_step tool returns the facts the technical answer is built on.
+  const { runProgrammeTool } = require('../../services/programmeTools');
+  const actor = (await db.query(`select id, name, username, role, org_level from users where username='kaushal'`)).rows[0];
+  let why = await runProgrammeTool({ ...actor, global: 0 }, 'why_step', { target: 'dialysis water plant' });
+  console.log('why_step ->', JSON.stringify(why).slice(0, 700));
+  ok(why.step && /dialysis/i.test(why.step.name), 'why_step finds the dialysis water plant');
+  ok(why.waits_for_nothing_but_the_project_start === true && why.waits_for.length === 0, 'it waits for nothing but the project start (so it can start first)');
+  ok(why.what_waits_for_it.length >= 2 && why.departments_that_wait_for_it.length >= 1, 'steps in other departments wait for it (' + why.what_waits_for_it.length + ')');
+  ok(why.feeds_the_opening === true && why.downstream_open_steps > 10, 'and it feeds the opening through ' + why.downstream_open_steps + ' later steps');
+  why = await runProgrammeTool({ ...actor, global: 0 }, 'why_step', { target: 'zzzz nothing' }); ok(!!why.note, 'an unknown step says so');
+
   // 8. The glossary.
   r = await api('ashok', 'GET', '/glossary'); ok(r.status === 200 && r.body.terms.length === 119 && r.body.can_edit === false, 'everyone reads the 119 terms (' + (r.body.terms || []).length + ')');
   r = await api('ashok', 'POST', '/glossary', { abbr: 'XYZ', full_form: 'Test' }); ok(r.status === 403, 'a member cannot add a term (' + r.status + ')');

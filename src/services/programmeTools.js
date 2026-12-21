@@ -16,6 +16,7 @@ const PROGRAMME_TOOLS = [
   fn('road_status', 'The hospital\'s road to opening: days to opening, the early opening date, working days of float, the critical road and how many steps are late. Use first for schedule questions.'),
   fn('whats_blocking', 'Why a step cannot start: the open steps it waits for, the one that sets its date first, with codes, names, dates and float. Target is free text: "2nd floor slab", "F2 ceiling", "CT", "fire NOC", "opening" or a code like C12.16.', { target: { type: 'string' } }, ['target']),
   fn('what_it_unblocks', 'What finishing a step lets others start: the steps that wait for it, how many are downstream, critical ones first. Same kind of target as whats_blocking.', { target: { type: 'string' } }, ['target']),
+  fn('why_step', 'WHY a step exists and why it sits where it does in the plan (why it is first, why it comes before or after others, why it matters for the opening). Returns the facts from the plan: what it waits for, what waits for it (with departments), how many steps and critical steps depend on it, float, whether it feeds the opening, its checks and any note. Use it for every "why is X needed / important / first / before Y / required" question, then add the engineering reason from your general knowledge of hospital building (see the rules).', { target: { type: 'string', description: 'the step in words or a code like C12.16' } }, ['target']),
   fn('department_links', 'Which other departments a department waits for and which wait for it, with link counts and the most urgent open links. Without a department: all of them.', { department: { type: 'string' } }),
   fn('due_this_week', 'Steps starting or due soon, approvals, orders and checks, in the next N days (default 7).', { days: { type: 'integer' }, person: { type: 'string' } }),
   fn('cost_of_delay', 'If a step slips by N days: how far the opening moves and about what it costs (an estimate), plus the checks that cannot be fixed later. For the slab cycle give scenario "slab_cycle" and days per floor.', {
@@ -25,7 +26,8 @@ const PROGRAMME_TOOLS = [
 ];
 const PROGRAMME_NAMES = new Set(PROGRAMME_TOOLS.map((t) => t.function.name));
 
-const PROGRAMME_RULES = `Schedule, sequence, "why can't we start", approval or order questions: use road_status, whats_blocking, what_it_unblocks, department_links, due_this_week, cost_of_delay and delay_log first (and search_documents for files). Quote dates exactly as the tool gives them. Durations, lead times and the cost per day are ESTIMATES: say so. Never call something done unless its status is done. Department tasks have no owner: do not name one.`;
+const WHY_RULES = `WHY questions ("why is X needed", "why first", "why before Y", "why important", "technical reason"): call why_step, then answer in two parts. PART 1 "In the plan": only what the tool returned (what it waits for or nothing, what waits for it and in which departments, how many steps and critical steps follow, float, whether it feeds the opening, its checks). PART 2 "Technical reason": the engineering reason, from standard hospital-building practice, linking the step to the steps that wait for it (what information, space, size, position or approval it fixes for them, and what rework or delay a late answer causes). Say plainly that part 2 is general practice and not stored in TaskHub, and never invent project numbers (room sizes, station counts, specifications, quantities) that no tool or document gave: if a number matters, say who decides it or look in the documents. If a step has no predecessor, say that is why it can start first. If a step has float, say it is not urgent; if it has none, say any slip moves the opening.`;
+const PROGRAMME_RULES = `${WHY_RULES} Schedule, sequence, "why can't we start", approval or order questions: use road_status, whats_blocking, what_it_unblocks, why_step, department_links, due_this_week, cost_of_delay and delay_log first (and search_documents for files). Quote dates exactly as the tool gives them. Durations, lead times and the cost per day are ESTIMATES: say so. Never call something done unless its status is done. Department tasks have no owner: do not name one.`;
 
 const label = (a) => `${a.code ? a.code + ' ' : ''}${a.name}`;
 const trim = (a) => ({ code: a.code, name: a.name, status: a.status, kind: a.kind, department: a.department, floor: a.floor, early_start: a.early_start, early_finish: a.early_finish, late_finish: a.late_finish, float_working_days: a.total_float, critical: a.is_critical, estimate_days: a.duration_days });
@@ -71,6 +73,40 @@ async function run(actor, name, args = {}) {
     }
     const u = await prog.unblocks(P, a.id);
     return { step: trim(u.activity), direct_successors_critical_first: u.direct.slice(0, 12).map(trim), downstream_open_steps: u.downstream_count, downstream_critical_steps: u.downstream_critical, other_matches: found.slice(1).map((x) => label(prog.slim(x, codes))) };
+  }
+
+  if (name === 'why_step') {
+    const found = await prog.resolveTarget(P, args.target, { limit: 3 });
+    if (!found.length) return { note: `Nothing matched "${args.target}". Try a code like C12.16 or the step's words.` };
+    const a = found[0];
+    const g = await prog.graph(P);
+    const byId = new Map(g.activities.map((x) => [x.id, x]));
+    const notes = (await db.query('SELECT pred_id, succ_id, note FROM programme_links WHERE programme_id = $1 AND (pred_id = $2 OR succ_id = $2) AND note IS NOT NULL', [P, a.id])).rows;
+    const noteOf = (p, sId) => notes.find((n) => n.pred_id === p && n.succ_id === sId)?.note || undefined;
+    const real = (x) => x && !(x.kind === 'milestone' && !x.todo_id && /start|data date/i.test(x.name));
+    const preds = g.links.filter((l) => l.succ_id === a.id).map((l) => ({ x: byId.get(l.pred_id), l }));
+    const succs = g.links.filter((l) => l.pred_id === a.id).map((l) => ({ x: byId.get(l.succ_id), l }));
+    const onlyStart = preds.length > 0 && preds.every((p) => !real(p.x));
+    const u = await prog.unblocks(P, a.id);
+    const me = prog.slim(a, codes);
+    // Does anything that waits for it, at any depth, feed the opening?
+    const out = new Map();
+    for (const l of g.links) { if (!out.has(l.pred_id)) out.set(l.pred_id, []); out.get(l.pred_id).push(l.succ_id); }
+    const seen = new Set(); const stack = [a.id]; let reachesOpening = !!a.is_opening;
+    while (stack.length) { const id = stack.pop(); for (const n of out.get(id) || []) { if (seen.has(n)) continue; seen.add(n); if (byId.get(n)?.is_opening) reachesOpening = true; stack.push(n); } }
+    const depts = new Set(succs.map((s) => s.x?.department_name).filter(Boolean));
+    const checks = (await db.query(`SELECT c.title, c.status, t.impact, t.if_missed FROM programme_checks c LEFT JOIN programme_check_templates t ON t.id = c.template_id WHERE c.gate_activity_id = $1 ORDER BY c.due_on NULLS LAST LIMIT 8`, [a.id])).rows;
+    return {
+      step: trim(prog.slim(a, codes)), step_note: a.note || undefined, step_type: a.kind, area: a.area || undefined, estimate_only: a.is_estimate,
+      waits_for: preds.filter((p) => real(p.x)).map((p) => ({ ...trim(prog.slim(p.x, codes)), link: p.l.type, lag_days: p.l.lag_days, why: noteOf(p.x.id, a.id) })),
+      waits_for_nothing_but_the_project_start: preds.length === 0 || onlyStart,
+      what_waits_for_it: succs.filter((s) => real(s.x)).slice(0, 12).map((s) => ({ ...trim(prog.slim(s.x, codes)), link: s.l.type, lag_days: s.l.lag_days, why: noteOf(a.id, s.x.id) })),
+      departments_that_wait_for_it: [...depts], downstream_open_steps: u.downstream_count, downstream_critical_steps: u.downstream_critical,
+      feeds_the_opening: reachesOpening, on_the_critical_path: !!me.is_critical, float_working_days: me.total_float,
+      checks_tied_to_it: checks.map((c) => ({ title: c.title, status: c.status, impact_if_missed: c.impact, if_missed: c.if_missed })),
+      other_matches: found.slice(1).map((x) => label(prog.slim(x, codes))),
+      how_to_explain: 'Part 1 from these facts, part 2 the engineering reason from general hospital-building practice, marked as general practice. No project numbers that are not here.',
+    };
   }
 
   if (name === 'department_links') {
