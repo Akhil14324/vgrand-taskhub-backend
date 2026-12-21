@@ -58,3 +58,6 @@ Early opening 2027-09-23, 14 working days of float, 65 critical steps. Blood sto
 ## Adding orders, checks and conflicts (2026-12-20)
 
 `POST /api/programmes/:id/long-lead { item, need_on | need_on_activity_id, lead_weeks?, order_by?, category_todo_id?, notes? }` (code L01, L02 ...; order-by is need date less lead weeks when not given, and labelled an estimate), `POST /api/programmes/:id/checks { title, due_on?, gate_activity_id?, template_id?, floor_code?, notes? }` (key CHK.n; due date defaults to the gate step's latest start), `POST /api/programmes/:id/conflicts { title, detail?, todo_ids? }` (code K1, K2 ...). Leadership and department editors only. `POST /issues` (drawing points) already existed. Checked by `network:check partH`.
+
+## Why questions in the assistants (2026-12-21)
+
