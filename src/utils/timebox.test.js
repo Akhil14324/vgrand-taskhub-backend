@@ -60,3 +60,14 @@ test('editing and sending rules', () => {
   assert.match(sendProblem('2026-10-31', today, { blocks: [], priorities: [] }), /at least/);
   assert.strictEqual(sendProblem('2026-10-31', today, { blocks: [{}], priorities: [] }), null);
 });
+
+test('a written day report is enough to send a box, an empty one is not', () => {
+  const box = { priorities: [], blocks: [], brain_dump: [], reflection: '' };
+  const written = { ...box, report: { items: [{ title: 'Site', text: 'Visited the site' }] } };
+  const blank = { ...box, report: { items: [], impact: '', status_line: 'Failed today' } };
+  assert.equal(sendProblem('2026-12-22', '2026-12-22', written), null);
+  assert.equal(statusOf(written), 'planned');
+  assert.equal(sendProblem('2026-12-22', '2026-12-22', blank), 'Add at least one priority or one block');
+  assert.equal(statusOf(blank), 'none');
+  assert.equal(sendProblem('2026-12-23', '2026-12-22', written), 'You can send it on the day itself');
+});

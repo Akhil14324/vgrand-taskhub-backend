@@ -66,7 +66,8 @@ function shape(row, date, today, { mine }) {
     can_send: mine && !sendProblem(date, today, row),
     summary: summarize(row),
     box,
-    report: mine ? row?.report || null : null,
+    // The people above read the report with the box, once it is sent.
+    report: mine || row?.submitted_at ? row?.report || null : null,
   };
 }
 
@@ -187,6 +188,12 @@ async function ensureBox(userId, date) {
   return loadBox(userId, date);
 }
 
+/** What the screen needs after a report is saved: it may be what makes the box sendable. */
+const reportReply = (row, date) => {
+  const { report, status, can_send } = shape(row, date, todayInAppZone(), { mine: true });
+  return { report, status, can_send };
+};
+
 async function saveReport(boxId, report) {
   return (await db.query('UPDATE timeboxes SET report = $2 WHERE id = $1 RETURNING *', [boxId, JSON.stringify(report)])).rows[0];
 }
@@ -229,7 +236,7 @@ router.post('/day/:date/report/generate', authenticate, async (req, res, next) =
     // A group cannot save time for more people than it has.
     const capped = cleanReport({ ...draft, time_saved: { ...draft.time_saved, people: Math.min(draft.time_saved.people, people.rows[0].n) } });
     const saved = await saveReport(row.id, { ...capped, generated_at: new Date().toISOString() });
-    res.json({ report: saved.report });
+    res.json(reportReply(saved, date));
   } catch (err) {
     next(err);
   }
@@ -243,7 +250,7 @@ router.put('/day/:date/report', authenticate, async (req, res, next) => {
     const row = await ensureBox(req.user.id, date);
     const prev = row.report || {};
     const saved = await saveReport(row.id, { ...cleanReport(req.body.report), generated_at: prev.generated_at || null, edited_at: new Date().toISOString() });
-    res.json({ report: saved.report });
+    res.json(reportReply(saved, date));
   } catch (err) {
     next(err);
   }

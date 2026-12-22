@@ -15,7 +15,7 @@ const hourNow = async () => (await db.query('SELECT EXTRACT(HOUR FROM NOW() AT T
 /** Everyone who works here (not the owner account, not people who were deactivated, not on a rest day). */
 async function people(today) {
   return (await db.query(
-    `SELECT u.id, t.priorities, t.brain_dump, t.blocks, t.reflection, t.submitted_at
+    `SELECT u.id, t.priorities, t.brain_dump, t.blocks, t.reflection, t.report, t.submitted_at
      FROM users u
      LEFT JOIN timeboxes t ON t.user_id = u.id AND t.box_date = $1::date
      WHERE u.status <> 'inactive' AND u.username <> 'owner'

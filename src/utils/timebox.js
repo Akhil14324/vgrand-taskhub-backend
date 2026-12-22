@@ -62,11 +62,14 @@ function cleanBox(raw = {}) {
   };
 }
 
+/** A day report that says something. The ratings and the closing line are filled in by default, so they do not count. */
+const hasReport = (report) => !!(report?.items?.length || report?.impact);
+
 /** 'none' (nothing written), 'planned' (something written, not sent) or 'sent'. */
 function statusOf(row) {
   if (!row) return 'none';
   if (row.submitted_at) return 'sent';
-  const has = (row.priorities || []).length || (row.blocks || []).length || (row.brain_dump || []).length || row.reflection;
+  const has = (row.priorities || []).length || (row.blocks || []).length || (row.brain_dump || []).length || row.reflection || hasReport(row.report);
   return has ? 'planned' : 'none';
 }
 
@@ -101,12 +104,12 @@ function editable(date, today, row) {
   return diff >= -1 && diff <= 14;
 }
 
-/** May this box be sent? It needs at least one block or priority, and it cannot be sent before its own day. */
+/** May this box be sent? It needs at least one block, priority or a written day report, and it cannot be sent before its own day. */
 function sendProblem(date, today, row) {
   if (!row) return 'Write your timebox first';
   if (row.submitted_at) return 'Already sent';
   if (date > today) return 'You can send it on the day itself';
-  if (!(row.blocks || []).length && !(row.priorities || []).length) return 'Add at least one priority or one block';
+  if (!(row.blocks || []).length && !(row.priorities || []).length && !hasReport(row.report)) return 'Add at least one priority or one block';
   return null;
 }
 
