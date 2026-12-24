@@ -24,7 +24,10 @@ const poolConfig = {
   connectionString: process.env.DATABASE_URL,
   max: isProduction ? 20 : 10,
   min: 2,
-  idleTimeoutMillis: 30000,
+  // Opening a connection costs several round trips (TCP, TLS, sign-in). Closing idle ones after 30 seconds made the
+  // first screen after a quiet moment pay that again for each of its parallel queries.
+  idleTimeoutMillis: Number(process.env.PG_IDLE_MS) || 5 * 60 * 1000,
+  keepAlive: true,
   connectionTimeoutMillis: 10000,
   maxUses: 7500,
   ssl: sslFor(process.env.DATABASE_URL),
@@ -56,6 +59,11 @@ async function waitForConnection(maxRetries = 5, delayMs = 2000) {
     try {
       await pool.query('SELECT 1');
       console.log(`[db] Connected successfully on attempt ${attempt}`);
+      // One round trip on the open connection. Above ~30 ms the server and the database are in different regions,
+      // and every screen pays it several times over.
+      const started = Date.now();
+      await pool.query('SELECT 1');
+      console.log(`[db] Round trip to the database: ${Date.now() - started} ms`);
       return;
     } catch (err) {
       console.error(`[db] Connection attempt ${attempt}/${maxRetries} failed: ${err.message}`);

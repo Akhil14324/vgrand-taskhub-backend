@@ -126,6 +126,17 @@ app.use(helmet({
 app.use(compression());
 app.use(requestId);
 
+// Slow requests are written to the log (path only, no query or body), so what is slow can be seen in Railway.
+const SLOW_MS = Number(process.env.SLOW_REQUEST_MS) || 1000;
+app.use((req, res, next) => {
+  const started = Date.now();
+  res.on('finish', () => {
+    const ms = Date.now() - started;
+    if (ms >= SLOW_MS) console.log(`[slow] ${req.method} ${req.originalUrl.split('?')[0]} ${res.statusCode} ${ms} ms`);
+  });
+  next();
+});
+
 // The hosted MCP server and its sign-in (README "AI agents (MCP)"). Mounted before the CORS list: agents call it
 // from anywhere, and every call carries its own token. Off unless MCP_ENABLED=true.
 const mcp = mcpConfig();
@@ -208,11 +219,13 @@ app.get('/', (req, res) => {
 
 app.get('/api/health', async (req, res) => {
   try {
+    const started = Date.now();
     const result = await db.query('SELECT 1');
     res.json({
       status: 'ok',
       timestamp: new Date().toISOString(),
       database: result.rows.length > 0 ? 'connected' : 'disconnected',
+      db_ms: Date.now() - started,
       uptime: process.uptime(),
     });
   } catch (err) {

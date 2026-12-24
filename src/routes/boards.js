@@ -571,7 +571,9 @@ router.get('/:id(\\d+)', authenticate, withActor, boardParam('view'), async (req
     // Items: open ones, and finished ones from the last 60 days (older finished work stays in Completed / search).
     const mine = isMine(board);
     const scope = boardItems(board, `(NOT t.is_done OR t.done_at > NOW() - INTERVAL '60 days')`);
-    let items = await listTodos(actor.id, {
+    // "My to-dos" needs three slow reads (its items, what was handed on, the top three). They do not depend on each
+    // other, so they run together instead of one after another.
+    const itemsRead = listTodos(actor.id, {
       actor, personal: mine, // department tasks stay off personal boards (G4)
       where: scope.where,
       params: scope.params,
@@ -582,16 +584,21 @@ router.get('/:id(\\d+)', authenticate, withActor, boardParam('view'), async (req
     });
     // On "My to-dos" the work I handed to someone else (I follow it, see todo_members.watching) is kept apart: the
     // app shows it under the "Assigned by me" filter, never in the plain list.
-    let handed = [];
-    if (mine) {
-      handed = await listTodos(actor.id, {
+    const handedRead = mine
+      ? listTodos(actor.id, {
         actor, watching: 'only',
         where: `t.business_id IS NULL AND $5::int > 0 AND (NOT t.is_done OR t.done_at > NOW() - INTERVAL '60 days')`,
         params: [board.id],
         tail: 'ORDER BY t.created_at, t.id LIMIT 500',
-      });
-      handed = handed.map((t) => (t.parent_id ? t : { ...t, business_section_id: t.list_id || null }));
-    }
+      })
+      : Promise.resolve([]);
+    const planRead = mine
+      ? Promise.resolve()
+        .then(() => require('../services/plan').planFor(actor, actor.id))
+        .catch((err) => { console.warn('[boards] top three not worked out:', err.message); return null; })
+      : Promise.resolve(null);
+    let [items, handed, plan] = await Promise.all([itemsRead, handedRead, planRead]);
+    handed = handed.map((t) => (t.parent_id ? t : { ...t, business_section_id: t.list_id || null }));
     // On "My to-dos" a group is one of the person's lists.
     if (mine) items = items.map((t) => (t.parent_id ? t : { ...t, business_section_id: t.list_id || null }));
     // On "My to-dos" the person's top three (services/plan.js `top`, the same three the voice assistant reads) come
@@ -599,10 +606,8 @@ router.get('/:id(\\d+)', authenticate, withActor, boardParam('view'), async (req
     // is added; a step keeps its own id and shows its task's name (`top_parent`) instead of hanging under it.
     let top = [];
     let topQueue = 0;
-    if (mine) {
+    if (plan) {
       try {
-        const { planFor } = require('../services/plan');
-        const plan = await planFor(actor, actor.id);
         top = plan.top || [];
         topQueue = plan.top_queue || 0;
         const rankOf = new Map(top.map((x) => [x.id, x.rank]));

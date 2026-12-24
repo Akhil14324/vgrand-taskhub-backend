@@ -6,6 +6,10 @@ const { needsReviewSql } = require('./reviewRule');
 
 const TZ = String(APP_TIMEZONE).replace(/'/g, "''");
 
+// A person only has a scope level on a task through its branch, department or team. Without any of the three,
+// hierarchy_level() can only answer NULL, so it is not called (it runs four lookups, and used to run four times a row).
+const SCOPED = 't.business_id IS NOT NULL AND (t.site_id IS NOT NULL OR hd.department_id IS NOT NULL OR t.team_id IS NOT NULL)';
+
 /**
  * One to-do as seen by one person. $1..$4 are always the viewer (see viewerParams): $1 decides whose
  * list placement, section and order come back; the rest feed VISIBLE. Extra query parameters start at $5.
@@ -25,10 +29,10 @@ const TODO_SELECT = `
          (SELECT gg.title FROM goals gg WHERE gg.id = tg.goal_id AND (gg.scope <> 'personal' OR gg.owner_id = $1)) AS goal_title,
          (SELECT tn.name FROM teams tn WHERE tn.id = t.team_id) AS team_name,
          (SELECT pn.name FROM projects pn WHERE pn.id = t.project_id) AS project_name,
-         CASE WHEN t.business_id IS NOT NULL THEN hierarchy_level($1, t.site_id, hd.department_id, t.team_id) END AS _my_scope_level,
-         CASE WHEN t.business_id IS NOT NULL THEN hierarchy_level(t.created_by, t.site_id, hd.department_id, t.team_id) END AS _creator_scope_level,
-         CASE WHEN t.business_id IS NOT NULL THEN hierarchy_level(t.assignee_id, t.site_id, hd.department_id, t.team_id) END AS _assignee_scope_level,
-         CASE WHEN t.business_id IS NOT NULL THEN hierarchy_level(t.submitted_by, t.site_id, hd.department_id, t.team_id) END AS _submitter_scope_level,
+         CASE WHEN ${SCOPED} THEN hierarchy_level($1, t.site_id, hd.department_id, t.team_id) END AS _my_scope_level,
+         CASE WHEN ${SCOPED} THEN hierarchy_level(t.created_by, t.site_id, hd.department_id, t.team_id) END AS _creator_scope_level,
+         CASE WHEN ${SCOPED} THEN hierarchy_level(t.assignee_id, t.site_id, hd.department_id, t.team_id) END AS _assignee_scope_level,
+         CASE WHEN ${SCOPED} THEN hierarchy_level(t.submitted_by, t.site_id, hd.department_id, t.team_id) END AS _submitter_scope_level,
          (SELECT sp.name FROM sprints sp WHERE sp.id = t.sprint_id) AS sprint_name,
          (SELECT ep.name FROM epics ep WHERE ep.id = t.epic_id) AS epic_name,
          (SELECT re.name FROM releases re WHERE re.id = t.release_id) AS release_name,
@@ -82,12 +86,13 @@ const TODO_SELECT = `
          (SELECT json_agg(cx ORDER BY cx.day DESC) FROM (
             SELECT wc.day::text AS day, wc.to_day::text AS to_day, wc.reason, wc.note, wc.next_step, wc.streak, wc.stopped_by
               FROM work_carry wc WHERE wc.todo_id = t.id ORDER BY wc.day DESC LIMIT 2) cx) AS carry,
-         -- How many open tasks wait for this one, directly or down the chain.
-         (WITH RECURSIVE dn AS (
+         -- How many open tasks wait for this one, directly or down the chain. The walk down the chain is only started
+         -- for a task that something waits for: most have nothing, and starting it for every row was slow.
+         CASE WHEN EXISTS (SELECT 1 FROM todo_dependencies d0 WHERE d0.depends_on_id = t.id) THEN (WITH RECURSIVE dn AS (
             SELECT d3.todo_id, 1 AS depth FROM todo_dependencies d3 WHERE d3.depends_on_id = t.id
             UNION
             SELECT d4.todo_id, dn.depth + 1 FROM todo_dependencies d4 JOIN dn ON d4.depends_on_id = dn.todo_id WHERE dn.depth < 25
-          ) SELECT COUNT(DISTINCT dn.todo_id)::int FROM dn JOIN todos dx ON dx.id = dn.todo_id WHERE NOT dx.is_done) AS downstream_count,
+          ) SELECT COUNT(DISTINCT dn.todo_id)::int FROM dn JOIN todos dx ON dx.id = dn.todo_id WHERE NOT dx.is_done) ELSE 0 END AS downstream_count,
          t.workflow,
          (SELECT json_agg(json_build_object('id', wb.id, 'name', COALESCE(wu.name, wb.blocked_by_name), 'user_id', wb.blocked_by_user_id, 'note', wb.note) ORDER BY wb.id)
           FROM todo_blockers wb LEFT JOIN users wu ON wu.id = wb.blocked_by_user_id
