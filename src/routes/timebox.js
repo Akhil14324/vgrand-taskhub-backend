@@ -17,8 +17,7 @@ const { chatJSON } = require('../utils/openai');
  *   GET  /days?user_id=&from=&to= the status of each day in a range (the date strip)
  *   GET  /team?date=             everyone below me: who planned, who sent, and the numbers
  * "Above" is the Team monitor's rule (services/monitor.js): leadership sees everyone below them, a business head the
- * people below them in the businesses they head. A box nobody has sent shows only its status, never its contents,
- * except to admins and super admins, who see every person's box as saved (sent or not).
+ * people below them in the businesses they head. A box nobody has sent shows only its status, never its contents.
  */
 const router = express.Router();
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
@@ -38,30 +37,10 @@ const seenBy = async (boxId) => (await db.query(
    WHERE v.timebox_id = $1 ORDER BY v.seen_at`, [boxId]
 )).rows;
 
-/** Admins and super admins (the owner account included) read every box, sent or only saved. */
-const seesEverything = (user) => !!user && ['admin', 'super_admin'].includes(user.role);
-
-/** Everyone the viewer may look at: the people below them, plus every active person for an admin / super admin. */
-async function watchable(viewer) {
-  const { people } = await monitorablePeople(viewer.id);
-  if (!seesEverything(viewer)) return people;
-  const known = new Set(people.map((p) => p.id));
-  const rest = (await db.query(
-    `SELECT u.id, u.name, u.username, u.profile_picture, u.last_seen, u.title AS display_title,
-            COALESCE(array_agg(b.name ORDER BY b.name) FILTER (WHERE b.name IS NOT NULL), '{}') AS businesses,
-            COALESCE(array_agg(ub.business_id) FILTER (WHERE ub.business_id IS NOT NULL), '{}') AS business_ids
-     FROM users u
-     LEFT JOIN user_businesses ub ON ub.user_id = u.id
-     LEFT JOIN businesses b ON b.id = ub.business_id
-     WHERE u.status <> 'inactive' AND u.id <> $1
-     GROUP BY u.id ORDER BY u.name`, [viewer.id]
-  )).rows.filter((u) => !known.has(u.id)).map((u) => ({ ...u, level: null, tier: null }));
-  return [...people, ...rest];
-}
-
-/** The person `targetId` if the viewer may look at their box, else null. */
-async function below(viewer, targetId) {
-  return (await watchable(viewer)).find((p) => p.id === targetId) || null;
+/** The person `targetId` if the viewer sits above them, else null. */
+async function below(viewerId, targetId) {
+  const { people } = await monitorablePeople(viewerId);
+  return people.find((p) => p.id === targetId) || null;
 }
 
 /** People who sit above `userId` (who can read their sent box). */
@@ -101,15 +80,13 @@ router.get('/day/:date', authenticate, async (req, res, next) => {
       const row = await loadBox(req.user.id, date);
       return res.json({ ...shape(row, date, today, { mine: true }), mine: true, seen_by: row?.submitted_at ? await seenBy(row.id) : [] });
     }
-    const person = await below(req.user, targetId);
+    const person = await below(req.user.id, targetId);
     if (!person) return res.status(404).json({ error: 'You can only see the timeboxes of people below you' });
     const row = await loadBox(targetId, date);
     const out = shape(row, date, today, { mine: false });
-    const all = seesEverything(req.user);
-    // A box that was saved but not sent shows only its status, except to admins and super admins, who read it as saved.
-    if (!row?.submitted_at && !all) return res.json({ ...out, mine: false, person, box: null, summary: null });
-    if (row?.submitted_at) await db.query('INSERT INTO timebox_views (timebox_id, viewer_id) VALUES ($1, $2) ON CONFLICT DO NOTHING', [row.id, req.user.id]);
-    res.json({ ...out, mine: false, person, report: all ? row?.report || null : null });
+    if (!row?.submitted_at) return res.json({ ...out, mine: false, person, box: null, summary: null });
+    await db.query('INSERT INTO timebox_views (timebox_id, viewer_id) VALUES ($1, $2) ON CONFLICT DO NOTHING', [row.id, req.user.id]);
+    res.json({ ...out, mine: false, person });
   } catch (err) {
     next(err);
   }
@@ -280,7 +257,7 @@ router.get('/days', authenticate, async (req, res, next) => {
     const to = DATE.test(req.query.to || '') ? req.query.to : shift(today, 1);
     if (from > to || Date.parse(`${to}T00:00:00Z`) - Date.parse(`${from}T00:00:00Z`) > 62 * 86400000) return res.status(400).json({ error: 'Ask for at most two months' });
     const targetId = int(req.query.user_id) || req.user.id;
-    if (targetId !== req.user.id && !(await below(req.user, targetId))) return res.status(404).json({ error: 'You can only see the timeboxes of people below you' });
+    if (targetId !== req.user.id && !(await below(req.user.id, targetId))) return res.status(404).json({ error: 'You can only see the timeboxes of people below you' });
     const rows = (await db.query('SELECT * FROM timeboxes WHERE user_id = $1 AND box_date BETWEEN $2::date AND $3::date', [targetId, from, to])).rows;
     const byDate = new Map(rows.map((r) => [r.box_date, r]));
     const days = [];
@@ -298,20 +275,19 @@ router.get('/team', authenticate, async (req, res, next) => {
   try {
     const date = dateParam(req, res);
     if (!date) return;
-    const people = await watchable(req.user);
-    const all = seesEverything(req.user);
+    const { people } = await monitorablePeople(req.user.id);
     if (!people.length) return res.json({ date, people: [], counts: { sent: 0, planned: 0, none: 0 } });
     const rows = (await db.query('SELECT * FROM timeboxes WHERE box_date = $1::date AND user_id = ANY($2::int[])', [date, people.map((p) => p.id)])).rows;
     const byUser = new Map(rows.map((r) => [r.user_id, r]));
     const list = people.map((p) => {
       const row = byUser.get(p.id);
       const s = summarize(row);
-      // Before it is sent only the status shows (admins and super admins also see what was saved).
+      // Before it is sent only the status shows; the numbers are part of the contents.
       return {
         id: p.id, name: p.name, profile_picture: p.profile_picture, display_title: p.display_title, businesses: p.businesses, business_ids: p.business_ids,
         status: s.status, submitted_at: row?.submitted_at || null,
-        summary: row?.submitted_at || all ? s : null,
-        top: row?.submitted_at || all ? (row?.priorities || []).map((x) => x.text) : [],
+        summary: row?.submitted_at ? s : null,
+        top: row?.submitted_at ? (row.priorities || []).map((x) => x.text) : [],
       };
     });
     const counts = { sent: 0, planned: 0, none: 0 };
