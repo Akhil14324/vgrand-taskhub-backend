@@ -26,6 +26,7 @@ const { setDependencies } = require('../services/dependencies');
 const { recipeList, buildRecipe, isBoardProfile } = require('../utils/boardRecipes');
 const { runImport } = require('../services/boardImport');
 const { buildProcess } = require('../utils/process');
+const { statusesOnDay } = require('../services/statusOnDay');
 
 /**
  * Boards (migration 055), mounted at /api/boards. See MONDAY_FEATURE_SPEC.md sections 2–5.
@@ -37,6 +38,7 @@ const { buildProcess } = require('../utils/process');
  *   GET    /                                      boards the viewer may see
  *   POST   /                                      { scope, business_id?, site_id?, name, ... }
  *   GET    /:id                                   board, columns, labels, groups, views, items, values
+ *   GET    /:id/status-on?date=YYYY-MM-DD         { date, statuses: { [todoId]: status | null } } each task's status at the end of that day
  *   PATCH  /:id                                   { name?, description?, icon?, color?, privacy?, item_word?, archived? }
  *   POST   /:id/columns                           { kind, title?, system_key?, settings?, after? }
  *   PATCH  /:id/columns/:cid                      { title?, description?, width?, settings? }
@@ -539,6 +541,20 @@ router.get('/for-item/:todoId(\\d+)', authenticate, withActor, async (req, res, 
     const out = todo ? await propertiesFor(todo, req.actor) : null;
     if (!out) return res.status(404).json({ error: 'Item not found' });
     res.json(out);
+  } catch (err) {
+    next(err);
+  }
+});
+
+// The morning review: each task's status at the end of a past day, rebuilt from its event log. Only tasks the viewer
+// already sees on this board are answered (null = it did not exist yet).
+router.get('/:id(\\d+)/status-on', authenticate, withActor, boardParam('view'), async (req, res, next) => {
+  try {
+    const date = String(req.query.date || '');
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || Number.isNaN(Date.parse(date))) return res.status(400).json({ error: 'Choose a day' });
+    const scope = boardItems(req.board, `(NOT t.is_done OR t.done_at > NOW() - INTERVAL '60 days')`);
+    const items = await listTodos(req.actor.id, { actor: req.actor, where: scope.where, params: scope.params, tail: 'ORDER BY t.id LIMIT 5000' });
+    res.json({ date, statuses: await statusesOnDay(items.map((t) => t.id), date) });
   } catch (err) {
     next(err);
   }
