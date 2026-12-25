@@ -1,4 +1,5 @@
 const db = require('../db');
+const { NOT_DEPT_TASK } = require('../services/todoQueries');
 const { notify } = require('../utils/notify');
 const { todoActionLinks } = require('../utils/quickAction');
 const { APP_TIMEZONE, todayInAppZone, advance } = require('../utils/recurrence');
@@ -97,7 +98,7 @@ async function sendCustomReminders() {
     `SELECT t.id, t.title, t.is_done, t.remind_date::text AS remind_date, t.remind_repeat,
             to_char(t.remind_time, 'HH12:MI AM') AS at
      FROM todos t
-     WHERE t.remind_date IS NOT NULL AND t.remind_time IS NOT NULL AND t.remind_sent_at IS NULL
+     WHERE ${NOT_DEPT_TASK('t')} AND t.remind_date IS NOT NULL AND t.remind_time IS NOT NULL AND t.remind_sent_at IS NULL
        AND ((t.remind_date + t.remind_time) AT TIME ZONE $1) <= NOW()`,
     [APP_TIMEZONE]
   );
@@ -145,7 +146,7 @@ async function sendEarlyReminders() {
   const candidates = await db.query(
     `SELECT t.id, t.title, o AS minutes, to_char(t.due_time, 'HH12:MI AM') AS at
      FROM todos t, unnest(t.reminder_offsets) AS o
-     WHERE t.is_done = FALSE
+     WHERE ${NOT_DEPT_TASK('t')} AND t.is_done = FALSE
        AND t.due_date IS NOT NULL AND t.due_time IS NOT NULL
        AND NOT (o = ANY(t.reminders_sent))
        AND ((t.due_date + t.due_time) AT TIME ZONE $1) - make_interval(mins => o) <= NOW()

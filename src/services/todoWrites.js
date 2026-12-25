@@ -126,10 +126,12 @@ async function deleteTodo(actor, existing, d = real) {
  * Mark a to-do finished (or, when it repeats, roll it to its next date and start every clock again).
  * Everything below it is finished too. Returns the next due date for a repeating to-do, else null.
  */
-async function finishTodo(existing, actor, { doneBy = actor.id, reviewed = false } = {}) {
+async function finishTodo(existing, actor, { doneBy = actor.id, reviewed = false, overrideReason = null, skipGate = false } = {}) {
   // The last gate: however finishing was asked for, a task that needs review is only finished by its approval.
   const refused = await completionProblem(existing.id, actor.id, { reviewed });
   if (refused) throw Object.assign(new Error(refused.error), { statusCode: refused.status });
+  // A step of the road to opening with steps still open before it: warn (409 gate_open) unless a reason came with the tick.
+  if (!reviewed && !skipGate) await require('./programme').gateForTodo(existing.id, actor, overrideReason);
   const evt = { todoId: existing.id, userId: actor.id, subjectId: existing.assignee_id };
   const below = await descendantIds(existing.id);
   const snapshot = completionSnapshot(existing);
@@ -170,6 +172,8 @@ async function finishTodo(existing, actor, { doneBy = actor.id, reviewed = false
   await clearWarnings(existing.id);
   await logEvent({ ...evt, kind: 'completed', meta: snapshot });
   await releaseDependents(existing.id, actor);
+  // A task that is a step of a programme (the hospital's road to opening) finishes its activity too. Never blocks a tick.
+  await require('./programme').onTodoDone(existing.id, actor);
   return null;
 }
 
@@ -203,6 +207,7 @@ async function reopenTodo(existing, actor) {
   );
   await setStatus(existing.id, target);
   await logEvent({ todoId: existing.id, userId: actor.id, subjectId: existing.assignee_id, kind: 'reopened', to: target });
+  await require('./programme').onTodoReopened(existing.id, actor);
 
   let parentId = existing.parent_id;
   while (parentId) {
@@ -249,7 +254,7 @@ async function submitForReview(existing, actor) {
  * review goes "in review" instead of closing. Ticking a parent ticks everything below it; reopening a
  * sub-task reopens its finished parents. `existing` is the to-do as getTodoFor() returns it for `actor`.
  */
-async function toggleTodo(actor, existing, d = real) {
+async function toggleTodo(actor, existing, d = real, { overrideReason = null } = {}) {
   if (!existing.permissions.can_change_status) {
     return { status: 403, body: { error: 'You cannot update this one' } };
   }
@@ -300,7 +305,7 @@ async function toggleTodo(actor, existing, d = real) {
   } else if (existing.business_id && existing.requires_approval && !existing.permissions.can_edit && !d.isLeader(actor)) {
     await d.submitForReview(existing, actor);
   } else {
-    rolledTo = await d.finishTodo(existing, actor);
+    rolledTo = await d.finishTodo(existing, actor, { overrideReason });
     if (existing.business_id) await d.ensureMember(existing.id, actor.id, actor.id);
     if (!rolledTo) await d.requestStepReview(existing, actor);
   }
@@ -460,7 +465,9 @@ async function updateTodo(actor, existing, input, d = real) {
     await d.logEvent({ ...evt, kind: 'deadline_changed', from: existing.deadline_date, to: deadline });
   }
   if (priority !== existing.priority) {
-    await d.logEvent({ ...evt, kind: 'priority_changed', from: `P${existing.priority}`, to: `P${priority}` });
+    // A manager says why (workflow, migration 104): the reason is kept on the activity entry and shown with it.
+    const why = typeof input.priority_reason === 'string' ? input.priority_reason.replace(/\s+/g, ' ').trim().slice(0, 300) : '';
+    await d.logEvent({ ...evt, kind: 'priority_changed', from: `P${existing.priority}`, to: `P${priority}`, ...(why ? { note: why } : {}) });
   }
   if (title !== existing.title || (notes || '') !== (existing.notes || '')) {
     await d.logEvent({ ...evt, kind: 'edited', note: title !== existing.title ? 'Title changed' : 'Description changed' });
@@ -562,13 +569,15 @@ async function reorderTodos(actor, input, d = real) {
  * DELETE /api/collab/attachments/:id — the uploader, the to-do's creator, or whoever may edit it.
  */
 async function deleteAttachment(actor, attachmentId, d = real) {
-  const found = await d.db.query('SELECT id, todo_id, user_id FROM todo_attachments WHERE id = $1', [attachmentId]);
+  const found = await d.db.query('SELECT id, todo_id, user_id, review_id, draft FROM todo_attachments WHERE id = $1', [attachmentId]);
   const row = found.rows[0];
   const todo = row ? await d.getTodoFor(row.todo_id, actor.id, actor) : null;
   if (!row || !todo) return { status: 404, body: { error: 'File not found' } };
   if (row.user_id !== actor.id && todo.created_by !== actor.id && !todo.permissions.can_edit) {
     return { status: 403, body: { error: 'You can only remove your own files' } };
   }
+  // A reviewer's evidence for a decision that was sent stays with that round of review.
+  if (row.review_id && !row.draft) return { status: 409, body: { error: 'This file explains a review decision, so it stays in the review history' } };
   // What was sent for review stays, so every earlier submission can still be seen as it was.
   const sent = await d.db.query('SELECT 1 FROM task_reviews WHERE todo_id = $1 AND attachment_ids @> to_jsonb($2::int) LIMIT 1', [row.todo_id, row.id]);
   if (sent.rows.length) return { status: 409, body: { error: 'This file was sent for review, so it stays in the review history' } };
@@ -634,7 +643,7 @@ async function addComment(actor, existing, input, d = real) {
   );
   if (attachmentIds.length) {
     await d.db.query(
-      'UPDATE todo_attachments SET comment_id = $1, draft = FALSE WHERE id = ANY($2::int[]) AND todo_id = $3 AND user_id = $4 AND comment_id IS NULL',
+      'UPDATE todo_attachments SET comment_id = $1, draft = FALSE WHERE id = ANY($2::int[]) AND todo_id = $3 AND user_id = $4 AND comment_id IS NULL AND review_id IS NULL',
       [inserted.rows[0].id, attachmentIds, existing.id, actor.id]
     );
   }

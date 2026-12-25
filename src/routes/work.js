@@ -51,8 +51,19 @@ router.get('/search', authenticate, withActor, async (req, res, next) => {
       ),
     ]);
     const lower = q.toLowerCase();
+    // A task code (C12.07, a2.03, P3) finds its task in every business the person may see, department editors included.
+    let byCode = [];
+    const taskCodes = require('../services/taskCodes');
+    if (taskCodes.looksLikeCode(q)) {
+      const deptTools = require('../services/deptTools');
+      const ids = new Set([...actor.memberships.keys(), ...(actor.editorOf || [])]);
+      if (isLeader(actor)) (await db.query('SELECT DISTINCT business_id AS id FROM department_editors')).rows.forEach((r) => ids.add(r.id));
+      for (const b of ids) { try { byCode.push(...await deptTools.searchTasks(actor, b, q, { limit: 8 })); } catch { /* not theirs */ } }
+    }
+    const seen = new Set(items.map((t) => t.id));
     res.json({
-      items: items.map((t) => ({
+      items: [...byCode.filter((c) => !seen.has(c.id)).map((c) => ({ id: c.id, title: c.title, code: c.code, is_done: c.status === 'done', status: c.status, business_name: c.department, due_date: c.due_date })), ...items].map((t) => ({
+        code: t.code || undefined,
         id: t.id, title: t.title, is_done: t.is_done, status: t.status, board_id: t.board_id,
         business_name: t.business_name, due_date: t.due_date, assignee_name: t.assignee_name,
       })),

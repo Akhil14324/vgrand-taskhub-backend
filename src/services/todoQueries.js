@@ -20,6 +20,9 @@ const TODO_SELECT = `
          t.site_id, t.team_id, t.project_id, hd.department_id,
          (SELECT st.name FROM sites st WHERE st.id = t.site_id) AS site_name,
          (SELECT dn.name FROM departments dn WHERE dn.id = hd.department_id) AS department_name,
+         -- The goal it serves (its own, else its main task's; migration 103). A private goal's name is its owner's alone.
+         tg.goal_id, (tg.goal_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM goal_tasks own WHERE own.todo_id = t.id)) AS goal_inherited,
+         (SELECT gg.title FROM goals gg WHERE gg.id = tg.goal_id AND (gg.scope <> 'personal' OR gg.owner_id = $1)) AS goal_title,
          (SELECT tn.name FROM teams tn WHERE tn.id = t.team_id) AS team_name,
          (SELECT pn.name FROM projects pn WHERE pn.id = t.project_id) AS project_name,
          CASE WHEN t.business_id IS NOT NULL THEN hierarchy_level($1, t.site_id, hd.department_id, t.team_id) END AS _my_scope_level,
@@ -57,13 +60,35 @@ const TODO_SELECT = `
          ${needsReviewSql('t')} AS needs_review,
          (SELECT json_build_object('id', lr.id, 'status', lr.status, 'kind', lr.decision_kind, 'note', LEFT(lr.decision_note, 500),
                    'by', COALESCE(lr.decided_by_name, lr.reviewer_name), 'at', lr.decided_at, 'new_due_date', lr.new_due_date,
-                   'reviewer_id', lr.reviewer_id)
+                   'reviewer_id', lr.reviewer_id,
+                   -- The photos and PDFs the reviewer attached to this decision (rework evidence, migration 102).
+                   'files', (SELECT json_agg(json_build_object('id', ra.id, 'url', ra.url, 'filename', ra.filename, 'mime', ra.mime,
+                                                               'size', ra.size_bytes) ORDER BY ra.id)
+                             FROM todo_attachments ra WHERE ra.review_id = lr.id AND ra.draft = FALSE))
           FROM task_reviews lr WHERE lr.todo_id = t.id AND lr.status <> 'withdrawn' AND (lr.status <> 'pending' OR t.status = 'in_review')
           ORDER BY lr.id DESC LIMIT 1) AS last_review,
          (SELECT COUNT(*)::int FROM todo_blockers bl WHERE bl.todo_id = t.id AND bl.resolved_at IS NULL) AS open_blocker_count,
-         (SELECT json_agg(json_build_object('id', dp.id, 'title', dp.title, 'due_date', dp.due_date, 'is_done', dp.is_done) ORDER BY dp.id)
-          FROM todo_dependencies td JOIN todos dp ON dp.id = td.depends_on_id
+         (SELECT json_agg(json_build_object('id', dp.id, 'title', dp.title, 'due_date', dp.due_date, 'is_done', dp.is_done,
+                                            'status', dp.status, 'assignee_id', dp.assignee_id, 'assignee_name', dpu.name) ORDER BY dp.id)
+          FROM todo_dependencies td JOIN todos dp ON dp.id = td.depends_on_id LEFT JOIN users dpu ON dpu.id = dp.assignee_id
           WHERE td.todo_id = t.id AND hierarchy_can_see($1, dp.business_id, dp.site_id, dp.project_id)) AS depends_on,
+         -- Workflow (migration 104): blocked while anything it depends on is open (seen or not); ready once all of it is done
+         -- and it has not been started. Computed, never stored, so it can never go stale.
+         CASE WHEN t.is_done THEN NULL
+              WHEN EXISTS (SELECT 1 FROM todo_dependencies d1 JOIN todos p1 ON p1.id = d1.depends_on_id WHERE d1.todo_id = t.id AND NOT p1.is_done) THEN 'blocked'
+              WHEN t.status = 'todo' AND EXISTS (SELECT 1 FROM todo_dependencies d2 WHERE d2.todo_id = t.id) THEN 'ready' END AS dep_state,
+         -- Carry-forward (migration 107): its last two carries, newest first (the one that brought it into today and
+         -- today's own stop): the day it stopped, where, what is next and when it goes on.
+         (SELECT json_agg(cx ORDER BY cx.day DESC) FROM (
+            SELECT wc.day::text AS day, wc.to_day::text AS to_day, wc.reason, wc.note, wc.next_step, wc.streak, wc.stopped_by
+              FROM work_carry wc WHERE wc.todo_id = t.id ORDER BY wc.day DESC LIMIT 2) cx) AS carry,
+         -- How many open tasks wait for this one, directly or down the chain.
+         (WITH RECURSIVE dn AS (
+            SELECT d3.todo_id, 1 AS depth FROM todo_dependencies d3 WHERE d3.depends_on_id = t.id
+            UNION
+            SELECT d4.todo_id, dn.depth + 1 FROM todo_dependencies d4 JOIN dn ON d4.depends_on_id = dn.todo_id WHERE dn.depth < 25
+          ) SELECT COUNT(DISTINCT dn.todo_id)::int FROM dn JOIN todos dx ON dx.id = dn.todo_id WHERE NOT dx.is_done) AS downstream_count,
+         t.workflow,
          (SELECT json_agg(json_build_object('id', wb.id, 'name', COALESCE(wu.name, wb.blocked_by_name), 'user_id', wb.blocked_by_user_id, 'note', wb.note) ORDER BY wb.id)
           FROM todo_blockers wb LEFT JOIN users wu ON wu.id = wb.blocked_by_user_id
           WHERE wb.todo_id = t.id AND wb.resolved_at IS NULL AND wb.kind IN ('dependency', 'waiting_on') AND wb.blocked_by_todo_id IS NULL
@@ -74,6 +99,8 @@ const TODO_SELECT = `
          (SELECT json_build_object('body', LEFT(lc.body, 300), 'author', lu.name, 'at', lc.created_at)
           FROM todo_comments lc LEFT JOIN users lu ON lu.id = lc.user_id
           WHERE lc.todo_id = t.id ORDER BY lc.created_at DESC, lc.id DESC LIMIT 1) AS latest_comment,
+         -- A step of the road to opening: the latest day it can finish without holding the opening up (the due date is its work date).
+         (SELECT pa.late_finish FROM programme_activities pa WHERE pa.todo_id = t.id ORDER BY pa.id LIMIT 1) AS can_slip_to,
          (SELECT json_agg(json_build_object('id', u.id, 'name', u.name, 'username', u.username,
                                             'profile_picture', u.profile_picture) ORDER BY m2.added_at)
           FROM todo_members m2 JOIN users u ON u.id = m2.user_id
@@ -100,6 +127,7 @@ const TODO_SELECT = `
          su.role AS _submitter_role, su.org_level AS _submitter_org_level, sub.designation AS _submitter_designation
   FROM todos t
   LEFT JOIN LATERAL (SELECT hierarchy_task_department(t.id) AS department_id) hd ON true
+  LEFT JOIN LATERAL (SELECT task_goal(t.id) AS goal_id) tg ON true
   LEFT JOIN todo_members tm ON tm.todo_id = t.id AND tm.user_id = $1
   LEFT JOIN todo_board_order bo ON bo.todo_id = t.id AND bo.user_id = $1
   JOIN users cu ON cu.id = t.created_by
@@ -132,7 +160,19 @@ const TODO_SELECT = `
 const VISIBLE = `(tm.user_id IS NOT NULL OR 0 = ANY($3::int[]) OR (t.business_id IS NOT NULL
     AND ($2::boolean OR t.business_id = ANY($3::int[]))
     AND (t.site_id IS NULL OR $2::boolean OR t.business_id = ANY($4::int[]) OR hierarchy_sees_task($1, t.site_id, t.project_id))
-    AND (t.review_state <> 'rejected' OR $2::boolean OR t.business_id = ANY($4::int[]))))`;
+    AND (t.review_state <> 'rejected' OR $2::boolean OR t.business_id = ANY($4::int[])))
+  -- A department editor (a negative business id in $3, see viewerParams): the department tasks of that business only.
+  OR (t.business_id IS NOT NULL AND (0 - t.business_id) = ANY($3::int[]) AND hierarchy_task_department(t.id) IS NOT NULL))`;
+
+/**
+ * Department tasks stay off personal lists (Part G4 of the hospital brief): a task in a department of a business that has
+ * department editors, or anything under one, never shows in My work, Top three, personal boards, today and inbox lists,
+ * carry-forward or personal reminders, whoever is set as its lead. They show in Departments, the road to opening, search,
+ * the assistant and the daily brief. Businesses without department editors are not affected.
+ */
+const NOT_DEPT_TASK = (a = 't') => `NOT (${a}.business_id IS NOT NULL
+    AND EXISTS (SELECT 1 FROM department_editors de WHERE de.business_id = ${a}.business_id)
+    AND hierarchy_task_department(${a}.id) IS NOT NULL)`;
 
 /**
  * Decorated rows for a viewer. `where` may use $5 and up; `tail` is appended (ORDER BY / LIMIT).
@@ -142,11 +182,11 @@ const VISIBLE = `(tm.user_id IS NOT NULL OR 0 = ANY($3::int[]) OR (t.business_id
 const DUMPED = { hide: 'tm.dumped_at IS NULL', only: 'tm.dumped_at IS NOT NULL', any: 'TRUE' };
 // Following a to-do I handed to someone (migration 064): hidden from normal lists, returned on request.
 const WATCHING = { hide: 'tm.watching IS NOT TRUE', only: 'tm.watching IS TRUE', any: 'TRUE' };
-async function listTodos(userId, { where = 'TRUE', params = [], tail = '', actor = null, listOnly = false, seeAll = false, dumped = 'hide', watching = 'hide' } = {}) {
+async function listTodos(userId, { where = 'TRUE', params = [], tail = '', actor = null, listOnly = false, seeAll = false, dumped = 'hide', watching = 'hide', personal = false } = {}) {
   const a = actor || await loadActor(userId);
   const viewer = listOnly ? listOnlyParams(userId) : await viewerParams(userId, a, seeAll);
   const result = await db.query(
-    `${TODO_SELECT} WHERE ${VISIBLE} AND ${DUMPED[dumped] || DUMPED.hide} AND ${WATCHING[watching] || WATCHING.hide} AND (${where}) ${tail}`,
+    `${TODO_SELECT} WHERE ${VISIBLE} AND ${DUMPED[dumped] || DUMPED.hide} AND ${WATCHING[watching] || WATCHING.hide} AND (${where})${personal ? ` AND ${NOT_DEPT_TASK('t')}` : ''} ${tail}`,
     [...viewer, ...params]
   );
   return result.rows.map((row) => decorateTodo(row, a));
@@ -224,6 +264,7 @@ async function heightOf(todoId) {
 }
 
 module.exports = {
+  NOT_DEPT_TASK,
   TODO_SELECT,
   VISIBLE,
   listTodos,

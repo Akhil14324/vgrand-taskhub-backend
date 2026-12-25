@@ -72,9 +72,30 @@ async function visit(userIds, fromId, kind, extra = {}) {
  *   store=false skips the notifications table (used for chat messages).
  *   push=false never pushes; the default pushes only the types in utils/pushPolicy.js; 'always' pushes any type.
  */
+// Department tasks have no owner (Part G4): what would go to "whoever has it" goes to the department editors instead.
+const TO_EDITORS = new Set(['todo_assigned', 'todo_due', 'todo_overdue', 'todo_reminder']);
+async function departmentEditorsFor(todoId) {
+  const t = (await db.query(
+    `SELECT t.business_id FROM todos t WHERE t.id = $1 AND hierarchy_task_department(t.id) IS NOT NULL
+        AND EXISTS (SELECT 1 FROM department_editors de WHERE de.business_id = t.business_id)`, [todoId])).rows[0];
+  if (!t) return null;
+  return (await db.query('SELECT user_id FROM department_editors WHERE business_id = $1', [t.business_id])).rows.map((r) => r.user_id);
+}
+
 async function notify(userIds, { type, title, body, data = {} }, { store = true, push = true, exclude = [] } = {}) {
-  const ids = uniqueIds(userIds, exclude);
+  let ids = uniqueIds(userIds, exclude);
   if (ids.length === 0) return;
+  if (TO_EDITORS.has(type) && data && data.todoId) {
+    try { const editors = await departmentEditorsFor(data.todoId); if (editors && editors.length) ids = uniqueIds(editors, exclude); } catch { /* keep the original people */ }
+  }
+  if (ids.length === 0) return;
+  // A department task shows its code (C12.07) in front of the text, so people can tell which step it is.
+  if (data && data.todoId && !data.code) {
+    try {
+      const code = await require('../services/taskCodes').codeFor(data.todoId);
+      if (code) { data = { ...data, code }; if (body && !String(body).includes(code)) body = `${code}  ${body}`; }
+    } catch { /* a notification never waits on a code */ }
+  }
   const actor = currentActorId();
   if (actor) visit(ids, actor, type, { todoId: data.todoId || null, text: String(body || '').slice(0, 90) }).catch(() => {});
   try {

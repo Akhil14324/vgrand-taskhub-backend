@@ -72,6 +72,127 @@ See `.env.example`. Notable ones:
 
 Jobs: `jobs/overdueNotifications.js` (daily) and `jobs/todoReminders.js` (every minute, for to-dos with a due time).
 
+### Workflow and dependencies (migration 104)
+
+- `todo_dependencies` drive readiness; nothing is stored for it. Every task from `TODO_SELECT` carries `dep_state` (`blocked` while a prerequisite is open, `ready` once all are done and it has not started), `downstream_count` (open tasks waiting on it, any depth) and `depends_on[]` with each prerequisite's status and owner.
+- When a task finishes, `announceReady()` (`services/todoTimeline.js`) logs a `ready` activity entry on every task that became ready and notifies its owner (`todo_ready`).
+- `PUT /api/todos/:id/depends-on { ids }` (`routes/todoWorkflow.js`): tasks the person can see in the same company (or personal with personal), at most 30, loops refused; dates move according to the board's Dependent On mode.
+- `PUT /api/todos/:id/workflow` merges contact and coordination details into `todos.workflow` (`utils/workflowInfo.js` `cleanWorkflow`, tested): `contact_name`, `contact_phone`, `contact_email`, `vendor`, `contact_status` (`not_contacted`, `contacted`, `awaiting_response`, `meeting_scheduled`, `confirmed`), `last_contact`, `follow_up`, `next_action`, `partners[]`, `coordinator_id`, `approver_id`. A status change writes a `contact` activity entry.
+- `PUT /api/todos/:id` takes `priority_reason`; it becomes the note of the `priority_changed` entry.
+- `GET /api/me/work` also returns `yesterday`, `critical`, `ready`, `blocked` (kept apart from the rest), `follow_ups`, `awaiting_approval` and `next` ({ todo, reason }, from `workOrder`).
+- Job `jobs/workflowAlerts.js` (hourly, 09:00 to 12:00): `follow_up_due` to the owner and coordinator when a follow-up date arrives or a contact has been awaiting a response for 3 days; `task_escalated` to the people above when a business task is late by its priority's limit (`ESCALATION_RULES`, JSON, default `{"1":1,"2":3}`). `workflow_alerts` keeps one alert per task, kind and day, so nothing is sent twice.
+
+### Hospital departments, quotes and decisions (migrations 111-113)
+
+- **111_hospital_departments.sql**: the hospital business (name matches `%health%care%`, not archived) gets six departments (Construction & MEP, Purchase & Vendors, Approvals & Licences, Finance & Loan, Hospital Setup & Handover, HR & Doctors). Generic departments nothing uses (no classification, goal, team or project) are archived, never deleted; the owners (kaushal, akhil, vamsi_krishna, deepika_m, ashok, nagarjuna) become `member`s of the business if they are not yet (designations are never changed). `ensureDefaults()` in `services/departments.js` only fills a business with zero department rows and archived rows count, so the generic ones do not come back. Nothing happens when there is no such business.
+- **112_task_quotes_decisions.sql**: `task_quotes` and `task_decisions` (row level security on, index on `todo_id`), and `todo_attachments.quote_id` so a quote's files are ordinary task files. Routes (`routes/taskQuotes.js`, `routes/taskDecisions.js`, under `/api/todos/:id/...`, same permission as `PUT /todos/:id/workflow`): `GET|POST /quotes`, `PUT /quotes/:qid`, `PUT /quotes/:qid/status` (awaited, received, shortlisted, rejected, expired), `POST /quotes/:qid/select` (`{ replace }`; records the vendor in `workflow.vendor_id` / `vendor`, ticks and finishes nothing), `POST /quotes/:qid/unselect`, `POST /quotes/:qid/requote` (`{ follow_up, note }`: back to Awaited plus a `vendor_communications` row), file upload with `POST /api/collab/todos/:id/attachments?quote_id=`; `GET|POST /decisions`, `PUT /decisions/:did/decide` (`{ chosen, reason }`) and `/reopen`. Each change writes a task activity entry (`quote_added`, `quote_changed`, `quote_selected`, `decision_added`, `decision_decided`, `decision_reopened`) and tells the task's owner. A pending entry on a task can now be of kind `decision` (`PENDING_KINDS` in `utils/workflowInfo.js`).
+- **113_hospital_phase1_data.sql**: the hospital's phase 1 data (37 work categories, 409 tasks, 72 quotes, 11 existing tasks put in a department), embedded as JSON and built like 110. Every task loads Not started and every quote Received or Awaited, never Selected; "Our read" is a hint kept in `workflow.last_response`. Users are found by username (a missing one leaves the task unassigned and prints a NOTICE). Safe to run twice (same title under the same parent, same vendor and title on a task are skipped).
+- **Focus business:** `DEPARTMENTS_FOCUS_BUSINESS` (a business id) is returned by `GET /api/departments/structure` as `focus_business_id` and is the business the Departments screen opens on. Without it the hospital business (same name match) is used.
+
+### Smart prioritisation (migration 105)
+
+- `utils/prioritize.js` (pure, tested in `prioritize.test.js`) works out for each open task: importance (its priority, raised when it holds up critical work), urgency (overdue / immediate = within 3 hours / today / this week / later), readiness (ready / blocked / scheduled / completed), impact (what waits for it), the category (do_now, schedule, delegate, do_later), a score, the reasons, whom to contact, what it blocks, what happens after it and, for blocked or scheduled work, what to do instead. Blocked tasks never get a rank.
+- `GET /api/me/plan?person=` (`services/plan.js` `planFor`): the person's plan: `first`, `order`, `sections` (do_now, yesterday, today, important_later, upcoming, blocked, follow_ups, later), `counts`, `items[].plan`, `awaiting_approval`. Allowed for yourself, level 0, or someone you monitor. `GET /api/me/plan/people` lists whose plan you may open.
+- `PUT /api/todos/:id/order { move: first|up|down|last, reason }` and `DELETE /api/todos/:id/order` (`routes/todoWorkflow.js`): a manager's override of the worked-out order, kept in `task_order_overrides` (one per task), written to the activity as `order_changed` and sent to the assignee as `todo_adjusted`. Not for your own tasks.
+
+### Vendor coordination and follow-ups (migration 106)
+
+Vendors and contractors never log in; the people inside follow them up.
+
+- **Tables:** `vendors` (one profile per company and name: kind vendor / contractor / consultant, trade, contact person, phone, WhatsApp, email, notes, `archived_at`), `vendor_communications` (one row per call, WhatsApp, email, meeting or site visit logged on a task: notes, vendor response, status after, committed date, follow-up, `attachment_ids`) and `vendor_settings` (one row of reminder settings). The migration made a profile for every vendor name already typed on a task and set `workflow.vendor_id`.
+- **Task fields** (`todos.workflow`, `cleanWorkflow` in `utils/workflowInfo.js`): `vendor_id`, `contractor_id`, `coordinator_id` (talks to the vendor), `approver_id`, `contact_status` (not_contacted, contacted, awaiting_response, follow_up_required, meeting_scheduled, confirmed, resolved; never the task's own status), `last_contact`, `last_response`, `committed_date`, `follow_up`, `meeting_date` / `meeting_time`, `pending` (`[{ text, kind: drawing|quotation|document|other, done }]`), `next_action`, `partners`.
+- **Approval:** an `approver_id` other than the assignee makes the task need review (`needsReviewSql` in `services/reviewRule.js`); the review goes to that approver by default. Tasks waiting on it are released only when it is finished and approved, never because the vendor was contacted.
+- **Rules** (`utils/vendorFollowups.js`, pure, tested): `assessFollowUp(task)` gives the category (contact_now, yesterday, today, awaiting, scheduled, important_later, later, settled), urgency, score, reasons, whom to contact, next action, the work it holds up and what happens after. A vendor contacted recently with the next step booked is not flagged for holding up work. `buildCentre` adds the sections, panels (missed, blockers, meetings, approvals, today_followups) and the next recommended action.
+- **Endpoints:** `GET /api/vendors/centre?scope=mine|team|all&business_id&department_id&person_id` (the client asks per department, from the Departments screen's Vendors view: with `business_id` the default scope is everything there the viewer may see, `mine` narrows it; `department_id=none` = the business's tasks without a department), `GET|POST /api/vendors`, `GET|PATCH|DELETE /api/vendors/:id` (DELETE archives), `GET|PUT /api/vendors/settings` (PUT: leadership), `GET|POST /api/todos/:id/communications`.
+- **Alerts:** `jobs/workflowAlerts.js` `vendorAlerts()` sends `vendor_followup` (data `{ todoId, screen: 'Departments', view: 'vendors', businessId, departmentId, level, kinds }`, which opens the task's department on its Vendors view) once per task per day, between the settings' hours, to whoever talks to the vendor (else the owner); the owner too when it is "contact now". Each says whom, why, how urgent and what it affects.
+
+### Work carry-forward and daily follow-up (migration 107)
+
+- **Tables:** `work_carry` (one row per task per day it stopped: `day`, `to_day`, `person_id`, `reason` stopped | in_progress | due | overdue, `note`, `next_step`, `streak`, `stopped_by`, `reminded_at`, `followed_at`, `escalated_at`; unique `(todo_id, day)`) and `carry_settings` (one row, JSONB).
+- **Job:** `jobs/carryForward.js`, every 15 minutes in the app time zone. From `carry_hour` (19): open department tasks and steps that are in progress, due today or late get a row (never finished, in review, Stuck, On hold, blocked or not started yet; rules in `utils/carryForward.js`, tested). From `remind_hour` (9) on `to_day`: `work_carried` to the person responsible, one per department, with where it stopped and what is next. From `followup_hour` (15, at least 3 hours later): `carry_followup` when nothing has happened on it since. At `escalate_after` days in a row (3) and as often again: `carry_escalated` to the people who monitor that person and the task's creator. Notification data `{ screen: 'Departments', businessId, departmentId, quick: 'carried', todoId? }`.
+- **Endpoints:** `GET /api/todos/:id/carry` (`{ history, today, settings }`), `POST /api/todos/:id/carry { note, next_step, resume_on }` ("Stop for today"; people on the task; logs a `carried` event), `DELETE /api/todos/:id/carry` (take today's stop back), `GET|PUT /api/carry/settings` (`enabled`, `carry_hour`, `remind_hour`, `followup_hour`, `escalate_after`, `include_overdue`, `skip_sundays`; PUT is leadership only). `TODO_SELECT` returns `carry`: the task's last two rows, newest first; `/me/plan` lists carried work under `yesterday` with the reason in `plan.why`.
+
+### Voice assistant: full voice control (migration 108)
+
+A screen of its own in the app (route `Voice`, "Voice assistant" in the sidebar and the phone More menu) for people who do not read English or are new to apps: one big microphone, everything said aloud, words on screen optional.
+
+- **Languages:** Telugu, Hindi, English, Tamil, Kannada, Malayalam, Marathi, Bengali, Gujarati, Punjabi and Odia (`utils/voiceLang.js`, tested). The language is detected from what is heard (the speech service's answer, then the script of the words) and the answer comes back in it; mixed Telugu or Hindi with English words is fine. A person can fix their language by voice ("speak Telugu from now on") or from the language button; it is kept in `voice_profiles`.
+- **Flow (`POST /api/voice/turn`):** the app records one utterance (the microphone opens only after a tap and closes by itself after ~1.3 s of quiet; nothing is recorded in the background) → speech to text → `services/voice/agent.js` runs the AI with tools → the answer is spoken (server voice when set up, else the device's voice). With "Keep talking" on, the app listens again after each answer and stops after two silent turns.
+- **Tools (`services/voice/tools.js`)** call the app's own API as the speaker (`services/automation/internalApi.js`), so every permission, rule, notification and timeline entry is the app's own, nothing is stored twice, and every change shows in every module at once. Reads: `my_day` (from `GET /me/plan`: first task and why, overdue, due today, carried from yesterday, blocked and by what, whom to contact, vendor follow-ups, what goes on tomorrow), `find_tasks`, `task_details`, `notifications`, `reviews`, `vendor_followups`, `department_goals`, `find_person`, `set_language`. Changes: `create_task` (personal, or company work with `assign_to`), `edit_task`, `assign_task`, `change_status`, `post_progress`, `complete_task` (work that needs review is sent to the reviewer), `change_deadline` (a request to whoever gave the task when the speaker may not change it), `set_reminder`, `log_vendor_contact`, `send_for_review`, `report_blocker`, `ask_for_help`, `stop_for_today`.
+- **Safety:** a change is never made in the turn it is asked for. `prepare` checks the task, the person and `todo.permissions` and returns a sentence; it is read back and made only after a yes (spoken: short yes/no words in each language are read locally, anything longer goes to the AI; or the Yes / No buttons). Several matching tasks or people → the choices are read out. The pending change is taken off the conversation atomically before it runs, and each turn carries a `turn_id` whose answer is kept, so a double press or a retried request does nothing twice. Success is said only from the server's own answer. Every change is in `voice_audit_log` (proposed → running → done / failed, or cancelled, refused, expired; `GET /api/voice/history`).
+- **Context:** `voice_sessions` keeps the last 12 lines said, the tasks just read out ("the first one", "the second task") and the task talked about last ("that work", "it").
+- **On screen as well as spoken:** every turn returns `show` (`kind`: plan, tasks, task, reviews, created, changed, about) with task cards: name, priority, deadline, status, who has it, who gave it, and `overdue` / `high` flags; the plan's first task carries the reasons. "What tasks do I have?" uses the day plan (`/me/plan`), so the order is the same as My Work.
+- **Finishing work:** "I completed this task" resolves the task from the conversation. An own task without review is toggled done; a task that needs review goes to `POST /reviews` (the reviewer is notified) and is never reported as done. For work going to a reviewer the pending change carries `files: { todo_id, suggested }`: the screen offers "Add photos or PDFs" (the app's own `?for=review` evidence upload), `suggested` when the task or the last feedback asks for a photo, bill or document, and the uploaded ids go with the yes as `attachment_ids` (checked by `/reviews`).
+- **New tasks:** the due date is asked for when missing (or `no_date`), and an open task with the same words for the same person is not made again without the person saying it is new work (`even_if_similar`). "For me" in a company is assigned to the speaker. Description edits can replace or add (`add_to_details`); priority changes read back from/to (urgent, high, normal, low).
+- **Other endpoints:** `GET /api/voice/status`, `PUT /api/voice/profile { lang | 'auto', speech_rate, consent }` (consent to the microphone is recorded), `POST /api/voice/speak { text, lang }` (repeat; 204 = the device speaks), `GET /api/voice/internal/tasks|people|companies` (lookups for the tools; only what the person may see).
+- **Set-up (environment):** `OPENAI_API_KEY` (the AI that understands and answers; already used by the app) plus a speech service:
+  - `SARVAM_API_KEY` (recommended): Sarvam AI, built for Indian languages. Hearing with `saaras:v4` (`language_code=unknown` detects the language; `codemix` keeps English words), speaking with `bulbul:v3` in 11 Indian languages. Dec 2026 prices: about Rs 0.49 per minute heard and Rs 3 per 1,000 characters spoken (Rs 2 on `bulbul:v4-flash`). Optional `SARVAM_STT_MODEL`, `SARVAM_TTS_MODEL`, `VOICE_SPEAKER` (default `priya`).
+  - Without Sarvam, hearing falls back to OpenAI `whisper-1` (Rs ~0.5 per minute, names the language it heard) and the device speaks the answers. OpenAI's own speech voice (`gpt-4o-mini-tts`) is not used: it has no Telugu and OpenAI retires it on 6 Jan 2027. Device voices are good on Android Chrome (Google voices for Telugu, Hindi, Tamil, Kannada) but often missing on Windows; the screen says so when a language has no voice.
+  - `VOICE_STT_PROVIDER` / `VOICE_TTS_PROVIDER` (`sarvam | openai | browser`) force a choice.
+- Rate limit: 300 voice requests per person per 15 minutes.
+
+### Smart execution order of a department's Workflow view (no migration)
+
+`GET /api/departments/plan?ids=1,2,3` takes the department's top-level tasks shown on screen (max 300) and works out
+the order for them and every step under them that the viewer may see (`services/departmentPlan.js`). It runs the same
+prioritiser as `GET /api/me/plan` (`utils/prioritize.js`) and then `utils/executionOrder.js` (pure, tested in
+`executionOrder.test.js`). Nothing is stored; every request works it out again.
+
+Response: `{ today, computed_at, items: { [id]: info }, first, parallel, counts, steps }`.
+
+- `step` / `step_end`: the execution step from the dependencies (1 = waits for nothing open). Tasks on the same step
+  can run at the same time. A task with open steps of its own spans from its first to its last step.
+- `rank`: 1 = do first. Only work that can be done now gets one: ready, not stopped for today, and not just waiting
+  for a vendor's answer. Carried-in work (+8) and a due vendor follow-up (+5) are added to the prioritiser's score.
+- `indicator`: `{ key, label, tone }`. Keys: `do_first`, `do_now`, `continue_today`, `ready`, `important_later`,
+  `scheduled`, `continues`, `waiting_vendor`, `awaiting_approval`, `blocked`, `has_steps`, `completed`. Tones are
+  label-palette names.
+- `action`: what to do. For blocked work it is what clears the way, never "start it".
+- Also: `why`, `responsible`, `contact`, `when`, `blocking`, `after`, `actions`, `vendor`, `carried`, `continues`,
+  `override` and `can_override` (as for `PUT /todos/:id/order`).
+- `first`: `{ kind: 'task', id }`, or `{ kind: 'unblock', id, action }` when nothing can start.
+- `parallel`: other step-1 work, best first.
+
+### Top 3 per work category (migration 109)
+
+The same response carries `focus: { limit: 3, categories }` and, on every item, `slot` (1 to 3 or null) and `queue`
+(why it waits). Rules in `utils/focusQueue.js` (pure, tested in `focusQueue.test.js`):
+
+- A work category is a top-level task with steps; top-level tasks without steps share "Other tasks" (`id: null`).
+  Each category is `{ id, title, todo, pending, done, counts, note }` (ids).
+- `todo`: at most 3 pieces of work (open, no open steps of their own) that have a `rank`, best rank first. Blocked,
+  scheduled, stopped-for-today, waiting-for-vendor and in-review work never takes a place, even when places are free.
+  A manager's order override (`PUT /todos/:id/order`) moves a task through its score but never past a dependency.
+- `pending`: the rest, each with `queue = { kind, label, detail }`; kinds `slot` (can start, "Number N in line"),
+  `vendor`, `approval`, `scheduled`, `blocked`.
+- `done`: finished work of the category, newest first.
+
+The app no longer shows this per-category selection (2026-12-18); it stays in the response. What the app shows is each
+person's top three, below.
+
+### Each person's top three (My to-dos and the voice assistant, migration 109)
+
+`GET /api/me/plan` returns `top: [{ id, rank }]` (at most 3) and `top_queue` (how many more could be done now): the
+first three of `topThree()` in `utils/executionOrder.js` (tested), over the person's own open **department work**
+(a business task or step with a department, `department_id` on the row; personal to-dos and business work outside a
+department never take a place). Only ready work counts: never blocked (open prerequisite or blocker, Stuck, On hold), scheduled for a later day, stopped for today,
+waiting for a vendor's answer (a due follow-up counts) or in review. Yesterday's carried work and a due follow-up count a
+little extra; a manager's order override (`PUT /todos/:id/order`) is part of the score and never passes a dependency.
+
+- `GET /api/boards/:id` on the person's `my_todos` board returns the same `top` and `top_queue`, marks those items
+  `top_rank` (1 to 3) and adds the department work among them, which is otherwise not on that board. A step is sent
+  as a top-level row with `top_parent: { id, title }` (`parent_id` null) while it is one of the three.
+- The voice assistant's top three (`services/voice/tools.js` `activeWork`, `GET /api/voice/active`) and its
+  "what should I do first" read `plan.top`, so it reads exactly the rows My to-dos shows first.
+
+Nothing about the tasks is stored. `focus_slots` (key `person:<id>`) only remembers each person's last three, so that
+when a place frees the person gets one `focus_next` notification ("Number 2 in your top 3: ...",
+`data { screen: 'Board', boardId, todoId }`, the board being their My to-dos), at most once per task per day
+(`focus_notices`). `services/focusSlots.js` does it 1.5 s after a task is finished (`releaseDependents`), sent for
+review (`POST /reviews`) or reordered, for the task's owner and the owners of what waits for it, and
+`jobs/focusQueue.js` every 10 minutes from 07:00 to 21:00 for everyone with open work given to them (a start day
+arrives, a pause ends, a follow-up falls due). The first time a person is seen nobody is told.
+
 ## Socket.IO Event Contract
 
 Each socket joins `user:<id>` (personal room) on connect and `conv:<id>` rooms via `join_conversations`.
@@ -152,6 +273,13 @@ A task somebody else gave to its assignee (`needs_review`, defined once in `serv
 
 ### Rework, push to tomorrow and review comments (migration 082)
 `/:id/rework` and `/:id/push` need a `note`. Both close the round as `changes_requested` (`decision_kind` `rework` or `push`) and put the task back to `todo`; push also sets the due date to tomorrow (`APP_TIMEZONE`), keeping `previous_due_date` and `new_due_date`. `/reject` and `/changes` from older apps act as rework. To-dos carry `last_review` and `rework_state` (`required`, `rescheduled`, then `working` once started). A task sent back needs an approval to be completed, even one its owner made. Comments: `POST /:id/comments` `{ body }`, `GET /task/:todoId` (current round and conversation); table `review_comments` is append-only, and a file sent for review cannot be removed. Each submission is a new round with its own notification and 5-hour cycle.
+
+### Rework evidence (migration 102)
+A reviewer can attach photos and PDFs (JPG, PNG, WebP, PDF; up to 10 MB each, 10 per decision) to `/:id/rework` and `/:id/push`. Each file is uploaded first with `POST /api/reviews/:id/files` (multipart `file`; only whoever may decide that round, while it waits, so a reviewer who cannot see the task can still attach) and becomes a draft `todo_attachments` row of the task with `review_id` set, stored like every other task file. `DELETE /:id/files/:fileId` takes back a draft (its uploader only). The decision sends `attachment_ids`; every id must be that person's draft for that round or nothing is decided. The decision lists them in `task_reviews.decision_attachment_ids` and makes them visible; a failure while sending the task back puts them back to drafts. Sent evidence cannot be deleted and stays out of the task's own Files list (`GET /collab/todos/:id`). Rounds carry `decision_files` (`GET /reviews/:id`, `GET /reviews/task/:todoId`), thread decisions carry `files`, `todo.last_review.files` has the latest round's files, and the rework / push notification says how many files came with it (`data.review.files`). Checks in `services/reviewEvidence.js` (tested).
+
+### Work evidence on Submit for review
+
+Optional photos, screenshots and PDFs the employee sends with finished work. They upload through the ordinary task route with `?for=review` (`POST /api/collab/todos/:id/attachments?for=review`): photos and PDFs up to 10 MB only (`evidenceProblem` in `services/reviewEvidence.js`), stored as drafts. `POST /api/reviews` accepts the uploader's own files on that task in `attachment_ids` (task files or these drafts; anything else is a 400 with `code: 'review_files'` and nothing is sent) and makes the drafts visible. Every round now carries `submitted_files` (work evidence, from `attachment_ids`) next to `decision_files` (the reviewer's correction evidence); the thread's submission item carries `files`, and the reviewer's notification `data.review.files` counts them. A sent file cannot be deleted.
 
 ### Review notifications and reminders (migration 081)
 Submitting a task tells its reviewers at once, then every 5 hours until it is approved, rejected or withdrawn (`jobs/reviewReminders.js` looks every minute; rules in `utils/reviewReminders.js`; sending in `services/reviewNotifications.js`). Recipients: the chosen reviewer and, for business tasks, the leads, managers and department managers who may decide it. State is in `task_reviews` (`notified_at`, `last_reminder_at`, `reminder_count`) and `review_notices` (unique per review, person and round), so restarts and several instances never lose or repeat one. Failed device pushes are retried up to 3 times within 30 minutes. After an outage one reminder goes out, then the 5-hour grid continues.
@@ -276,3 +404,17 @@ A person adds `<backend>/mcp` as a connector in their AI app, signs in on the Ta
 Agent tokens work only on `/mcp` (access 1 hour, refresh 30 days, stored hashed). `GET /api/agents` lists a
 person's connections and `DELETE /api/agents/:id` removes one; a password change or deactivation removes all
 (database trigger, migration 077). Task text read by an agent is sent to that agent's provider.
+
+## Drive knowledge (migration 114)
+
+The assistants (text and voice) answer from the text of the company's Google Drive files. Setup for the owner: `docs/drive-knowledge-setup.md`. Off until `GOOGLE_DRIVE_SA_JSON` is set (the app starts normally and logs one line).
+
+- **Drive access** `utils/googleDrive.js`: service account, JWT signed with RS256, scope `drive.readonly`, token cached until 2 minutes before expiry, retries on 429/5xx, `listFolder`, `getFile`, `download`, `exportFile`, `changes.list`. Only GET requests are ever made. The key only comes from the environment.
+- **Tables** (migration 114, `vector` extension optional): `knowledge_sources`, `knowledge_files`, `knowledge_chunks` (`tsv` generated with the `simple` config, `embedding vector(1536)` + HNSW only where pgvector exists), `knowledge_runs`, `ai_usage` (every OpenAI call made for indexing and for answers: model, tokens, estimated dollars). Only text, chunks and embeddings are stored, never files.
+- **Sync** `jobs/knowledgeSync.js` + `services/knowledge/`: every `KNOWLEDGE_SYNC_MINUTES`, one run at a time (Postgres advisory lock). First run per folder lists the tree and saves a start page token; later runs read `changes.list` and keep files whose parents lead up to a configured folder. A file is read again only when its id is new or its modifiedTime / md5 changed; trashed, removed or moved-out files become `deleted` and lose their chunks; a failing file is retried up to 3 times. Extraction: PDF text (pdf-parse; pages with almost no text, scans, go to OpenAI as file input), Excel / Google Sheets as Markdown row blocks with the header repeated, Word / Google Docs, pictures by OpenAI vision (`KNOWLEDGE_VISION_MAX_PER_RUN` per run), text files; other types are `skipped` with the reason. Chunks are about 800 tokens with 100 overlap, never split a table row, and start with `File: | Folder: | Vendor: | Date:`.
+- **Tools** (`services/knowledge/tools.js`, in `routes/assistant.js` READ_TOOLS and the voice tools): `search_documents` (vector + keyword + file-name words, merged by reciprocal rank fusion), `open_document` (stored text, paged; a file not yet indexed is read from Drive on the spot and queued), `list_documents`. Results only hold files of businesses the asker may see (leadership and admins see all; members see their business). `POST /api/assistant/chat` and the voice turn return `sources: [{ file_id, name, link, kind }]`.
+- **Admin** (`routes/knowledge.js`, administrators only): `GET /api/knowledge/status`, `POST /api/knowledge/sync`, `POST /api/knowledge/reindex` (`{ file_id }`, `{ failed: true }` or `{ all: true }`). `npm run knowledge:sync` / `knowledge:reindex` are for a local database only (they refuse a hosted one). `npm run knowledge:check` runs the whole sync against stand-in Drive and OpenAI servers and a local Postgres.
+
+## Road to opening (migrations 115 and 116)
+
+The hospital build as one network of steps that wait for each other: schedule, critical road, gates, task codes, department status columns and editors. See [docs/hospital-network.md](docs/hospital-network.md). Endpoints: `/api/programmes/*` and `/api/department-tools/*`. The data is loaded by migration 116, generated from `data/hospital/hospital_network.json` by `scripts/build-hospital-network-migration.js`.

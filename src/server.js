@@ -16,6 +16,10 @@ const todoRoutes = require('./routes/todos');
 const todoTimelineRoutes = require('./routes/todoTimeline');
 const todoPlaceRoutes = require('./routes/todoPlaces');
 const todoStepRoutes = require('./routes/todoSteps');
+const todoWorkflowRoutes = require('./routes/todoWorkflow');
+const taskQuoteRoutes = require('./routes/taskQuotes');
+const taskDecisionRoutes = require('./routes/taskDecisions');
+const vendorRoutes = require('./routes/vendors');
 const aiRoutes = require('./routes/ai');
 const meetingNoteRoutes = require('./routes/meetingNotes');
 const noteRoutes = require('./routes/notes');
@@ -23,8 +27,13 @@ const dumpRoutes = require('./routes/dump');
 const planRoutes = require('./routes/plan');
 const workflowRoutes = require('./routes/workflows');
 const assistantRoutes = require('./routes/assistant');
+const knowledgeRoutes = require('./routes/knowledge');
+const voiceRoutes = require('./routes/voice');
 const reportRoutes = require('./routes/reports');
 const departmentRoutes = require('./routes/departments');
+const programmeRoutes = require('./routes/programmes');
+const departmentToolRoutes = require('./routes/departmentTools');
+const glossaryRoutes = require('./routes/glossary');
 const hierarchyRoutes = require('./routes/hierarchy');
 const monitorRoutes = require('./routes/monitor');
 const orgRoutes = require('./routes/org');
@@ -57,6 +66,13 @@ const { scheduleRisk } = require('./jobs/risk');
 const { scheduleTaskPool } = require('./jobs/taskPool');
 const taskPoolRoutes = require('./routes/taskPool');
 const { scheduleProcessAlerts } = require('./jobs/processAlerts');
+const { scheduleWorkflowAlerts } = require('./jobs/workflowAlerts');
+const { scheduleCarryForward } = require('./jobs/carryForward');
+const { scheduleKnowledgeSync } = require('./jobs/knowledgeSync');
+const { scheduleProgrammeLookahead } = require('./jobs/programmeLookahead');
+const { installUsageLog } = require('./services/knowledge/usage');
+const { scheduleFocusQueue } = require('./jobs/focusQueue');
+const carryRoutes = require('./routes/carry');
 const { scheduleDailyBrief } = require('./jobs/dailyBrief');
 const { scheduleErpApprovals } = require('./jobs/erpApprovals');
 const { scheduleReviewReminders } = require('./jobs/reviewReminders');
@@ -64,6 +80,7 @@ const engageRoutes = require('./routes/engage');
 const templateRoutes = require('./routes/templates');
 const insightRoutes = require('./routes/insights');
 const goalRoutes = require('./routes/goals');
+const goalBoardRoutes = require('./routes/goalBoards');
 const collabRoutes = require('./routes/collab');
 const standupRoutes = require('./routes/standup');
 const claudeRoutes = require('./routes/claude');
@@ -92,6 +109,7 @@ if (!JWT_SECRET || JWT_SECRET.length < 32 || JWT_SECRET === 'change-this-to-a-st
 }
 
 const app = express();
+installUsageLog(); // what indexing and document answers cost goes to ai_usage
 app.set('trust proxy', 1);
 
 const allowedOrigins = (process.env.CLIENT_URL || 'http://localhost:5173')
@@ -217,6 +235,11 @@ app.use('/api/todos', todoPlaceRoutes);
 app.use('/api/todos', todoRoutes);
 app.use('/api/todos', todoTimelineRoutes);
 app.use('/api/todos', todoStepRoutes);
+app.use('/api/todos', todoWorkflowRoutes);
+app.use('/api/todos', taskQuoteRoutes);
+app.use('/api/todos', taskDecisionRoutes);
+app.use('/api/vendors', vendorRoutes);
+app.use('/api/carry', carryRoutes);
 app.use('/api/quick', todoStepRoutes.quick);
 app.use('/api/dump', rateLimit({ windowMs: 15 * 60 * 1000, max: 600, standardHeaders: true, legacyHeaders: false, message: { error: 'Too many requests. Try again in a few minutes.' } }), dumpRoutes);
 app.use('/api/notes', rateLimit({ windowMs: 15 * 60 * 1000, max: 600, standardHeaders: true, legacyHeaders: false, message: { error: 'Too many requests. Try again in a few minutes.' } }), noteRoutes);
@@ -226,17 +249,24 @@ app.use('/api/plan', planRoutes);
 app.use('/api/workflows', workflowRoutes);
 app.use('/api/pool', taskPoolRoutes);
 app.use('/api/assistant', rateLimit({ windowMs: 15 * 60 * 1000, max: 120, standardHeaders: true, legacyHeaders: false, message: { error: 'Too many requests to the assistant. Try again in a few minutes.' } }), assistantRoutes);
+// The voice assistant's own tools call /api/voice/internal/* through the loopback, which the limiter already skips.
+app.use('/api/knowledge', rateLimit({ windowMs: 15 * 60 * 1000, max: 120, standardHeaders: true, legacyHeaders: false, message: { error: 'Too many requests. Try again in a few minutes.' } }), knowledgeRoutes);
+app.use('/api/voice', rateLimit({ windowMs: 15 * 60 * 1000, max: 300, skip: (req) => isInternal(req), keyGenerator: (req) => { const id = callerId(req); return id ? `u:${id}` : req.ip; }, standardHeaders: true, legacyHeaders: false, message: { error: 'Too many voice requests. Try again in a few minutes.' } }), voiceRoutes);
 app.use('/api/reports', reportRoutes);
 app.use('/api/departments/analyze', rateLimit({ windowMs: 15 * 60 * 1000, max: 60, standardHeaders: true, legacyHeaders: false, message: { error: 'Too many analysis requests. Try again in a few minutes.' } }));
 // Only suggestions that ask the AI are counted; the free ones typed against as a task is written are not.
 app.use('/api/departments/suggest', rateLimit({ windowMs: 15 * 60 * 1000, max: 60, skip: (req) => !req.body?.ai, standardHeaders: true, legacyHeaders: false, message: { error: 'Too many AI requests. Try again in a few minutes.' } }));
 app.use('/api/departments', departmentRoutes);
+app.use('/api/department-tools', rateLimit({ windowMs: 15 * 60 * 1000, max: 800, standardHeaders: true, legacyHeaders: false, message: { error: 'Too many requests. Try again in a few minutes.' } }), departmentToolRoutes);
+app.use('/api/glossary', rateLimit({ windowMs: 15 * 60 * 1000, max: 400, standardHeaders: true, legacyHeaders: false, message: { error: 'Too many requests. Try again in a few minutes.' } }), glossaryRoutes);
+app.use('/api/programmes', rateLimit({ windowMs: 15 * 60 * 1000, max: 600, standardHeaders: true, legacyHeaders: false, message: { error: 'Too many requests. Try again in a few minutes.' } }), programmeRoutes);
 app.use('/api/hierarchy', hierarchyRoutes);
 app.use('/api/monitor', monitorRoutes);
 app.use('/api/engage', engageRoutes);
 app.use('/api/templates', templateRoutes);
 app.use('/api/insights', insightRoutes);
 app.use('/api/goals', goalRoutes);
+app.use('/api/goal-boards', goalBoardRoutes);
 app.use('/api/sprints', sprintRoutes);
 app.use('/api/workspace', workspaceRoutes);
 app.use('/api/time', timesheetRoutes);
@@ -268,8 +298,12 @@ app.use((err, req, res, next) => {
   if (err.type === 'entity.parse.failed') {
     return res.status(400).json({ error: 'Invalid JSON payload' });
   }
+  // A refusal the app acts on (for example 409 gate_open with the list still open) carries its short code and details.
+  const extra = err.statusCode && typeof err.code === 'string' && /^[a-z_]+$/.test(err.code)
+    ? { code: err.code, ...(err.blocking ? { blocking: err.blocking } : {}) } : {};
   res.status(err.statusCode || 500).json({
     error: err.message || 'Internal server error',
+    ...extra,
   });
 });
 
@@ -316,6 +350,11 @@ if (require.main === module) {
       scheduleRisk();
       scheduleTaskPool();
       scheduleProcessAlerts();
+      scheduleWorkflowAlerts();
+      scheduleCarryForward();
+      scheduleKnowledgeSync();
+      scheduleProgrammeLookahead();
+      scheduleFocusQueue();
       scheduleDailyBrief();
       scheduleErpApprovals();
       scheduleReviewReminders();

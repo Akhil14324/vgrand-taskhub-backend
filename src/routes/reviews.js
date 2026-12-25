@@ -1,3 +1,4 @@
+const fs = require('fs');
 const express = require('express');
 const db = require('../db');
 const { authenticate } = require('../middleware/auth');
@@ -18,6 +19,14 @@ const {
   DECISIONS, ownerIdOf, managerOf, canResubmit, submitProblem, decideProblem, groupReviews,
 } = require('../services/taskReviews');
 const { announce, finishTodo } = require('./todos');
+const { uploadOne, storeUpload, MAX_SIZE } = require('../utils/uploads');
+const evidence = require('../services/reviewEvidence');
+
+// The task's approval authority (workflow.approver_id, migration 106) when it is someone other than the sender.
+const approverOf = (t, actorId) => {
+  const id = parseInt(t?.workflow?.approver_id, 10);
+  return id && id !== actorId ? id : null;
+};
 
 // /api/reviews — Review & Approval. The person a task is assigned to sends it to a reviewer; that reviewer, or a
 // manager of a business task, approves it (it becomes Done through the normal completion), asks for rework, or pushes it
@@ -30,7 +39,7 @@ const router = express.Router();
 /** One review row joined with what the lists show about its task. `$1`.. are the caller's. */
 const REVIEW_SELECT = `
   SELECT r.id, r.todo_id, r.round, r.status, r.submitted_by, r.submitter_name, r.reviewer_id, r.reviewer_name,
-         r.submit_note, r.submitted_at, r.decision_note, r.decided_at, r.attachment_ids,
+         r.submit_note, r.submitted_at, r.decision_note, r.decided_at, r.attachment_ids, r.decision_attachment_ids,
          r.decision_kind, r.previous_due_date, r.new_due_date,
          r.decided_by, COALESCE(r.decided_by_name, CASE WHEN r.status IN ('approved', 'rejected', 'changes_requested') THEN r.reviewer_name END) AS decided_by_name,
          t.title AS task_title, t.priority, t.status AS task_status, t.is_done AS task_done, t.done_at AS task_done_at, t.due_date,
@@ -81,6 +90,8 @@ async function todoAsSeenBy(todoId, userIds) {
 
 const reviewById = async (id) => (await db.query(`${REVIEW_SELECT} WHERE r.id = $1`, [id])).rows[0] || null;
 const roundsOf = async (todoId) => (await db.query(`${REVIEW_SELECT} WHERE r.todo_id = $1 ORDER BY r.id`, [todoId])).rows;
+/** Every round of a task with the files its reviewer attached to the decision (`decision_files`). */
+const roundsWithFiles = async (todoId) => evidence.withEvidence(await roundsOf(todoId));
 
 /** Pushed to tomorrow: the new due date, with the same follow-ups as changing it on the task. */
 async function moveDue(todo, day, actorId) {
@@ -152,8 +163,8 @@ router.get('/tasks', authenticate, async (req, res, next) => {
         id: t.id, title: t.title, priority: t.priority, status: t.status, due_date: t.due_date,
         business_name: t.business_name || null, parent_id: t.parent_id, last_review: lastBy.get(t.id) || null,
         needs_review: !!t.needs_review,
-        // Whoever gave me the task is the natural reviewer.
-        suggested_reviewer_id: t.assigned_by_id && t.assigned_by_id !== actor.id ? t.assigned_by_id : null,
+        // The task's approval authority, else whoever gave me the task, is the natural reviewer.
+        suggested_reviewer_id: approverOf(t, actor.id) || (t.assigned_by_id && t.assigned_by_id !== actor.id ? t.assigned_by_id : null),
       })),
     });
   } catch (err) {
@@ -168,7 +179,7 @@ router.get('/:id(\\d+)', authenticate, async (req, res, next) => {
     await closeStale();
     const review = await reviewById(req.params.id);
     if (!review) return res.status(404).json({ error: 'Review not found' });
-    const rounds = await roundsOf(review.todo_id);
+    const rounds = await roundsWithFiles(review.todo_id);
     const uid = req.user.id;
     const view = await managerView(uid);
     if (!takesPart(uid, rounds, view)) return res.status(404).json({ error: 'Review not found' });
@@ -190,7 +201,9 @@ router.get('/:id(\\d+)', authenticate, async (req, res, next) => {
          WHERE c.todo_id = $1 ORDER BY c.created_at, c.id LIMIT 200`, [review.todo_id]
       ),
       db.query(
-        `SELECT id, comment_id, url, filename, mime, size_bytes FROM todo_attachments WHERE todo_id = $1 AND draft = FALSE ORDER BY id`, [review.todo_id]
+        // Rework evidence (review_id) comes with its round instead.
+        `SELECT id, comment_id, url, filename, mime, size_bytes, size_bytes AS size FROM todo_attachments
+         WHERE todo_id = $1 AND draft = FALSE AND review_id IS NULL ORDER BY id`, [review.todo_id]
       ),
       commentsOf(review.todo_id),
       db.query('SELECT id, submitted_notes FROM task_reviews WHERE todo_id = $1', [review.todo_id]),
@@ -214,7 +227,7 @@ router.get('/:id(\\d+)', authenticate, async (req, res, next) => {
 router.get('/task/:todoId(\\d+)', authenticate, async (req, res, next) => {
   try {
     await closeStale();
-    const rounds = await roundsOf(req.params.todoId);
+    const rounds = await roundsWithFiles(req.params.todoId);
     const view = await managerView(req.user.id);
     if (!rounds.length || !takesPart(req.user.id, rounds, view)) return res.status(404).json({ error: 'Review not found' });
     const current = [...rounds].reverse().find((r) => r.status !== 'withdrawn') || rounds[rounds.length - 1];
@@ -244,7 +257,7 @@ router.post('/:id(\\d+)/comments', authenticate, async (req, res, next) => {
       role: role === 'employee' ? 'Employee' : 'Reviewer', comment: body,
     }), { exclude: [actor.id] });
     await announce(review.todo_id);
-    res.status(201).json({ thread: buildThread(rounds, await commentsOf(review.todo_id)) });
+    res.status(201).json({ thread: buildThread(await evidence.withEvidence(rounds), await commentsOf(review.todo_id)) });
   } catch (err) {
     next(err);
   }
@@ -260,9 +273,9 @@ router.post('/', authenticate, async (req, res, next) => {
 
     const todo = await todoAsSeenBy(todoId, [actor.id]);
     if (!todo) return res.status(404).json({ error: 'Task not found' });
-    // No reviewer named: back to whoever sent it back, else to whoever gave me the task.
+    // No reviewer named: back to whoever sent it back, else its approval authority, else whoever gave me the task.
     const sentBackBy = ['changes_requested', 'rejected'].includes(todo.last_review?.status) ? todo.last_review.reviewer_id : null;
-    const reviewerId = parseInt(req.body.reviewer_id, 10) || sentBackBy || (todo.assigned_by_id !== actor.id ? todo.assigned_by_id : null);
+    const reviewerId = parseInt(req.body.reviewer_id, 10) || sentBackBy || approverOf(todo, actor.id) || (todo.assigned_by_id !== actor.id ? todo.assigned_by_id : null);
     const pending = (await db.query(`SELECT 1 FROM task_reviews WHERE todo_id = $1 AND status = 'pending'`, [todo.id])).rows.length > 0;
     const problem = submitProblem(todo, actor.id, pending);
     if (problem) return fail(res, problem);
@@ -288,15 +301,18 @@ router.post('/', authenticate, async (req, res, next) => {
     }
 
     const note = sanitizeText(req.body.note, 2000) || null;
-    // Files sent with the work: already uploaded to this task, by the person submitting it.
-    const fileIds = [...new Set((Array.isArray(req.body.attachment_ids) ? req.body.attachment_ids : []).map((v) => parseInt(v, 10)).filter((v) => v > 0))];
+    // Files sent with the work (optional): uploaded to this task by the person submitting it, either as task files or
+    // as work evidence from the submit window (`?for=review` drafts, which become visible once this is sent).
+    const fileIds = evidence.cleanIds(req.body.attachment_ids);
     if (fileIds.length > 20) return res.status(400).json({ error: 'Send up to 20 files' });
+    let draftIds = [];
     if (fileIds.length) {
       const found = (await db.query(
-        'SELECT COUNT(*)::int AS n FROM todo_attachments WHERE id = ANY($1::int[]) AND todo_id = $2 AND user_id = $3 AND draft = FALSE',
+        'SELECT id, draft FROM todo_attachments WHERE id = ANY($1::int[]) AND todo_id = $2 AND user_id = $3 AND review_id IS NULL',
         [fileIds, todo.id, actor.id]
-      )).rows[0].n;
-      if (found !== fileIds.length) return res.status(400).json({ error: 'Attach files you uploaded to this task' });
+      )).rows;
+      if (found.length !== fileIds.length) return res.status(400).json({ error: 'Some attached files were not found. Remove them and attach them again.', code: 'review_files' });
+      draftIds = found.filter((f) => f.draft).map((f) => f.id);
     }
     const now = new Date();
     let created;
@@ -311,15 +327,18 @@ router.post('/', authenticate, async (req, res, next) => {
       throw err;
     }
 
+    await evidence.publish(draftIds);
     // The task itself goes "In review", exactly as when finished work is sent for review elsewhere in the app.
     await db.query('UPDATE todos SET submitted_by = $1, submitted_at = $2, approved_by = NULL, approved_at = NULL WHERE id = $3', [actor.id, now, todo.id]);
     await resolveOpenBlockers(todo.id, actor.id, 'Sent for review');
     const moved = await setStatus(todo.id, 'in_review');
     await logEvent({
       todoId: todo.id, userId: actor.id, subjectId: todo.assignee_id, kind: 'submitted', from: moved.from, to: 'in_review',
-      note: `Reviewer: ${reviewer.name}${note ? `. ${note}` : ''}`,
+      note: `Reviewer: ${reviewer.name}${note ? `. ${note}` : ''}${fileIds.length ? ` (${fileIds.length === 1 ? '1 file' : `${fileIds.length} files`} attached)` : ''}`,
     });
     await announce(todo.id);
+    // Sent for review leaves the person's top three: the next task takes its place (services/focusSlots.js).
+    require('../services/focusSlots').refreshSoon(todo.id);
     // Reviewers hear at once. If this fails, the scheduler sends it within a minute: the submission stands either way.
     await sendDue(created.id, new Date()).catch((err) => console.error(`[review-notices] review ${created.id} not announced yet:`, err.message));
     res.status(201).json({ review: shown(await reviewById(created.id), await managerView(actor.id)) });
@@ -328,8 +347,75 @@ router.post('/', authenticate, async (req, res, next) => {
   }
 });
 
-// POST /api/reviews/:id/approve { note? } | /rework { note } | /push { note } — the chosen reviewer or a manager of
-// the task. ("/reject" and "/changes" are accepted from older apps and ask for rework.)
+/** A refused upload leaves nothing behind on the server's disk (Cloudinary uploads only happen once accepted). */
+const discardUpload = (file) => {
+  if (file?.path) fs.promises.unlink(file.path).catch(() => {});
+};
+
+// POST /api/reviews/:id/files — multipart "file": a photo or PDF that explains a rework request (or a push to
+// tomorrow). Only whoever may decide this round, while it waits. Stored like every task file (todo_attachments,
+// utils/uploads.js) as a draft of this round: nobody sees it until the decision that names it is sent.
+router.post('/:id(\\d+)/files', authenticate, (req, res, next) => {
+  uploadOne(req, res, (err) => {
+    if (!err) return next();
+    if (err.code === 'LIMIT_FILE_SIZE') return res.status(413).json({ error: `Files can be up to ${Math.round(Math.min(MAX_SIZE, evidence.EVIDENCE_MAX_BYTES) / 1048576)} MB` });
+    return res.status(400).json({ error: 'Attach photos (JPG, PNG, WebP) or PDF files' });
+  });
+}, async (req, res, next) => {
+  try {
+    const actor = await loadActor(req.user.id);
+    const review = await reviewById(req.params.id);
+    const view = await managerView(actor.id);
+    if (!review || !evidence.mayAttach(review, actor.id, view.manages(review))) {
+      discardUpload(req.file);
+      return res.status(review && review.status !== 'pending' ? 409 : 404).json({
+        error: review && review.status !== 'pending' ? 'This review was already decided or withdrawn' : 'Review not found',
+      });
+    }
+    const problem = evidence.evidenceProblem(req.file);
+    if (problem) {
+      discardUpload(req.file);
+      return res.status(400).json({ error: problem });
+    }
+    const drafts = (await db.query(
+      'SELECT COUNT(*)::int AS n FROM todo_attachments WHERE review_id = $1 AND user_id = $2 AND draft = TRUE', [review.id, actor.id]
+    )).rows[0].n;
+    // Removed and replaced files are deleted, so this only stops runaway uploads (10 are allowed in a decision).
+    if (drafts >= evidence.EVIDENCE_MAX_FILES * 3) {
+      discardUpload(req.file);
+      return res.status(400).json({ error: `Attach up to ${evidence.EVIDENCE_MAX_FILES} files` });
+    }
+    const stored = await storeUpload(req, 'reviews');
+    const row = (await db.query(
+      `INSERT INTO todo_attachments (todo_id, user_id, url, filename, mime, size_bytes, draft, review_id)
+       VALUES ($1, $2, $3, $4, $5, $6, TRUE, $7) RETURNING ${evidence.FILE_COLUMNS}`,
+      [review.todo_id, actor.id, stored.url, stored.filename, stored.mime, stored.size, review.id]
+    )).rows[0];
+    res.status(201).json({ attachment: row });
+  } catch (err) {
+    discardUpload(req.file);
+    next(err);
+  }
+});
+
+// DELETE /api/reviews/:id/files/:fileId — take back a file attached to a decision that was not sent yet (the
+// uploader only). Files of a sent decision stay in the review history.
+router.delete('/:id(\\d+)/files/:fileId(\\d+)', authenticate, async (req, res, next) => {
+  try {
+    const gone = await db.query(
+      'DELETE FROM todo_attachments WHERE id = $1 AND review_id = $2 AND user_id = $3 AND draft = TRUE RETURNING id',
+      [req.params.fileId, req.params.id, req.user.id]
+    );
+    if (!gone.rows.length) return res.status(404).json({ error: 'File not found' });
+    res.json({ deleted: true });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// POST /api/reviews/:id/approve { note? } | /rework { note, attachment_ids? } | /push { note, attachment_ids? } — the
+// chosen reviewer or a manager of the task. `attachment_ids` are files uploaded to POST /:id/files for this round.
+// ("/reject" and "/changes" are accepted from older apps and ask for rework.)
 router.post('/:id(\\d+)/:decision(approve|rework|push|changes|reject)', authenticate, async (req, res, next) => {
   try {
     await closeStale();
@@ -350,15 +436,20 @@ router.post('/:id(\\d+)/:decision(approve|rework|push|changes|reject)', authenti
       const waiting = await completionProblem(review.todo_id, actor.id, { reviewed: true });
       if (waiting) return fail(res, waiting);
     }
+    // Evidence goes with sending work back only. Every named file must be this person's draft for this round: a
+    // decision is never sent without the files the reviewer chose.
+    const fileIds = decision === 'approve' ? [] : evidence.cleanIds(req.body.attachment_ids);
+    const files = await evidence.claimableDrafts(review.id, actor.id, fileIds);
+    if (files.error) return res.status(400).json({ error: files.error, code: 'review_files' });
 
     // Push to tomorrow: due the next calendar day in the company's time zone.
     const tomorrow = rule.kind === 'push' ? dayAfter(todayInAppZone()) : null;
     // Claimed first, so two clicks (or two people) cannot decide the same round twice.
     const claimed = await db.query(
       `UPDATE task_reviews SET status = $1, decision_note = $2, decided_at = NOW(), decided_by = $4, decided_by_name = $5,
-              decision_kind = $6, previous_due_date = $7, new_due_date = $8
+              decision_kind = $6, previous_due_date = $7, new_due_date = $8, decision_attachment_ids = $9::jsonb
        WHERE id = $3 AND status = 'pending' RETURNING id`,
-      [rule.status, note || null, review.id, actor.id, actor.name, rule.kind, tomorrow ? review.due_date : null, tomorrow]
+      [rule.status, note || null, review.id, actor.id, actor.name, rule.kind, tomorrow ? review.due_date : null, tomorrow, JSON.stringify(fileIds)]
     );
     if (!claimed.rows.length) return res.status(409).json({ error: 'This review was already decided or withdrawn' });
 
@@ -377,23 +468,27 @@ router.post('/:id(\\d+)/:decision(approve|rework|push|changes|reject)', authenti
         if (tomorrow) await moveDue(todo, tomorrow, actor.id);
         await db.query('UPDATE todos SET submitted_by = NULL, submitted_at = NULL WHERE id = $1', [todo.id]);
         await setStatus(todo.id, 'todo');
+        await evidence.publish(fileIds);
+        const withFiles = fileIds.length ? ` (${fileIds.length === 1 ? '1 file' : `${fileIds.length} files`} attached)` : '';
         await logEvent({
           todoId: todo.id, userId: actor.id, subjectId: todo.assignee_id, kind: 'changes_requested', from: 'in_review', to: 'todo',
-          note: `${tomorrow ? 'Pushed to tomorrow' : 'Rework requested'}: ${note}`,
+          note: `${tomorrow ? 'Pushed to tomorrow' : 'Rework requested'}: ${note}${withFiles}`,
         });
       }
     } catch (err) {
-      // The task could not be updated: the review is still waiting.
+      // The task could not be updated: the review is still waiting, and its files are drafts again.
       await db.query(
         `UPDATE task_reviews SET status = 'pending', decision_note = NULL, decided_at = NULL, decided_by = NULL, decided_by_name = NULL,
-                decision_kind = NULL, previous_due_date = NULL, new_due_date = NULL WHERE id = $1`, [review.id]
+                decision_kind = NULL, previous_due_date = NULL, new_due_date = NULL, decision_attachment_ids = '[]'::jsonb WHERE id = $1`, [review.id]
       );
+      await evidence.publish(fileIds, false).catch(() => {});
       throw err;
     }
 
     const event = rule.kind || 'approve';
     const notice = reviewEvent(event, {
       todoId: todo.id, reviewId: review.id, task: review.task_title, by: actor.name, role: 'Reviewer', comment: note, day: tomorrow,
+      files: fileIds.length,
     });
     const told = [review.submitted_by, todo.assignee_id, ...(event === 'approve' ? [todo.created_by] : [])];
     await notify(told, notice, { exclude: [actor.id] });

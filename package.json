@@ -10,7 +10,11 @@
     "manifest": "node src/scripts/manifest.js",
     "seed:elite-homes": "node src/seed/eliteHomesPending.js",
     "seed:review": "node src/scripts/seed-review-account.js",
-    "test": "node --test"
+    "test": "node --test",
+    "knowledge:sync": "node src/scripts/knowledge.js sync",
+    "knowledge:reindex": "node src/scripts/knowledge.js reindex",
+    "knowledge:check": "node src/scripts/knowledgeFixture.js",
+    "network:check": "bash scripts/network-check.sh"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",
@@ -21,10 +25,13 @@
     "dotenv": "^16.6.1",
     "express": "^4.18.2",
     "express-rate-limit": "^7.1.5",
+    "fflate": "^0.8.4",
     "firebase-admin": "^13.10.0",
     "helmet": "^7.1.0",
     "jsonwebtoken": "^9.0.2",
+    "mammoth": "^1.13.1",
     "multer": "^1.4.5-lts.1",
+    "pdf-parse": "^1.1.1",
     "pg": "^8.23.0",
     "socket.io": "^4.7.2",
     "zod": "^3.25.76"

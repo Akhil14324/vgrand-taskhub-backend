@@ -14,15 +14,17 @@ const dayLabel = (day) => (day
 const dayAfter = (day) => new Date(Date.parse(`${day}T00:00:00Z`) + 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
 
 const quoted = (comment) => (comment ? ` “${clip(comment, 200)}”` : '');
+/** " 2 files attached." when the reviewer attached evidence to the decision. */
+const attached = (files) => (files > 0 ? ` ${files === 1 ? '1 file' : `${files} files`} attached.` : '');
 
 const EVENTS = {
-  rework: ({ by, task, comment }) => ({
+  rework: ({ by, task, comment, files }) => ({
     type: 'task_rework', title: 'Rework Required',
-    message: `Rework Required: ${by} asked for changes to ${task}.${quoted(comment)}`,
+    message: `Rework Required: ${by} asked for changes to ${task}.${quoted(comment)}${attached(files)}`,
   }),
-  push: ({ by, task, comment, day }) => ({
+  push: ({ by, task, comment, day, files }) => ({
     type: 'task_pushed', title: 'Task Pushed to Tomorrow',
-    message: `Task Pushed to Tomorrow: ${by} moved ${task} to ${dayLabel(day)}.${quoted(comment)}`,
+    message: `Task Pushed to Tomorrow: ${by} moved ${task} to ${dayLabel(day)}.${quoted(comment)}${attached(files)}`,
   }),
   approve: ({ by, task, comment }) => ({
     type: 'task_approved', title: 'Task Approved',
@@ -39,8 +41,9 @@ const EVENTS = {
 };
 
 /**
- * { type, title, body, data } for utils/notify. `info`: { todoId, reviewId, task, by, role, comment, day }
- * where `by` is who did it, `role` 'Reviewer' | 'Employee', and `day` the new due date of a push.
+ * { type, title, body, data } for utils/notify. `info`: { todoId, reviewId, task, by, role, comment, day, files }
+ * where `by` is who did it, `role` 'Reviewer' | 'Employee', `day` the new due date of a push and `files` how many
+ * files the reviewer attached to a rework or push.
  */
 function reviewEvent(event, info) {
   const { type, title, message } = EVENTS[event](info);
@@ -52,7 +55,7 @@ function reviewEvent(event, info) {
       todoId: info.todoId,
       reviewId: info.reviewId,
       screen: 'Review',
-      review: { task: info.task, by: info.by, by_role: info.role, comment: clip(info.comment, 500), due_label: dayLabel(info.day) },
+      review: { task: info.task, by: info.by, by_role: info.role, comment: clip(info.comment, 500), due_label: dayLabel(info.day), ...(info.files ? { files: info.files } : {}) },
     },
   };
 }

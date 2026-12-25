@@ -90,12 +90,15 @@ function displayTitle(u, designation, membershipTitle) {
 const ACTOR_TTL_MS = 5000;
 const actorCache = new Map(); // userId -> { at, actor }
 
+/** Drop the remembered actor so a change of role (a new department editor) shows at once, not after the cache runs out. */
+function forgetActor(userId) { actorCache.delete(userId); actorCache.delete(Number(userId)); }
+
 async function loadActor(userId) {
   const hit = actorCache.get(userId);
   if (hit && hit.at > Date.now() - ACTOR_TTL_MS) return hit.actor;
   // The person and their per-person switches (see utils/permissions.js) are read together. Before the
   // migration has run there is no switches table: no overrides.
-  const [result, overrides] = await Promise.all([
+  const [result, overrides, editorRows] = await Promise.all([
     db.query(
       `SELECT u.id, u.name, u.username, u.role, u.org_level, u.title, u.status,
               COALESCE(json_agg(json_build_object('business_id', ub.business_id, 'designation', ub.designation))
@@ -110,6 +113,11 @@ async function loadActor(userId) {
       if (err.code !== '42P01') throw err;
       return { rows: [] };
     }),
+    // Businesses where this person is a department editor (migration 115): full control of its department tasks.
+    db.query('SELECT business_id FROM department_editors WHERE user_id = $1', [userId]).catch((err) => {
+      if (err.code !== '42P01') throw err;
+      return { rows: [] };
+    }),
   ]);
   const row = result.rows[0];
   if (!row) return null;
@@ -117,7 +125,7 @@ async function loadActor(userId) {
   for (const m of row.memberships) memberships.set(Number(m.business_id), m.designation);
   const perms = new Map();
   for (const p of overrides.rows) perms.set(p.permission, p.allowed);
-  const actor = { ...row, global: globalLevel(row), memberships, perms };
+  const actor = { ...row, global: globalLevel(row), memberships, perms, editorOf: new Set(editorRows.rows.map((e) => Number(e.business_id))) };
   actor.can = (key) => hasPermission(actor, key, actorBestLevel(actor));
   actorCache.set(userId, { at: Date.now(), actor });
   if (actorCache.size > 2000) actorCache.delete(actorCache.keys().next().value);
@@ -206,6 +214,7 @@ async function nextApprovers(businessId, requesterLevel, excludeUserId) {
 }
 
 module.exports = {
+  forgetActor,
   LEADERSHIP,
   DESIGNATIONS,
   OUTSIDER_LEVEL,
