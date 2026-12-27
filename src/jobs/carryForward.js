@@ -214,7 +214,8 @@ async function run({ force = false } = {}) {
     const report = await reportOn();
     if (report && !isWorkingDay(today, report) && !force) return out; // nothing goes out on a day off
     if (force || hour >= settings.remind_hour) Object.assign(out, await remind(today, settings));
-    if (force || hour >= settings.followup_hour) out.followed = await followUp(today, force ? 0 : 3);
+    // With accountability on, the afternoon nudge is part of the one grouped notice (jobs/followUp.js).
+    if (!report && (force || hour >= settings.followup_hour)) out.followed = await followUp(today, force ? 0 : 3);
     if (force || hour >= settings.carry_hour) out.carried = await closeDay(today, settings);
     return out;
   } catch (err) {

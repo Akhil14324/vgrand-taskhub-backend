@@ -3,6 +3,7 @@ const { notify } = require('../utils/notify');
 const { loadActor, nextApprovers, actorBestLevel } = require('../utils/org');
 const { APP_TIMEZONE } = require('../utils/recurrence');
 const { stepGoUrl } = require('../utils/quickAction');
+const { loadReportSettings } = require('../services/report');
 
 // Auto-chasing, so nobody has to remember to ask:
 //  - a finished step waiting for a decision for a day gets a reminder (every day, for up to five days),
@@ -92,7 +93,8 @@ async function chase() {
     if (!(await working())) return;
     await chaseSteps();
     await escalateBlockers();
-    await askIfStale();
+    // With daily accountability on, jobs/followUp.js replaces this.
+    if (!(await loadReportSettings()).enabled) await askIfStale();
   } catch (err) {
     console.error('[chasing] failed:', err.message);
   }

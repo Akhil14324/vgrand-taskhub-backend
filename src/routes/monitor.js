@@ -20,6 +20,10 @@ const {
   weeklyCompletions,
 } = require('../services/monitor');
 
+const { nowIn } = require('../utils/report');
+const { loadReportSettings } = require('../services/report');
+const { quietTasks } = require('../services/followup');
+
 const router = express.Router();
 
 /** Only the Chairman, Chief of Staff, Directors and business heads get past this. */
@@ -54,11 +58,14 @@ router.get('/overview', authenticate, requireMonitor, async (req, res, next) => 
     const ids = people.map((p) => p.id);
     const [stats, processes] = await Promise.all([statsForPeople(ids, period), openProcesses({ userIds: ids })]);
     const nameOf = new Map(people.map((p) => [p.id, p.name]));
+    // Daily accountability: each person's open work nothing has happened on.
+    const reportSettings = await loadReportSettings();
+    const quiet = reportSettings.enabled ? await quietTasks(nowIn().date, reportSettings, { personIds: ids }) : null;
     res.json({
       ...period,
       today: todayInAppZone(),
       team: teamTotals(stats),
-      people: people.map((p) => ({ ...p, stats: stats.get(p.id) })),
+      people: people.map((p) => ({ ...p, stats: stats.get(p.id), ...(quiet ? { no_action: quiet.filter((q) => q.person_id === p.id).map((q) => ({ id: q.id, title: q.title, days: q.days })) } : {}) })),
       // Tasks made of steps where nothing has been finished for a while and the date is close, worst first.
       stalled: processes
         .filter((p) => p.stalled)

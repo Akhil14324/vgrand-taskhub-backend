@@ -164,7 +164,7 @@ router.post('/:id(\\d+)/communications', authenticate, async (req, res, next) =>
   try {
     const { actor, todo } = await load(req, res);
     if (!todo) return;
-    if (!mayUpdate(todo, actor)) return res.status(403).json({ error: 'Only people on this task can log communication with its vendor' });
+    if (!mayUpdate(todo, actor)) return res.status(403).json({ error: 'Only people on this task can log a call or message' });
     const b = req.body || {};
     if (!CHANNELS.includes(b.channel)) return res.status(400).json({ error: 'Say how you were in touch: call, WhatsApp, email or meeting' });
     const notes = typeof b.notes === 'string' ? b.notes.trim().slice(0, 4000) : '';
@@ -209,7 +209,7 @@ router.post('/:id(\\d+)/communications', authenticate, async (req, res, next) =>
     await logEvent({
       todoId: todo.id, userId: actor.id, subjectId: todo.assignee_id, kind: 'contact',
       from: before !== status ? CONTACT_LABELS[before] || null : null, to: CONTACT_LABELS[status],
-      note: [`${CHANNEL_WORD[b.channel]} with ${w.vendor || w.contact_name || 'the vendor'}`, notes || null, response ? `They said: ${response}` : null,
+      note: [w.vendor || w.contact_name ? `${CHANNEL_WORD[b.channel]} with ${w.vendor || w.contact_name}` : CHANNEL_WORD[b.channel], notes || null, response ? `They said: ${response}` : null,
         w.follow_up ? `Next follow-up ${w.follow_up}` : null].filter(Boolean).join(' · ').slice(0, 1000),
     });
     emitToUsers(await audienceIds(todo.id), 'todo:changed', { todoId: todo.id, action: 'communication' });

@@ -306,7 +306,71 @@ async function phase4() {
   await api('boss', 'PUT', '/report-settings', { enabled: false });
 }
 
-const PHASES = [phase1, phase2, phase3, phase4];
+async function phase5() {
+  const { clock } = require('../utils/report');
+  const { followUpQuiet } = require('../jobs/followUp');
+  console.log('== Phase 5: follow up after 2 days of no action');
+  const [mon, tue, wed, thu, fri, sun] = ['2027-03-01', '2027-03-02', '2027-03-03', '2027-03-04', '2027-03-05', '2027-03-07'];
+  await api('boss', 'PUT', '/report-settings', { enabled: true, working_days: [1, 2, 3, 4, 5, 6], start_date: mon });
+  await db.query('UPDATE todos SET is_done = TRUE, status = \'done\'');
+  await db.query('DELETE FROM work_carry');
+  await user('quiet', { business: ids.shop });
+  await user('busy', { business: ids.shop });
+  const make = async (who, title) => {
+    const id = (await one(`INSERT INTO todos (business_id, created_by, assignee_id, title, due_date, review_state, created_at)
+      VALUES ($1, $2, $2, $3, $4, 'accepted', $5) RETURNING id`, [ids.shop, ids[who], title, mon, at(mon, '09:00')])).id;
+    await db.query('INSERT INTO todo_members (todo_id, user_id, added_by) VALUES ($1, $2, $2)', [id, ids[who]]);
+    return id;
+  };
+  const one1 = await make('quiet', 'Quiet task');
+  for (let i = 0; i < 27; i += 1) await make('busy', `Busy ${i}`);
+  const notices = async (who, type = 'todo_stale') => (await db.query('SELECT title, message FROM notifications WHERE user_id = $1 AND type = $2', [ids[who], type])).rows;
+  const tick = async (day) => { await followUpQuiet(at(day, '15:00')); await followUpQuiet(at(day, '15:30')); };
+  await db.query('DELETE FROM notifications');
+
+  await tick(tue);
+  ok((await notices('quiet')).length === 0, 'after 1 working day: nothing yet');
+  await tick(sun);
+  ok((await notices('quiet')).length === 0, 'nothing goes out on Sunday');
+  await tick(wed);
+  ok((await notices('quiet')).length === 1, 'untouched for 2 working days: one notice');
+  ok((await notices('busy')).length === 1 && /27 tasks/.test((await notices('busy'))[0].title), '27 open tasks: one message, not 27');
+  await tick(thu);
+  ok((await notices('quiet')).length === 1, 'the same silence is not repeated');
+  ok((await notices('head', 'task_escalated')).length === 0, 'the manager is not told yet');
+  await tick(fri);
+  const told = await notices('head', 'task_escalated');
+  ok(told.length === 1 && told[0].message.includes('Quiet task'), 'at 4 days the manager is told once');
+  await tick('2027-03-06');
+  ok((await notices('head', 'task_escalated')).length === 1, 'and only once');
+
+  const team = await api('head', 'GET', '/monitor/overview');
+  const busyRow = team.body.people.find((p) => p.id === ids.busy);
+  ok(Array.isArray(busyRow?.no_action), 'the team monitor returns a No action list per person');
+
+  const logged = await api('quiet', 'POST', `/todos/${one1}/communications`, { channel: 'call', notes: 'Spoke to them' });
+  ok(logged.status === 201, 'a call can be logged on a task with no vendor');
+  ok((await one('SELECT COUNT(*)::int AS n FROM vendors')).n === 0, 'no vendor record is created');
+  await db.query('UPDATE vendor_communications SET created_at = $2 WHERE todo_id = $1', [one1, at('2027-03-08', '12:00')]);
+  await db.query(`UPDATE todo_events SET created_at = $2 WHERE todo_id = $1`, [one1, at('2027-03-08', '12:00')]);
+  await db.query('ALTER TABLE todos DISABLE TRIGGER trg_todos_acted_at');
+  await db.query('UPDATE todos SET acted_at = NULL WHERE id = $1', [one1]);
+  await db.query('ALTER TABLE todos ENABLE TRIGGER trg_todos_acted_at');
+  await db.query('DELETE FROM notifications');
+  await tick('2027-03-09');
+  ok((await notices('quiet')).length === 0, 'logging a call resets the count');
+  await tick('2027-03-10');
+  ok((await notices('quiet')).length === 1, 'and 2 quiet days later there is one new notice');
+  const stamp = async () => (await one('SELECT acted_at FROM todos WHERE id = $1', [one1])).acted_at;
+  await db.query('UPDATE todos SET last_overdue_notification_at = NOW() WHERE id = $1', [one1]);
+  ok((await stamp()) === null, 'a system stamp on the task does not count as action');
+  await db.query("UPDATE todos SET notes = 'changed' WHERE id = $1", [one1]);
+  ok((await stamp()) !== null, 'a real change does');
+  clock.now = () => new Date();
+  await api('boss', 'PUT', '/report-settings', { enabled: false });
+}
+
+const PHASES = [phase1, phase2, phase3, phase4, phase5];
 
 (async () => {
   const server = app.listen(0);

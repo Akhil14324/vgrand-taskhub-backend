@@ -75,6 +75,7 @@ const { scheduleFocusQueue } = require('./jobs/focusQueue');
 const carryRoutes = require('./routes/carry');
 const reportSettingsRoutes = require('./routes/reportSettings');
 const { scheduleDailyReport } = require('./jobs/dailyReport');
+const { scheduleFollowUp } = require('./jobs/followUp');
 const { scheduleDailyBrief } = require('./jobs/dailyBrief');
 const { scheduleErpApprovals } = require('./jobs/erpApprovals');
 const { scheduleReviewReminders } = require('./jobs/reviewReminders');
@@ -360,6 +361,7 @@ if (require.main === module) {
       scheduleFocusQueue();
       scheduleDailyBrief();
       scheduleDailyReport();
+      scheduleFollowUp();
       scheduleErpApprovals();
       scheduleReviewReminders();
       automationEngine.start();
