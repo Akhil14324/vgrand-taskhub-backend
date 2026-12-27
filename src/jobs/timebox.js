@@ -2,6 +2,8 @@ const db = require('../db');
 const { notify } = require('../utils/notify');
 const { APP_TIMEZONE, todayInAppZone } = require('../utils/recurrence');
 const { statusOf } = require('../utils/timebox');
+const { isWorkingDay } = require('../utils/report');
+const { loadReportSettings } = require('../services/report');
 
 // Company timezone. Morning: plan the day if nothing is written yet. Evening: fill it in and send it.
 const MORNING_FROM = 8;
@@ -30,10 +32,12 @@ const claim = async (userId, day, kind) => (await db.query(
 
 async function sendTimeboxReminders(hourOverride) {
   const hour = Number.isInteger(hourOverride) ? hourOverride : await hourNow();
-  const morning = hour >= MORNING_FROM && hour < MORNING_UNTIL;
-  const evening = hour >= EVENING_FROM;
-  if (!morning && !evening) return;
   const today = todayInAppZone();
+  const settings = await loadReportSettings();
+  // While accountability is on, the evening reminders are jobs/dailyReport.js's, and rest days of the week stay quiet.
+  const morning = hour >= MORNING_FROM && hour < MORNING_UNTIL && (!settings.enabled || isWorkingDay(today, settings));
+  const evening = hour >= EVENING_FROM && !settings.enabled;
+  if (!morning && !evening) return;
   for (const p of await people(today)) {
     const status = statusOf(p.priorities ? p : null); // no box row: priorities is NULL from the LEFT JOIN
     if (morning && status === 'none' && (await claim(p.id, today, 'morning'))) {

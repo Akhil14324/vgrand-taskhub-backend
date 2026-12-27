@@ -14,7 +14,8 @@
     "knowledge:sync": "node src/scripts/knowledge.js sync",
     "knowledge:reindex": "node src/scripts/knowledge.js reindex",
     "knowledge:check": "node src/scripts/knowledgeFixture.js",
-    "network:check": "bash scripts/network-check.sh"
+    "network:check": "bash scripts/network-check.sh",
+    "accountability:check": "bash scripts/accountability-check.sh"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",

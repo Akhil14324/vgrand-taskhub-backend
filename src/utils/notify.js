@@ -74,11 +74,14 @@ async function visit(userIds, fromId, kind, extra = {}) {
  */
 // Department tasks have no owner (Part G4): what would go to "whoever has it" goes to the department editors instead.
 const TO_EDITORS = new Set(['todo_assigned', 'todo_due', 'todo_overdue', 'todo_reminder']);
+// With a lead (and daily accountability on, see services/todoQueries.js) they go to the lead instead.
 async function departmentEditorsFor(todoId) {
+  const { LEAD_ON } = require('../services/todoQueries');
   const t = (await db.query(
-    `SELECT t.business_id FROM todos t WHERE t.id = $1 AND hierarchy_task_department(t.id) IS NOT NULL
+    `SELECT t.business_id, CASE WHEN ${LEAD_ON} THEN t.assignee_id END AS lead_id FROM todos t WHERE t.id = $1 AND hierarchy_task_department(t.id) IS NOT NULL
         AND EXISTS (SELECT 1 FROM department_editors de WHERE de.business_id = t.business_id)`, [todoId])).rows[0];
   if (!t) return null;
+  if (t.lead_id) return [t.lead_id];
   return (await db.query('SELECT user_id FROM department_editors WHERE business_id = $1', [t.business_id])).rows.map((r) => r.user_id);
 }
 
