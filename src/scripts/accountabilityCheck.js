@@ -370,7 +370,42 @@ async function phase5() {
   await api('boss', 'PUT', '/report-settings', { enabled: false });
 }
 
-const PHASES = [phase1, phase2, phase3, phase4, phase5];
+async function phase6() {
+  console.log('== Phase 6: my record and take over');
+  const mine = await api('worker', 'GET', '/report-days');
+  ok(mine.status === 200 && mine.body.days.length > 0, 'I can read my own record');
+  ok((await api('head', 'GET', `/report-days?user_id=${ids.worker}`)).status === 200, 'my head can read it');
+  ok((await api('silent', 'GET', `/report-days?user_id=${ids.worker}`)).status === 404, 'a peer cannot');
+  ok((await api('worker', 'GET', `/report-days?user_id=${ids.head}`)).status === 404, 'nor can someone junior');
+  const rows = (await db.query(`SELECT status FROM daily_report_days WHERE user_id = $1 AND day > $2::date - 30 AND day <= $2::date`,
+    [ids.worker, require('../utils/report').nowIn().date])).rows;
+  const c = mine.body.counts['30'];
+  ok(c.sent === rows.filter((r) => r.status === 'sent').length && c.missed === rows.filter((r) => r.status === 'missed').length, `the counts match the rows (${c.sent} sent, ${c.missed} missed)`);
+
+  await user('giver', { business: ids.shop, designation: 'head' });
+  await user('owner2', { business: ids.shop });
+  const id = (await one(`INSERT INTO todos (business_id, created_by, assignee_id, title, review_state, status) VALUES ($1, $2, $3, 'Fix the pump', 'accepted', 'in_progress') RETURNING id`,
+    [ids.shop, ids.giver, ids.owner2])).id;
+  await db.query('INSERT INTO todo_members (todo_id, user_id, added_by) VALUES ($1, $2, $3)', [id, ids.owner2, ids.giver]);
+  await db.query(`INSERT INTO todos (business_id, created_by, parent_id, title, review_state) VALUES ($1, $2, $3, 'Buy a seal', 'accepted')`, [ids.shop, ids.giver, id]);
+  await api('owner2', 'POST', `/todos/${id}/communications`, { channel: 'call', notes: 'Asked for a seal' });
+  const info = await api('giver', 'GET', `/todos/${id}/handover`);
+  ok(info.status === 200 && info.body.contacts.length === 1 && info.body.subtasks.length === 1, 'the handover shows the contacts and open sub-tasks');
+  const take = (who, body) => api(who, 'POST', `/todos/${id}/assign`, { user_id: ids[who], takeover: true, ...body });
+  ok((await take('giver', {})).status === 400, 'take over without a note is refused');
+  ok((await take('demo_person', { note: 'mine now' })).status === 404, 'someone outside the business cannot');
+  const done = await take('giver', { note: 'Covering while they are on site' });
+  ok(done.status === 200 && done.body.todo.assignee_id === ids.giver, 'with a note it is mine');
+  ok((await one('SELECT assignee_id FROM todos WHERE id = $1', [id])).assignee_id === ids.giver, 'and no longer theirs');
+  ok(!!(await one(`SELECT 1 FROM notifications WHERE user_id = $1 AND type = 'todo_transferred'`, [ids.owner2])), 'they are told');
+  ok((await one('SELECT COUNT(*)::int AS n FROM vendor_communications WHERE todo_id = $1', [id])).n === 1
+    && !!(await one(`SELECT 1 FROM todo_comments WHERE todo_id = $1 AND body LIKE 'Took this over:%'`, [id])), 'history is intact and the note is on the task');
+  // A personal to-do of someone else: no can_assign at all.
+  const personal = (await one(`INSERT INTO todos (created_by, assignee_id, title) VALUES ($1, $1, 'Own thing') RETURNING id`, [ids.owner2])).id;
+  ok((await api('silent', 'POST', `/todos/${personal}/assign`, { user_id: ids.silent, takeover: true, note: 'give it' })).status === 404, 'without permission the server refuses');
+}
+
+const PHASES = [phase1, phase2, phase3, phase4, phase5, phase6];
 
 (async () => {
   const server = app.listen(0);
