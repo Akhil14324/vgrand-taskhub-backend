@@ -137,7 +137,59 @@ async function phase1() {
   await api('boss', 'PUT', '/report-settings', { dept_tasks_on_lead_list: true });
 }
 
-const PHASES = [phase1];
+async function phase2() {
+  const { nowIn } = require('../utils/report');
+  const tools = require('../services/voice/tools');
+  console.log('== Phase 2: a reason for each unfinished task');
+  // "Today", with every weekday counted and the lock out of the way, so the checks can run on any day.
+  await api('boss', 'PUT', '/report-settings', { enabled: true, working_days: [1, 2, 3, 4, 5, 6, 7], lock_time: '23:59', start_date: nowIn().date, exempt_user_ids: [] });
+  const today = nowIn().date;
+  const make = async (who, n, done = false) => {
+    const id = (await one(
+      `INSERT INTO todos (created_by, assignee_id, title, due_date, is_done, done_at, status)
+       VALUES ($1, $1, $2, $3, $4, CASE WHEN $4 THEN NOW() END, CASE WHEN $4 THEN 'done' ELSE 'todo' END) RETURNING id`,
+      [ids[who], `${who} job ${n}`, today, done])).id;
+    await db.query('INSERT INTO todo_members (todo_id, user_id, added_by) VALUES ($1, $2, $2)', [id, ids[who]]);
+    return id;
+  };
+  await user('worker', { business: ids.shop });
+  const jobs = [];
+  for (const n of [1, 2, 3, 4, 5]) jobs.push(await make('worker', n, n > 3));
+  await api('worker', 'PUT', `/timebox/day/${today}`, { priorities: [{ text: 'worker job 1', todo_id: jobs[0] }] });
+  await api('worker', 'PUT', `/timebox/day/${today}`, { priorities: [] });
+
+  const day = await api('worker', 'GET', `/timebox/day/${today}`);
+  ok(day.body.needs_reason?.length === 3 && day.body.done_count === 2, 'the server lists 3 unfinished and 2 done, though the box was emptied');
+  const refused = await api('worker', 'POST', `/timebox/day/${today}/send`, {});
+  ok(refused.status === 400 && refused.body.missing.map((m) => m.text).join() === 'worker job 1,worker job 2,worker job 3', 'sending is refused and names the other 3');
+  const reasons = day.body.needs_reason.map((i) => ({ key: i.key, reason: `Waiting on the supplier (${i.text})` }));
+  ok((await api('worker', 'POST', `/timebox/day/${today}/send`, { reasons: reasons.slice(1) })).status === 400, 'two reasons of three are not enough');
+  ok((await api('worker', 'POST', `/timebox/day/${today}/send`, { reasons })).status === 200, 'with 3 reasons it sends');
+  const seen = await api('head', 'GET', `/timebox/day/${today}?user_id=${ids.worker}`);
+  ok(seen.body.items?.filter((i) => i.done).length === 2 && seen.body.items.filter((i) => !i.done && i.reason).length === 3, 'the manager sees 2 done and 3 reasons');
+  const timeline = await api('worker', 'GET', `/todos/${jobs[0]}/timeline`);
+  ok(JSON.stringify(timeline.body).includes('Waiting on the supplier (worker job 1)') && JSON.stringify(timeline.body).includes('not_done'), 'the reason is in the task timeline');
+
+  await user('talker', { business: ids.shop });
+  await make('talker', 1);
+  const ctx = {
+    actor: { id: ids.talker },
+    call: async (method, path, body) => { const r = await api('talker', method, path, body); return { status: r.status, data: r.body }; },
+  };
+  let asked = null;
+  try { await tools.prepare(ctx, 'submit_daily_report', {}); } catch (e) { asked = e; }
+  ok(asked?.code === 'missing' && asked.message.includes('talker job 1'), 'voice asks why before sending');
+  const ready = await tools.prepare(ctx, 'submit_daily_report', { reasons: [{ task: 'talker job 1', reason: 'Power cut' }] });
+  await tools.perform(ctx, 'submit_daily_report', ready.args);
+  ok((await one('SELECT reason FROM daily_report_items WHERE user_id = $1', [ids.talker]))?.reason === 'Power cut', 'then sends, with the reason');
+
+  await api('boss', 'PUT', '/report-settings', { enabled: false });
+  await user('plain', { business: ids.shop });
+  await make('plain', 1);
+  ok((await api('plain', 'GET', `/timebox/day/${today}`)).body.needs_reason === undefined, 'off: no reasons are asked for');
+}
+
+const PHASES = [phase1, phase2];
 
 (async () => {
   const server = app.listen(0);

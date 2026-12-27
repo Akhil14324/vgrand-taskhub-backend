@@ -104,11 +104,15 @@ function editable(date, today, row) {
   return diff >= -1 && diff <= 14;
 }
 
-/** May this box be sent? It needs at least one block, priority or a written day report, and it cannot be sent before its own day. */
-function sendProblem(date, today, row) {
-  if (!row) return 'Write your timebox first';
-  if (row.submitted_at) return 'Already sent';
+/**
+ * May this box be sent? It needs at least one block, priority or a written day report (or, with daily accountability,
+ * a task to account for), and it cannot be sent before its own day.
+ */
+function sendProblem(date, today, row, { items = 0 } = {}) {
+  if (!row && !items) return 'Write your timebox first';
+  if (row?.submitted_at) return 'Already sent';
   if (date > today) return 'You can send it on the day itself';
+  if (items) return null;
   if (!(row.blocks || []).length && !(row.priorities || []).length && !hasReport(row.report)) return 'Add at least one priority or one block';
   return null;
 }

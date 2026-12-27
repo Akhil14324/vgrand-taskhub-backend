@@ -1,5 +1,8 @@
 const db = require('../db');
 const { cleanReportSettings } = require('../utils/report');
+const { reportItems } = require('../utils/unfinished');
+const { NOT_DEPT_TASK } = require('./todoQueries');
+const { APP_TIMEZONE } = require('../utils/recurrence');
 
 async function loadReportSettings(q = db) {
   const row = (await q.query('SELECT settings FROM report_settings WHERE id = 1')).rows[0];
@@ -31,4 +34,59 @@ async function sentOn(day, q = db) {
   return new Set((await q.query('SELECT user_id FROM timeboxes WHERE box_date = $1::date AND submitted_at IS NOT NULL', [day])).rows.map((r) => r.user_id));
 }
 
-module.exports = { loadReportSettings, requiredPeople, sentOn };
+/** The items of one person's report for `day` (utils/unfinished.js), from their box and their tasks. */
+async function itemsFor(userId, day, box, q = db) {
+  const linked = [...(box?.priorities || []), ...(box?.blocks || [])].map((x) => x.todo_id).filter(Boolean);
+  const tasks = (await q.query(
+    `SELECT t.id, t.title, t.status, t.is_done, t.due_date::text AS due_date,
+            (t.is_done AND (t.done_at AT TIME ZONE $4)::date = $2::date) AS finished_on_day,
+            CASE WHEN t.status IN ('blocked', 'on_hold') THEN COALESCE(
+              (SELECT NULLIF(bl.note, '') FROM todo_blockers bl WHERE bl.todo_id = t.id AND bl.resolved_at IS NULL ORDER BY bl.id DESC LIMIT 1),
+              (SELECT NULLIF(e.note, '') FROM todo_events e WHERE e.todo_id = t.id AND e.kind = 'status' AND e.to_value = t.status::text ORDER BY e.id DESC LIMIT 1)
+            ) END AS recorded_reason
+       FROM todos t
+      WHERE t.id = ANY($3::int[])
+         OR ((t.assignee_id = $1 OR (t.business_id IS NULL AND t.assignee_id IS NULL AND t.created_by = $1))
+             AND (t.business_id IS NULL OR t.review_state = 'accepted')
+             AND NOT EXISTS (SELECT 1 FROM todo_members m WHERE m.todo_id = t.id AND m.user_id = $1 AND m.dumped_at IS NOT NULL)
+             AND ${NOT_DEPT_TASK('t', '$1::int')}
+             AND ((NOT t.is_done AND (t.status = 'in_progress' OR t.due_date <= $2::date))
+                  OR (t.is_done AND (t.done_at AT TIME ZONE $4)::date = $2::date)))
+      ORDER BY t.due_date NULLS LAST, t.priority NULLS LAST, t.id
+      LIMIT 500`,
+    [userId, day, linked, APP_TIMEZONE]
+  )).rows;
+  const last = new Map();
+  if (tasks.length) {
+    const rows = (await q.query(
+      `SELECT DISTINCT ON (todo_id) todo_id, reason, next_step FROM daily_report_items
+        WHERE user_id = $1 AND day < $2::date AND todo_id = ANY($3::int[]) AND reason IS NOT NULL ORDER BY todo_id, day DESC`,
+      [userId, day, tasks.map((t) => t.id)]
+    )).rows;
+    for (const r of rows) last.set(r.todo_id, r);
+  }
+  return reportItems({ day, box: box || {}, tasks, last });
+}
+
+/** The stored report of a day: its items as they were when it was sent (or locked). */
+async function storedItems(userId, day, q = db) {
+  return (await q.query(
+    'SELECT todo_id, text, done, reason, next_step, carried_days FROM daily_report_items WHERE user_id = $1 AND day = $2::date ORDER BY done, id',
+    [userId, day]
+  )).rows;
+}
+
+/** Replace the stored items of a day. */
+async function saveItems(userId, day, items, q = db) {
+  await q.query('DELETE FROM daily_report_items WHERE user_id = $1 AND day = $2::date', [userId, day]);
+  if (!items.length) return;
+  await q.query(
+    `INSERT INTO daily_report_items (user_id, day, todo_id, text, done, reason, next_step, carried_days)
+     SELECT $1, $2::date, x.todo_id, x.text, x.done, x.reason, x.next_step, x.carried
+       FROM UNNEST($3::int[], $4::text[], $5::boolean[], $6::text[], $7::text[], $8::int[]) AS x(todo_id, text, done, reason, next_step, carried)`,
+    [userId, day, items.map((i) => i.todo_id), items.map((i) => i.text), items.map((i) => i.done),
+      items.map((i) => i.reason || null), items.map((i) => i.next_step || null), items.map((i) => i.carried_days || 0)]
+  );
+}
+
+module.exports = { loadReportSettings, requiredPeople, sentOn, itemsFor, storedItems, saveItems };

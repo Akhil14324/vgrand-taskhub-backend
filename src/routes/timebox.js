@@ -5,6 +5,10 @@ const { monitorablePeople } = require('../services/monitor');
 const { todayInAppZone } = require('../utils/recurrence');
 const { emitToUsers } = require('../utils/notify');
 const { cleanBox, statusOf, summarize, editable, sendProblem } = require('../utils/timebox');
+const { applyReasons } = require('../utils/unfinished');
+const { countsOn } = require('../utils/report');
+const { loadReportSettings, itemsFor, storedItems, saveItems } = require('../services/report');
+const { logEvent } = require('../services/todoTimeline');
 const { cleanReport, SYSTEM_PROMPT } = require('../utils/dayReport');
 const { chatJSON } = require('../utils/openai');
 
@@ -71,6 +75,23 @@ function shape(row, date, today, { mine }) {
   };
 }
 
+/**
+ * The daily accountability part of the owner's day, when it is on: `needs_reason` while the report is unsent (the
+ * unfinished items, with what to pre-fill), `items` once it is sent. Nothing is added while accountability is off.
+ */
+async function accountability(userId, date, today, row) {
+  const settings = await loadReportSettings();
+  if (!settings.enabled) return {};
+  if (row?.submitted_at) return { items: await storedItems(userId, date) };
+  if (date > today || !countsOn(date, settings)) return { needs_reason: [] };
+  const items = await itemsFor(userId, date, row);
+  return {
+    needs_reason: items.filter((i) => !i.done),
+    done_count: items.filter((i) => i.done).length,
+    can_send: editable(date, today, row) && !sendProblem(date, today, row, { items: items.length }),
+  };
+}
+
 router.get('/day/:date', authenticate, async (req, res, next) => {
   try {
     const date = dateParam(req, res);
@@ -79,7 +100,8 @@ router.get('/day/:date', authenticate, async (req, res, next) => {
     const targetId = int(req.query.user_id) || req.user.id;
     if (targetId === req.user.id) {
       const row = await loadBox(req.user.id, date);
-      return res.json({ ...shape(row, date, today, { mine: true }), mine: true, seen_by: row?.submitted_at ? await seenBy(row.id) : [] });
+      const out = { ...shape(row, date, today, { mine: true }), mine: true, seen_by: row?.submitted_at ? await seenBy(row.id) : [] };
+      return res.json({ ...out, ...(await accountability(req.user.id, date, today, row)) });
     }
     const person = await below(req.user.id, targetId);
     if (!person) return res.status(404).json({ error: 'You can only see the timeboxes of people below you' });
@@ -87,7 +109,7 @@ router.get('/day/:date', authenticate, async (req, res, next) => {
     const out = shape(row, date, today, { mine: false });
     if (!row?.submitted_at) return res.json({ ...out, mine: false, person, box: null, summary: null });
     await db.query('INSERT INTO timebox_views (timebox_id, viewer_id) VALUES ($1, $2) ON CONFLICT DO NOTHING', [row.id, req.user.id]);
-    res.json({ ...out, mine: false, person });
+    res.json({ ...out, mine: false, person, items: await storedItems(targetId, date) });
   } catch (err) {
     next(err);
   }
@@ -114,7 +136,7 @@ router.put('/day/:date', authenticate, async (req, res, next) => {
     )).rows[0];
     if (!row) return res.status(409).json({ error: 'This timebox was sent, so it cannot be changed' });
     emitToUsers([req.user.id], 'timebox:changed', { date });
-    res.json({ ...shape(row, date, today, { mine: true }), mine: true, seen_by: [], warnings: errors });
+    res.json({ ...shape(row, date, today, { mine: true }), mine: true, seen_by: [], warnings: errors, ...(await accountability(req.user.id, date, today, row)) });
   } catch (err) {
     next(err);
   }
@@ -126,16 +148,33 @@ router.post('/day/:date/send', authenticate, async (req, res, next) => {
     if (!date) return;
     const today = todayInAppZone();
     const existing = await loadBox(req.user.id, date);
-    const problem = sendProblem(date, today, existing);
+    const settings = await loadReportSettings();
+    const counts = countsOn(date, settings);
+    const found = counts && !existing?.submitted_at && date <= today ? await itemsFor(req.user.id, date, existing) : [];
+    const problem = sendProblem(date, today, existing, { items: found.length });
     if (problem) return res.status(400).json({ error: problem });
+    const { items, missing } = applyReasons(found, req.body?.reasons);
+    if (missing.length) return res.status(400).json({ error: 'Write a reason for each unfinished task', missing });
+    const boxId = existing?.id || (await ensureBox(req.user.id, date)).id;
     const row = (await db.query(
-      'UPDATE timeboxes SET submitted_at = NOW(), updated_at = NOW() WHERE id = $1 AND submitted_at IS NULL RETURNING *', [existing.id]
+      'UPDATE timeboxes SET submitted_at = NOW(), updated_at = NOW() WHERE id = $1 AND submitted_at IS NULL RETURNING *', [boxId]
     )).rows[0];
     if (!row) return res.status(409).json({ error: 'Already sent' });
+    if (counts) {
+      await saveItems(req.user.id, date, items);
+      await db.query(
+        `INSERT INTO daily_report_days (user_id, day, status, submitted_at) VALUES ($1, $2::date, 'sent', $3)
+         ON CONFLICT (user_id, day) DO UPDATE SET status = 'sent', submitted_at = EXCLUDED.submitted_at`,
+        [req.user.id, date, row.submitted_at]
+      );
+      for (const item of items) {
+        if (!item.done && item.todo_id) await logEvent({ todoId: item.todo_id, userId: req.user.id, subjectId: req.user.id, kind: 'not_done', note: item.reason });
+      }
+    }
     emitToUsers([req.user.id], 'timebox:changed', { date });
     // The people above see it arrive in their Team list (no notification: forty boxes a night would be noise).
     above(req.user.id).then((ids) => emitToUsers(ids, 'timebox:changed', { date, user_id: req.user.id })).catch(() => {});
-    res.json({ ...shape(row, date, today, { mine: true }), mine: true, seen_by: [] });
+    res.json({ ...shape(row, date, today, { mine: true }), mine: true, seen_by: [], ...(settings.enabled ? { items: await storedItems(req.user.id, date) } : {}) });
   } catch (err) {
     next(err);
   }
