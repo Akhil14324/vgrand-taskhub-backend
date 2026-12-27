@@ -189,7 +189,57 @@ async function phase2() {
   ok((await api('plain', 'GET', `/timebox/day/${today}`)).body.needs_reason === undefined, 'off: no reasons are asked for');
 }
 
-const PHASES = [phase1, phase2];
+async function phase3() {
+  const { nowIn, clock } = require('../utils/report');
+  const { lockDays } = require('../services/report');
+  console.log('== Phase 3: lock at 10 PM, no reopening');
+  const today = nowIn().date;
+  const shift = (d, n) => new Date(Date.parse(`${d}T00:00:00Z`) + n * 86400000).toISOString().slice(0, 10);
+  const yesterday = shift(today, -1);
+  await db.query('DELETE FROM report_locks; ');
+  await db.query('DELETE FROM daily_report_days');
+  await api('boss', 'PUT', '/report-settings', { enabled: true, lock_time: '22:00', working_days: [1, 2, 3, 4, 5, 6, 7], start_date: yesterday });
+  await db.query("UPDATE users SET created_at = NOW() - INTERVAL '10 days'");
+  for (const u of ['early', 'late', 'absent', 'off']) await user(u, { business: ids.shop });
+  await db.query("UPDATE users SET created_at = NOW() - INTERVAL '10 days'");
+  await db.query('INSERT INTO streak_rests (user_id, day) VALUES ($1, $2)', [ids.off, today]);
+
+  clock.now = () => at(today, '21:59');
+  for (const u of ['early', 'late']) await api(u, 'PUT', `/timebox/day/${today}`, { priorities: [{ text: 'Visit the site', done: true }] });
+  ok((await api('early', 'POST', `/timebox/day/${today}/send`, {})).status === 200, '21:59 sends');
+  clock.now = () => at(today, '22:00');
+  const refused = await api('late', 'POST', `/timebox/day/${today}/send`, {});
+  ok(refused.status === 409 && /locked/.test(refused.body.error), '22:00 is refused by the API');
+  ok((await api('late', 'PUT', `/timebox/day/${today}`, { priorities: [] })).status === 409, 'and so is saving the box');
+  ok((await api('late', 'PUT', `/timebox/day/${today}/report`, { report: { impact: 'x' } })).status === 409, 'and saving the day report');
+  ok((await api('late', 'POST', `/timebox/day/${today}/report/generate`, {})).status === 409, 'and generating it');
+  ok((await api('late', 'POST', `/timebox/day/${yesterday}/send`, {})).status === 409, "yesterday's unsent report is refused");
+  ok((await api('late', 'POST', `/timebox/day/${today}/move`, { to: yesterday })).status === 409, 'a move is refused');
+  ok((await api('late', 'PUT', `/timebox/day/${shift(today, 1)}`, { priorities: [{ text: 'Plan' }] })).status === 200, 'planning tomorrow still works');
+
+  await Promise.all([lockDays(), lockDays()]);
+  await lockDays();
+  const rows = async (name, day) => (await db.query('SELECT status, filled_late, locked_at FROM daily_report_days WHERE user_id = $1 AND day = $2', [ids[name], day])).rows;
+  const absent = await rows('absent', today);
+  ok(absent.length === 1 && absent[0].status === 'missed' && !absent[0].filled_late, 'someone who did not send has exactly one missed row');
+  const sent = await rows('early', today);
+  ok(sent.length === 1 && sent[0].status === 'sent' && sent[0].locked_at, 'the sender has one sent row, marked locked');
+  ok((await rows('off', today)).length === 0, 'a resting person has none');
+  ok((await rows('absent', yesterday))[0]?.filled_late === true, 'the day the server did not close is filled and flagged late');
+  const team = await api('head', 'GET', `/timebox/team?date=${today}`);
+  ok(team.body.people.find((p) => p.id === ids.absent)?.status === 'missed', 'the team list shows Missed');
+
+  clock.now = () => at(shift(today, 1), '21:00');
+  ok((await api('late', 'PUT', `/timebox/day/${shift(today, 1)}`, { priorities: [{ text: 'Plan' }] })).status === 200, 'lock at 22:00: 21:00 is still open');
+  await api('boss', 'PUT', '/report-settings', { lock_time: '21:00' });
+  ok((await api('late', 'PUT', `/timebox/day/${shift(today, 1)}`, { priorities: [] })).status === 409, 'changing lock_time to 21:00 works at once');
+
+  await api('boss', 'PUT', '/report-settings', { enabled: false, lock_time: '22:00' });
+  clock.now = () => new Date();
+  ok((await api('late', 'PUT', `/timebox/day/${yesterday}`, { priorities: [{ text: 'Old' }] })).status === 200, "off: yesterday's box can still be changed, as before");
+}
+
+const PHASES = [phase1, phase2, phase3];
 
 (async () => {
   const server = app.listen(0);

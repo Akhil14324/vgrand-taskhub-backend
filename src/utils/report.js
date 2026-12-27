@@ -43,8 +43,11 @@ function cleanReportSettings(raw) {
   };
 }
 
+/** The server's clock, in one place so tests can set it. */
+const clock = { now: () => new Date() };
+
 /** `instant` as the app's time zone sees it: { date: 'YYYY-MM-DD', minutes: since midnight }. */
-function nowIn(instant = new Date(), timeZone = APP_TIMEZONE) {
+function nowIn(instant = clock.now(), timeZone = APP_TIMEZONE) {
   const p = Object.fromEntries(new Intl.DateTimeFormat('en-CA', {
     timeZone, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
   }).formatToParts(instant).map((x) => [x.type, x.value]));
@@ -69,4 +72,28 @@ function dueNotices(now, s) {
   };
 }
 
-module.exports = { DEFAULTS, cleanReportSettings, nowIn, isWorkingDay, countsOn, dueNotices, minutesOf, isoDay };
+/** Nobody can reopen a locked day. This is the only place that decides it. */
+const canReopen = () => false;
+
+/**
+ * Is `ymd` closed for changes? After `lock_time` on a day, that day and every earlier one are. Days not yet reached
+ * stay open for planning. Never while accountability is off.
+ */
+function isLocked(ymd, now, s) {
+  if (!s.enabled || canReopen()) return false;
+  return ymd < now.date || (ymd === now.date && now.minutes >= minutesOf(s.lock_time));
+}
+
+/** The working days from `start_date` to the last locked one, oldest first (at most the last `back` days). */
+function lockedDays(now, s, back = 31) {
+  if (!s.enabled || !s.start_date) return [];
+  const out = [];
+  for (let d = new Date(`${now.date}T00:00:00Z`), i = 0; i < back; i += 1, d.setUTCDate(d.getUTCDate() - 1)) {
+    const ymd = d.toISOString().slice(0, 10);
+    if (ymd < s.start_date) break;
+    if (isLocked(ymd, now, s) && isWorkingDay(ymd, s)) out.unshift(ymd);
+  }
+  return out;
+}
+
+module.exports = { clock, canReopen, isLocked, lockedDays, DEFAULTS, cleanReportSettings, nowIn, isWorkingDay, countsOn, dueNotices, minutesOf, isoDay };

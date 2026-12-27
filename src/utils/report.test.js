@@ -34,3 +34,15 @@ test('reminders at 20:00 and 21:15, managers at 22:05', () => {
   assert.deepEqual(dueNotices(at(day, '22:00'), on), { remind: [], manager: false });
   assert.deepEqual(dueNotices(at(day, '22:05'), on), { remind: [], manager: true });
 });
+
+test('the lock: that day from lock_time and every earlier one; later days stay open; nobody reopens', () => {
+  const { isLocked, lockedDays, canReopen } = require('./report');
+  assert.equal(isLocked('2026-12-28', at('2026-12-28', '21:59'), on), false);
+  assert.equal(isLocked('2026-12-28', at('2026-12-28', '22:00'), on), true);
+  assert.equal(isLocked('2026-12-27', at('2026-12-28', '09:00'), on), true);
+  assert.equal(isLocked('2026-12-29', at('2026-12-28', '23:00'), on), false);
+  assert.equal(isLocked('2026-12-28', at('2026-12-28', '21:00'), { ...on, lock_time: '21:00' }), true);
+  assert.equal(isLocked('2026-12-27', at('2026-12-28', '09:00'), cleanReportSettings({})), false);
+  assert.equal(canReopen(), false);
+  assert.deepEqual(lockedDays(at('2027-01-04', '09:00'), on), ['2026-12-28', '2026-12-29', '2026-12-30', '2026-12-31', '2027-01-01', '2027-01-02']);
+});

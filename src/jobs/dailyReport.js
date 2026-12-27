@@ -1,8 +1,8 @@
 const db = require('../db');
 const { notify } = require('../utils/notify');
 const { monitorablePeople } = require('../services/monitor');
-const { nowIn, dueNotices } = require('../utils/report');
-const { loadReportSettings, requiredPeople, sentOn } = require('../services/report');
+const { clock, nowIn, dueNotices } = require('../utils/report');
+const { loadReportSettings, requiredPeople, sentOn, lockDays } = require('../services/report');
 
 /**
  * The one job that reminds about the daily report (the Timebox), while accountability is on:
@@ -55,7 +55,7 @@ async function alertManagers(date, waiting) {
   return sent;
 }
 
-async function sendReportNotices(instant = new Date()) {
+async function sendReportNotices(instant = clock.now()) {
   const settings = await loadReportSettings();
   const now = nowIn(instant);
   const due = dueNotices(now, settings);
@@ -70,6 +70,7 @@ async function sendReportNotices(instant = new Date()) {
 
 async function run() {
   try {
+    await lockDays();
     await sendReportNotices();
   } catch (err) {
     console.error('[dailyReport] failed:', err.message);
