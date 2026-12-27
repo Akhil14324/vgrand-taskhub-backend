@@ -15,14 +15,16 @@ const INTERVAL_MS = 5 * 60 * 1000;
 const hourNow = async () => (await db.query('SELECT EXTRACT(HOUR FROM NOW() AT TIME ZONE $1)::int AS h', [APP_TIMEZONE])).rows[0].h;
 
 /** Everyone who works here (not the owner account, not people who were deactivated, not on a rest day). */
-async function people(today) {
+async function people(today, skipCarried) {
   return (await db.query(
     `SELECT u.id, t.priorities, t.brain_dump, t.blocks, t.reflection, t.report, t.submitted_at
      FROM users u
      LEFT JOIN timeboxes t ON t.user_id = u.id AND t.box_date = $1::date
      WHERE u.status <> 'inactive' AND u.username <> 'owner'
-       AND NOT EXISTS (SELECT 1 FROM streak_rests r WHERE r.user_id = u.id AND r.day = $1::date)`,
-    [today]
+       AND NOT EXISTS (SELECT 1 FROM streak_rests r WHERE r.user_id = u.id AND r.day = $1::date)
+       -- With accountability on, someone who has carried work today already gets that one morning message.
+       AND NOT ($2::boolean AND EXISTS (SELECT 1 FROM work_carry w WHERE w.person_id = u.id AND w.to_day = $1::date))`,
+    [today, skipCarried]
   )).rows;
 }
 
@@ -38,7 +40,7 @@ async function sendTimeboxReminders(hourOverride) {
   const morning = hour >= MORNING_FROM && hour < MORNING_UNTIL && (!settings.enabled || isWorkingDay(today, settings));
   const evening = hour >= EVENING_FROM && !settings.enabled;
   if (!morning && !evening) return;
-  for (const p of await people(today)) {
+  for (const p of await people(today, settings.enabled && morning)) {
     const status = statusOf(p.priorities ? p : null); // no box row: priorities is NULL from the LEFT JOIN
     if (morning && status === 'none' && (await claim(p.id, today, 'morning'))) {
       await notify([p.id], {

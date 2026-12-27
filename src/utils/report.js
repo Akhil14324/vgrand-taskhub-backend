@@ -56,6 +56,14 @@ function nowIn(instant = clock.now(), timeZone = APP_TIMEZONE) {
 
 const isWorkingDay = (ymd, s) => s.working_days.includes(isoDay(ymd));
 
+/** The next / previous working day. */
+function workingDayFrom(ymd, s, step) {
+  const d = new Date(`${ymd}T00:00:00Z`);
+  do { d.setUTCDate(d.getUTCDate() + step); } while (!isWorkingDay(d.toISOString().slice(0, 10), s));
+  return d.toISOString().slice(0, 10);
+}
+const nextWorkingDay = (ymd, s) => workingDayFrom(ymd, s, 1);
+
 /** Does a report count on this day? */
 const countsOn = (ymd, s) => !!s.enabled && !!s.start_date && ymd >= s.start_date && isWorkingDay(ymd, s);
 
@@ -96,4 +104,4 @@ function lockedDays(now, s, back = 31) {
   return out;
 }
 
-module.exports = { clock, canReopen, isLocked, lockedDays, DEFAULTS, cleanReportSettings, nowIn, isWorkingDay, countsOn, dueNotices, minutesOf, isoDay };
+module.exports = { nextWorkingDay, clock, canReopen, isLocked, lockedDays, DEFAULTS, cleanReportSettings, nowIn, isWorkingDay, countsOn, dueNotices, minutesOf, isoDay };

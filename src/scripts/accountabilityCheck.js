@@ -239,7 +239,74 @@ async function phase3() {
   ok((await api('late', 'PUT', `/timebox/day/${yesterday}`, { priorities: [{ text: 'Old' }] })).status === 200, "off: yesterday's box can still be changed, as before");
 }
 
-const PHASES = [phase1, phase2, phase3];
+async function phase4() {
+  const { clock } = require('../utils/report');
+  const { lockDays } = require('../services/report');
+  const carry = require('../jobs/carryForward');
+  console.log('== Phase 4: unfinished work carries to the next working day');
+  // A fixed future week: Mon 2027-02-01 ... Sat 06, Sun 07, Mon 08.
+  const [mon, tue, wed, sat, nextMon] = ['2027-02-01', '2027-02-02', '2027-02-03', '2027-02-06', '2027-02-08'];
+  await api('boss', 'PUT', '/report-settings', { enabled: true, lock_time: '22:00', working_days: [1, 2, 3, 4, 5, 6], start_date: mon, exempt_user_ids: [] });
+  await user('carrier', { business: ids.shop });
+  await db.query("UPDATE users SET created_at = NOW() - INTERVAL '10 days'");
+  const make = async (title, due) => {
+    const id = (await one(`INSERT INTO todos (created_by, assignee_id, title, due_date) VALUES ($1, $1, $2, $3) RETURNING id`, [ids.carrier, title, due])).id;
+    await db.query('INSERT INTO todo_members (todo_id, user_id, added_by) VALUES ($1, $2, $2)', [id, ids.carrier]);
+    return id;
+  };
+  const a = await make('Carry A', mon);
+  const b = await make('Carry B', mon);
+  const box = async (day) => (await api('carrier', 'GET', `/timebox/day/${day}`)).body;
+  const texts = (d) => [...d.box.priorities, ...d.box.brain_dump].map((x) => x.text).sort().join();
+
+  clock.now = () => at(mon, '18:00');
+  await api('carrier', 'PUT', `/timebox/day/${mon}`, { priorities: [{ text: 'Typed thing' }] });
+  clock.now = () => at(mon, '22:00');
+  await lockDays();
+  clock.now = () => at(tue, '09:00');
+  let d = await box(tue);
+  ok(texts(d) === 'Carry A,Carry B,Typed thing', 'Monday\'s unfinished tasks and the typed line are in Tuesday\'s box');
+  ok(d.carried[`t${a}`] === 1 && d.carried['x:typed thing'] === 1, 'shown as carried 1 day');
+  ok((await box(tue)).box.priorities.length === d.box.priorities.length, 'reading again adds nothing');
+  await api('carrier', 'PUT', `/timebox/day/${tue}`, { priorities: d.box.priorities.filter((p) => p.todo_id !== b), brain_dump: [] });
+  ok(!texts(await box(tue)).includes('Carry B'), 'something removed from the box is not put back');
+  ok((await one('SELECT due_date::text AS d FROM todos WHERE id = $1', [a])).d === mon, 'due dates are unchanged');
+
+  clock.now = () => at(tue, '22:00');
+  await lockDays();
+  await db.query("UPDATE todos SET is_done = TRUE, status = 'done', done_at = $2 WHERE id = $1", [b, at(tue, '23:00')]);
+  clock.now = () => at(wed, '09:00');
+  await api('carrier', 'PUT', `/timebox/day/${wed}`, { priorities: [{ text: 'My own plan' }] });
+  d = await box(wed);
+  ok(d.box.priorities[0].text === 'My own plan', 'an existing plan is left as it was');
+  ok(d.carried[`t${a}`] === 2, 'still unfinished on Wednesday: carried 2 days');
+  ok(!texts(d).includes('Carry B'), 'a finished task disappears');
+
+  for (const day of [wed, '2027-02-04', '2027-02-05', sat]) { clock.now = () => at(day, '22:00'); await lockDays(); }
+  clock.now = () => at(nextMon, '09:00');
+  ok(texts(await box(nextMon)).includes('Carry A'), 'Saturday carries to Monday');
+
+  // The carry job: one morning message per person, run twice.
+  await db.query('DELETE FROM notifications');
+  await db.query('DELETE FROM work_carry');
+  const today = require('../utils/recurrence').todayInAppZone();
+  clock.now = () => new Date();
+  await api('boss', 'PUT', '/report-settings', { working_days: [1, 2, 3, 4, 5, 6, 7], start_date: today });
+  await db.query('UPDATE todos SET due_date = $2 WHERE id = $1', [a, today]);
+  await make('Carry C', today);
+  const settings = await carry.loadSettings();
+  await carry.closeDay(today, settings);
+  await carry.closeDay(today, settings);
+  ok((await one('SELECT COUNT(*)::int AS n FROM work_carry WHERE person_id = $1', [ids.carrier])).n === 2, 'the job carries personal tasks too, without duplicates');
+  const tomorrow = new Date(Date.parse(`${today}T00:00:00Z`) + 86400000).toISOString().slice(0, 10);
+  await carry.remind(tomorrow, settings);
+  await carry.remind(tomorrow, settings);
+  const msgs = (await db.query(`SELECT data FROM notifications WHERE user_id = $1 AND type = 'work_carried'`, [ids.carrier])).rows;
+  ok(msgs.length === 1 && msgs[0].data.screen === 'Timebox', 'one morning message, opening the Timebox');
+  await api('boss', 'PUT', '/report-settings', { enabled: false });
+}
+
+const PHASES = [phase1, phase2, phase3, phase4];
 
 (async () => {
   const server = app.listen(0);

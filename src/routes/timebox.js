@@ -2,12 +2,11 @@ const express = require('express');
 const db = require('../db');
 const { authenticate } = require('../middleware/auth');
 const { monitorablePeople } = require('../services/monitor');
-const { todayInAppZone } = require('../utils/recurrence');
 const { emitToUsers } = require('../utils/notify');
 const { cleanBox, statusOf, summarize, editable, sendProblem } = require('../utils/timebox');
 const { applyReasons } = require('../utils/unfinished');
 const { countsOn, isLocked, nowIn, minutesOf } = require('../utils/report');
-const { loadReportSettings, itemsFor, storedItems, saveItems } = require('../services/report');
+const { loadReportSettings, itemsFor, storedItems, saveItems, carryIntoBox, carriedOn } = require('../services/report');
 const { logEvent } = require('../services/todoTimeline');
 const { cleanReport, SYSTEM_PROMPT } = require('../utils/dayReport');
 const { chatJSON } = require('../utils/openai');
@@ -29,7 +28,7 @@ const int = (v) => (Number.isInteger(v) ? v : parseInt(v, 10) || null);
 
 function dateParam(req, res) {
   const d = String(req.params.date || req.query.date || '');
-  if (d === 'today' || !d) return todayInAppZone();
+  if (d === 'today' || !d) return nowIn().date;
   if (!DATE.test(d) || Number.isNaN(Date.parse(`${d}T00:00:00Z`))) { res.status(400).json({ error: 'Use a date like 2026-10-31' }); return null; }
   return d;
 }
@@ -92,6 +91,7 @@ async function accountability(userId, date, today, row) {
   const out = {
     lock_time: settings.lock_time,
     locked,
+    carried: await carriedOn(userId, date),
     can_edit: editable(date, today, row, { locked }),
     can_send: !sendProblem(date, today, row, { locked }),
   };
@@ -111,10 +111,11 @@ router.get('/day/:date', authenticate, async (req, res, next) => {
   try {
     const date = dateParam(req, res);
     if (!date) return;
-    const today = todayInAppZone();
+    const today = nowIn().date;
     const targetId = int(req.query.user_id) || req.user.id;
     if (targetId === req.user.id) {
-      const row = await loadBox(req.user.id, date);
+      // The first read of a working day's box brings the last day's unfinished items into it.
+      const row = await carryIntoBox(req.user.id, date, await loadBox(req.user.id, date), await loadReportSettings());
       const out = { ...shape(row, date, today, { mine: true }), mine: true, seen_by: row?.submitted_at ? await seenBy(row.id) : [] };
       return res.json({ ...out, ...(await accountability(req.user.id, date, today, row)) });
     }
@@ -134,7 +135,7 @@ router.put('/day/:date', authenticate, async (req, res, next) => {
   try {
     const date = dateParam(req, res);
     if (!date) return;
-    const today = todayInAppZone();
+    const today = nowIn().date;
     const existing = await loadBox(req.user.id, date);
     if (existing?.submitted_at) return res.status(409).json({ error: 'This timebox was sent, so it cannot be changed' });
     if (await lockedNow(date)) return res.status(409).json({ error: LOCKED });
@@ -162,7 +163,7 @@ router.post('/day/:date/send', authenticate, async (req, res, next) => {
   try {
     const date = dateParam(req, res);
     if (!date) return;
-    const today = todayInAppZone();
+    const today = nowIn().date;
     const existing = await loadBox(req.user.id, date);
     const settings = await loadReportSettings();
     if (isLocked(date, nowIn(), settings)) return res.status(409).json({ error: LOCKED });
@@ -206,7 +207,7 @@ router.post('/day/:date/move', authenticate, async (req, res, next) => {
     if (!from) return;
     const to = String(req.body?.to || '');
     if (!DATE.test(to) || Number.isNaN(Date.parse(`${to}T00:00:00Z`))) return res.status(400).json({ error: 'Pick the day it belongs to' });
-    const today = todayInAppZone();
+    const today = nowIn().date;
     const diff = Math.round((Date.parse(`${today}T00:00:00Z`) - Date.parse(`${to}T00:00:00Z`)) / 86400000);
     if (to === from) return res.status(400).json({ error: 'That is the same day' });
     if ((await lockedNow(from)) || (await lockedNow(to))) return res.status(409).json({ error: LOCKED });
@@ -247,7 +248,7 @@ async function ensureBox(userId, date) {
 
 /** What the screen needs after a report is saved: it may be what makes the box sendable. */
 const reportReply = async (row, date) => {
-  const { report, status, can_send } = shape(row, date, todayInAppZone(), { mine: true, locked: await lockedNow(date) });
+  const { report, status, can_send } = shape(row, date, nowIn().date, { mine: true, locked: await lockedNow(date) });
   return { report, status, can_send };
 };
 
@@ -317,7 +318,7 @@ router.put('/day/:date/report', authenticate, async (req, res, next) => {
 
 router.get('/days', authenticate, async (req, res, next) => {
   try {
-    const today = todayInAppZone();
+    const today = nowIn().date;
     const shift = (d, n) => new Date(Date.parse(`${d}T00:00:00Z`) + n * 86400000).toISOString().slice(0, 10);
     const from = DATE.test(req.query.from || '') ? req.query.from : shift(today, -13);
     const to = DATE.test(req.query.to || '') ? req.query.to : shift(today, 1);

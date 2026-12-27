@@ -1,4 +1,6 @@
 const db = require('../db');
+const { isWorkingDay, nextWorkingDay } = require('../utils/report');
+const { loadReportSettings } = require('../services/report');
 const { NOT_DEPT_TASK } = require('../services/todoQueries');
 const { notify } = require('../utils/notify');
 const { APP_TIMEZONE, todayInAppZone } = require('../utils/recurrence');
@@ -20,6 +22,12 @@ const {
  */
 const INTERVAL_MS = 15 * 60 * 1000;
 
+/**
+ * With daily accountability on, every open task with a responsible person carries (business, personal, and department
+ * tasks with a lead), working days are the report's, and each person gets one morning message.
+ */
+const reportOn = async () => { const s = await loadReportSettings(); return s.enabled ? s : null; };
+
 async function loadSettings() {
   const row = (await db.query('SELECT settings FROM carry_settings WHERE id = 1').catch(() => ({ rows: [] }))).rows[0];
   return cleanCarrySettings(row?.settings);
@@ -34,7 +42,19 @@ const STATE_COLS = `t.id, t.title, t.status, t.is_done, t.business_id, t.created
 
 /** Close the day: carry what should go on tomorrow. Returns how many rows were written. */
 async function closeDay(today, settings) {
-  const rows = (await db.query(
+  const report = await reportOn();
+  const rows = report ? (await db.query(
+    `SELECT ${STATE_COLS}, hierarchy_task_department(t.id) AS department_id
+       FROM todos t
+      WHERE NOT t.is_done AND (t.business_id IS NULL OR t.review_state = 'accepted') AND ${NOT_DEPT_TASK('t')}
+        -- A responsible person: the assignee; a personal to-do's writer. A department task needs its lead.
+        AND (t.assignee_id IS NOT NULL OR t.business_id IS NULL)
+        AND NOT EXISTS (SELECT 1 FROM todo_members m WHERE m.todo_id = t.id AND m.user_id = COALESCE(t.assignee_id, t.created_by) AND m.dumped_at IS NOT NULL)
+        AND (t.status = 'in_progress' OR LEAST(t.due_date, t.deadline_date) <= $1::date)
+        AND NOT EXISTS (SELECT 1 FROM work_carry w WHERE w.todo_id = t.id AND w.day = $1::date)
+      LIMIT 5000`,
+    [today]
+  )).rows : (await db.query(
     `SELECT * FROM (
        SELECT ${STATE_COLS}, hierarchy_task_department(t.id) AS department_id
          FROM todos t
@@ -51,7 +71,7 @@ async function closeDay(today, settings) {
       WHERE todo_id = ANY($1::int[]) ORDER BY todo_id, day DESC`,
     [rows.map((r) => r.id)]
   )).rows.map((r) => [r.todo_id, r]));
-  const toDay = nextWorkday(today, settings);
+  const toDay = report ? nextWorkingDay(today, report) : nextWorkday(today, settings);
   const out = [];
   for (const t of rows) {
     const before = prev.get(t.id);
@@ -74,10 +94,10 @@ async function closeDay(today, settings) {
 const CARRY_COLS = `w.id AS carry_id, w.day::text AS day, w.to_day::text AS to_day, w.reason, w.note, w.next_step, w.streak, w.reminded_at`;
 
 /** Group rows per person and place (department, else business, else the task alone). */
-function groupOf(rows) {
+function groupOf(rows, { onePerPerson = false } = {}) {
   const groups = new Map();
   for (const r of rows) {
-    const key = `${r.responsible_id}|${r.department_id || `b${r.business_id || 0}`}`;
+    const key = onePerPerson ? String(r.responsible_id) : `${r.responsible_id}|${r.department_id || `b${r.business_id || 0}`}`;
     if (!groups.has(key)) groups.set(key, []);
     groups.get(key).push(r);
   }
@@ -115,10 +135,12 @@ async function remind(today, settings) {
     [live.map((r) => r.carry_id), live.map((r) => r.responsible_id)]);
 
   const names = await placeNames(live);
+  const report = await reportOn();
   let reminded = 0;
-  for (const items of groupOf(live)) {
-    const msg = reminderOf(items, names.dept.get(items[0].department_id) || null);
-    await notify([items[0].responsible_id], { type: 'work_carried', title: msg.title, body: msg.body, data: dataOf(items) });
+  for (const items of groupOf(live, { onePerPerson: !!report })) {
+    const msg = reminderOf(items, report ? null : names.dept.get(items[0].department_id) || null);
+    const data = report ? { type: 'timebox', screen: 'Timebox', date: today } : dataOf(items);
+    await notify([items[0].responsible_id], { type: 'work_carried', title: msg.title, body: msg.body, data });
     reminded += 1;
   }
 
@@ -189,6 +211,8 @@ async function run({ force = false } = {}) {
     const hour = (await db.query('SELECT EXTRACT(HOUR FROM NOW() AT TIME ZONE $1)::int AS h', [APP_TIMEZONE])).rows[0].h;
     const today = todayInAppZone();
     const out = { carried: 0, reminded: 0, escalated: 0, followed: 0 };
+    const report = await reportOn();
+    if (report && !isWorkingDay(today, report) && !force) return out; // nothing goes out on a day off
     if (force || hour >= settings.remind_hour) Object.assign(out, await remind(today, settings));
     if (force || hour >= settings.followup_hour) out.followed = await followUp(today, force ? 0 : 3);
     if (force || hour >= settings.carry_hour) out.carried = await closeDay(today, settings);

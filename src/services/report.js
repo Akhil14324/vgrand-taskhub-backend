@@ -1,6 +1,7 @@
 const db = require('../db');
-const { cleanReportSettings, clock, nowIn, lockedDays, minutesOf } = require('../utils/report');
-const { reportItems, applyReasons } = require('../utils/unfinished');
+const { cleanReportSettings, clock, nowIn, lockedDays, minutesOf, countsOn, isLocked, nextWorkingDay } = require('../utils/report');
+const { reportItems, applyReasons, keyOf } = require('../utils/unfinished');
+const { carryInto } = require('../utils/carryBox');
 const { NOT_DEPT_TASK } = require('./todoQueries');
 const { APP_TIMEZONE } = require('../utils/recurrence');
 
@@ -68,7 +69,64 @@ async function itemsFor(userId, day, box, q = db) {
     )).rows;
     for (const r of rows) last.set(r.todo_id, r);
   }
-  return reportItems({ day, box: box || {}, tasks, last });
+  const items = reportItems({ day, box: box || {}, tasks, last });
+  // Days in a row: one more than on the last reported day, when it was unfinished then too.
+  const before = await unfinishedBefore(userId, day, q);
+  return items.map((i) => ({ ...i, carried_days: before.has(i.key) ? before.get(i.key).carried_days + 1 : 0 }));
+}
+
+/** The unfinished items of the last day with a report before `day` (two weeks back at most), by item key. */
+async function unfinishedBefore(userId, day, q = db) {
+  const rows = (await q.query(
+    `SELECT todo_id, text, carried_days, day::text AS day FROM daily_report_items
+      WHERE user_id = $1 AND NOT done AND day = (SELECT MAX(day) FROM daily_report_days WHERE user_id = $1 AND day < $2::date AND day >= $2::date - 14)`,
+    [userId, day]
+  )).rows;
+  return new Map(rows.map((r) => [keyOf(r.todo_id, r.text), { ...r, key: keyOf(r.todo_id, r.text) }]));
+}
+
+/**
+ * Add the last day's unfinished items to the box of `day`, once (report_carry remembers), when that last day is closed
+ * (sent or locked) and no working day still open lies between. Finished, stuck, waiting and blocked tasks are left out.
+ * Due dates are never touched. Returns the box row as it now is.
+ */
+async function carryIntoBox(userId, day, row, settings, q = db) {
+  const now = nowIn();
+  if (day < now.date || !countsOn(day, settings) || row?.submitted_at || isLocked(day, now, settings)) return row;
+  const before = await unfinishedBefore(userId, day, q);
+  if (!before.size) return row;
+  const source = [...before.values()][0].day;
+  for (let d = nextWorkingDay(source, settings); d < day; d = nextWorkingDay(d, settings)) {
+    if (d >= now.date && !isLocked(d, now, settings)) return row; // that day can still change what carries
+  }
+  const ids = [...before.values()].map((i) => i.todo_id).filter(Boolean);
+  const gone = new Set(ids.length ? (await q.query(
+    `SELECT t.id FROM todos t WHERE t.id = ANY($1::int[]) AND (t.is_done OR t.status IN ('in_review', 'blocked', 'on_hold')
+        OR EXISTS (SELECT 1 FROM todo_blockers bl WHERE bl.todo_id = t.id AND bl.resolved_at IS NULL)
+        OR EXISTS (SELECT 1 FROM todo_dependencies d JOIN todos p ON p.id = d.depends_on_id WHERE d.todo_id = t.id AND NOT p.is_done))`,
+    [ids])).rows.map((r) => r.id) : []);
+  const live = [...before.values()].filter((i) => !i.todo_id || !gone.has(i.todo_id));
+  if (!live.length) return row;
+  return db.withTransaction(async () => {
+    await db.query('INSERT INTO timeboxes (user_id, box_date) VALUES ($1, $2::date) ON CONFLICT (user_id, box_date) DO NOTHING', [userId, day]);
+    const box = (await db.query('SELECT * FROM timeboxes WHERE user_id = $1 AND box_date = $2::date FOR UPDATE', [userId, day])).rows[0];
+    const done = new Set((await db.query('SELECT item_key FROM report_carry WHERE user_id = $1 AND day = $2::date', [userId, day])).rows.map((r) => r.item_key));
+    const out = carryInto(box, live.filter((i) => !done.has(i.key)));
+    if (!out.placed.length) return box;
+    await db.query(
+      `INSERT INTO report_carry (user_id, day, item_key, carried_days)
+       SELECT $1, $2::date, x.k, x.n FROM UNNEST($3::text[], $4::int[]) AS x(k, n) ON CONFLICT DO NOTHING`,
+      [userId, day, out.placed.map((i) => i.key), out.placed.map((i) => i.carried_days + 1)]
+    );
+    return (await db.query('UPDATE timeboxes SET priorities = $2, brain_dump = $3, updated_at = NOW() WHERE id = $1 RETURNING *',
+      [box.id, JSON.stringify(out.priorities), JSON.stringify(out.brain_dump)])).rows[0];
+  });
+}
+
+/** { itemKey: days } for the items of a day's box that were carried into it. */
+async function carriedOn(userId, day, q = db) {
+  return Object.fromEntries((await q.query('SELECT item_key, carried_days FROM report_carry WHERE user_id = $1 AND day = $2::date', [userId, day]))
+    .rows.map((r) => [r.item_key, r.carried_days]));
 }
 
 /** The stored report of a day: its items as they were when it was sent (or locked). */
@@ -129,4 +187,4 @@ async function lockDays(instant = clock.now()) {
   return written;
 }
 
-module.exports = { loadReportSettings, requiredPeople, sentOn, itemsFor, storedItems, saveItems, lockDays };
+module.exports = { loadReportSettings, requiredPeople, sentOn, itemsFor, storedItems, saveItems, lockDays, carryIntoBox, carriedOn };
