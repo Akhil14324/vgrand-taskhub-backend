@@ -7,7 +7,13 @@ dotenv.config();
 async function resetSuperadmin() {
   const adminEmail = 'admin@taskhub.com';
   const adminUsername = 'Superadmin';
-  const newPassword = 'Admin123';
+  const newPassword = process.env.SUPERADMIN_PASSWORD;
+  if (!newPassword) {
+    console.error('Set SUPERADMIN_PASSWORD to the new password first. Nothing was changed.');
+    process.exitCode = 1;
+    await directPool.end();
+    return;
+  }
 
   console.log('=== Superadmin Diagnostic & Reset ===\n');
 
@@ -29,7 +35,6 @@ async function resetSuperadmin() {
       console.log(`  ✓ Superadmin created successfully.`);
       console.log(`    Username: ${adminUsername}`);
       console.log(`    Email: ${adminEmail}`);
-      console.log(`    Password: ${newPassword}`);
     } else {
       const user = check.rows[0];
       console.log('✓ Superadmin user found:');
@@ -54,13 +59,12 @@ async function resetSuperadmin() {
       console.log('  ✓ Password reset successfully.');
       console.log(`    Username: ${adminUsername}`);
       console.log(`    Email: ${adminEmail}`);
-      console.log(`    Password: ${newPassword}`);
     }
 
     console.log('\n=== Done ===');
     console.log('You can now login with:');
     console.log(`  Username: ${adminUsername} (or email: ${adminEmail})`);
-    console.log(`  Password: ${newPassword}`);
+    console.log('  Password: the value of SUPERADMIN_PASSWORD');
   } catch (err) {
     console.error('Error:', err.message);
     process.exit(1);

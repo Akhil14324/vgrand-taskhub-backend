@@ -15,6 +15,32 @@ async function ensureMigrationsTable(directQuery) {
   `);
 }
 
+// The Superadmin login. Its first password comes from SUPERADMIN_PASSWORD; an existing account's password is never touched.
+async function seedSuperadmin(q) {
+  // Seed admin user with properly hashed password
+  console.log('Seeding admin user...');
+  const adminEmail = 'admin@taskhub.com';
+  const adminUsername = 'Superadmin';
+  const existing = await q.query('SELECT id FROM users WHERE email = $1', [adminEmail]);
+  if (existing.rows.length === 0 && !process.env.SUPERADMIN_PASSWORD) {
+    console.warn('  ! Superadmin not created: set SUPERADMIN_PASSWORD and restart.');
+  } else if (existing.rows.length === 0) {
+    const hash = await bcrypt.hash(process.env.SUPERADMIN_PASSWORD, 10);
+    await q.query(
+      `INSERT INTO users (name, email, username, password_hash, role, status)
+       VALUES ($1, $2, $3, $4, 'super_admin', 'active')`,
+      ['Super Admin', adminEmail, adminUsername, hash]
+    );
+    console.log('  ✓ Admin user created (Superadmin)');
+  } else {
+    await q.query(
+      `UPDATE users SET role = 'super_admin', username = $2 WHERE email = $1 AND (role != 'super_admin' OR username != $2)`,
+      [adminEmail, adminUsername]
+    );
+    console.log('  ✓ Admin user already exists (upgraded to super_admin and username set to Superadmin if needed)');
+  }
+}
+
 async function runMigrations({ autoClose = true } = {}) {
   const migrationsDir = __dirname;
   const files = fs
@@ -49,26 +75,7 @@ async function runMigrations({ autoClose = true } = {}) {
     }
   }
 
-  // Seed admin user with properly hashed password
-  console.log('Seeding admin user...');
-  const adminEmail = 'admin@taskhub.com';
-  const adminUsername = 'Superadmin';
-  const existing = await directQuery('SELECT id FROM users WHERE email = $1', [adminEmail]);
-  if (existing.rows.length === 0) {
-    const hash = await bcrypt.hash('admin123', 10);
-    await directQuery(
-      `INSERT INTO users (name, email, username, password_hash, role, status)
-       VALUES ($1, $2, $3, $4, 'super_admin', 'active')`,
-      ['Super Admin', adminEmail, adminUsername, hash]
-    );
-    console.log('  ✓ Admin user created (Superadmin / admin123)');
-  } else {
-    await directQuery(
-      `UPDATE users SET role = 'super_admin', username = $2 WHERE email = $1 AND (role != 'super_admin' OR username != $2)`,
-      [adminEmail, adminUsername]
-    );
-    console.log('  ✓ Admin user already exists (upgraded to super_admin and username set to Superadmin if needed)');
-  }
+  await seedSuperadmin({ query: directQuery });
 
   await seedOrganization({ query: directQuery });
   await seedOwner({ query: directQuery });
@@ -129,7 +136,7 @@ async function applyPendingMigrations({ dir = __dirname, log = console.log } = {
   }
 }
 
-module.exports = { runMigrations, pendingMigrations, applyPendingMigrations };
+module.exports = { runMigrations, seedSuperadmin, pendingMigrations, applyPendingMigrations };
 
 if (require.main === module) {
   runMigrations()

@@ -104,23 +104,28 @@ async function placePeople(q, people, businessIds, hash, log) {
 
 async function seedOrganization(q, { log = console.log } = {}) {
   if (process.env.SEED_ORGANIZATION === 'false') return;
-  const defaultPassword = process.env.SEED_DEFAULT_PASSWORD || 'Vgrand@2026';
+  const defaultPassword = process.env.SEED_DEFAULT_PASSWORD;
 
   const done = await q.query('SELECT filename FROM migrations WHERE filename = ANY($1)', [[SEED_MARKER, ACCOUNTANTS_MARKER]]);
   const ran = new Set(done.rows.map((r) => r.filename));
   if (ran.has(SEED_MARKER) && ran.has(ACCOUNTANTS_MARKER)) return;
 
-  const hash = await bcrypt.hash(defaultPassword, 10);
+  const hash = defaultPassword ? await bcrypt.hash(defaultPassword, 10) : null;
   const businessIds = await ensureBusinesses(q, log);
 
-  if (!ran.has(SEED_MARKER)) {
+  if (!hash) {
+    // No markers written, so the people are seeded on a later start once the password is set.
+    log('  ! Organisation accounts not created: set SEED_DEFAULT_PASSWORD and restart.');
+  }
+
+  if (hash && !ran.has(SEED_MARKER)) {
     log('Seeding VGrand organisation...');
     await placePeople(q, PEOPLE, businessIds, hash, log);
     await q.query('INSERT INTO migrations (filename) VALUES ($1) ON CONFLICT DO NOTHING', [SEED_MARKER]);
-    log(`  ✓ Organisation seeded. New accounts use the password "${defaultPassword}" and must change it on first login.`);
+    log(`  ✓ Organisation seeded. New accounts use SEED_DEFAULT_PASSWORD and must change it on first login.`);
   }
 
-  if (!ran.has(ACCOUNTANTS_MARKER)) {
+  if (hash && !ran.has(ACCOUNTANTS_MARKER)) {
     log('Seeding business accountants...');
     await placePeople(q, ACCOUNTANTS, businessIds, hash, log);
     await q.query('INSERT INTO migrations (filename) VALUES ($1) ON CONFLICT DO NOTHING', [ACCOUNTANTS_MARKER]);
@@ -141,7 +146,11 @@ const OWNER_USERNAME = 'owner';
 async function seedOwner(q, { log = console.log } = {}) {
   const done = await q.query('SELECT 1 FROM migrations WHERE filename = $1', [OWNER_MARKER]);
   if (done.rows.length) return;
-  const password = process.env.OWNER_PASSWORD || 'Vgrand@2026';
+  const password = process.env.OWNER_PASSWORD;
+  if (!password) {
+    log('  ! Owner login not set up: set OWNER_PASSWORD and restart.');
+    return;
+  }
   const hash = await bcrypt.hash(password, 10);
   const existing = await q.query('SELECT id FROM users WHERE LOWER(username) = $1', [OWNER_USERNAME]);
   let userId;
