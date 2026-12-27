@@ -15,7 +15,7 @@ const auditInserts = (log) => log.filter((l) => Array.isArray(l) && l[0] === 'sq
 // ---------------------------------------------------------------------------
 test('with the server switch off, no write tool is registered (and neither is the audit-trail reader)', () => {
   const { names } = setup({ tools: ALL_TOOLS, config: { writes: false }, deps: makeDeps().d });
-  assert.strictEqual(names.length, 17);
+  assert.strictEqual(names.length, 20);
   for (const w of writeNames) assert.ok(!names.includes(w), w);
   assert.ok(!names.includes('list_my_mcp_actions'));
   assert.ok(names.includes('get_todo') && names.includes('list_todos'));
@@ -43,6 +43,7 @@ test('the tool list (for the record)', () => {
     'create_todo', 'create_subtask', 'add_comment', 'add_attachment_by_url', 'add_blocker', 'create_list', 'create_section',
     'update_todo', 'set_todo_status', 'set_todo_done', 'assign_todo', 'reorder_todos', 'resolve_blocker', 'move_todo_to_list', 'move_todos_to_list', 'update_list', 'update_section', 'rename_label',
     'delete_todo', 'delete_comment', 'delete_attachment', 'delete_list', 'delete_section', 'delete_label', 'restore_todo',
+    'list_actions', 'describe_action', 'app_read', 'app_change',
   ]);
 });
 

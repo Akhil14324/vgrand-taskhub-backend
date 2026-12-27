@@ -41,6 +41,30 @@ async function callApi(userId, method, path, body) {
   return { status: res.status, data };
 }
 
+/**
+ * Like callApi, for agents (/mcp): may send a multipart form, waits longer, and hands back text or a short note
+ * about a file when the answer is not JSON. `path` starts with /api/.
+ */
+async function requestApi(userId, method, path, { body, form, timeoutMs = 90000 } = {}) {
+  const token = jwt.sign({ id: userId, via: 'automation' }, process.env.JWT_SECRET, { expiresIn: '2m' });
+  const port = process.env.PORT || 5000;
+  const res = await fetch(`http://127.0.0.1:${port}${path}`, {
+    method,
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'x-th-automation': SECRET,
+      ...(form ? {} : { 'Content-Type': 'application/json' }),
+    },
+    body: form || (body === undefined ? undefined : JSON.stringify(body)),
+    redirect: 'manual',
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  const type = String(res.headers.get('content-type') || '');
+  if (type.includes('json')) return { status: res.status, data: await res.json().catch(() => null) };
+  if (/^text\//.test(type)) return { status: res.status, data: await res.text() };
+  return { status: res.status, data: type ? { file: type, bytes: (await res.arrayBuffer()).byteLength } : null };
+}
+
 /** callApi that turns an error status into a thrown, readable Error. */
 async function mustCall(userId, method, path, body) {
   const out = await callApi(userId, method, path, body);
@@ -48,4 +72,4 @@ async function mustCall(userId, method, path, body) {
   return out.data;
 }
 
-module.exports = { isInternal, chainFromRequest, callApi, mustCall };
+module.exports = { isInternal, chainFromRequest, callApi, mustCall, requestApi };

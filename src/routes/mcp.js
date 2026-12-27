@@ -32,7 +32,7 @@ module.exports = function mcpRoute(config) {
   const perAddress = rateLimit({ windowMs: 15 * 60 * 1000, max: 1200, standardHeaders: true, legacyHeaders: false });
   const perPerson = rateLimit({ windowMs: 15 * 60 * 1000, max: 300, standardHeaders: true, legacyHeaders: false, keyGenerator: (req) => `a:${req.agentUser.id}` });
 
-  router.post('/mcp', openCors, perAddress, signedIn, perPerson, express.json({ limit: '100kb' }), async (req, res, next) => {
+  router.post('/mcp', openCors, perAddress, signedIn, perPerson, express.json({ limit: '1mb' }), async (req, res, next) => {
     try {
       const server = serverFor(req.agentUser, base, config);
       const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });

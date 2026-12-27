@@ -9,6 +9,8 @@ const timelineWrites = require('../services/todoTimelineWrites');
 const recycle = require('../services/recycle');
 const monitor = require('../services/monitor');
 const { like } = require('./format');
+const { safeFetch } = require('./safeFetch');
+const { requestApi } = require('../services/automation/internalApi');
 
 async function directory(q) {
   const params = [];
@@ -34,7 +36,7 @@ async function directory(q) {
 function realDeps(base) {
   const { createTodoCore } = require('../routes/todos');
   return {
-    base, db, loadActor, isLeader, getTodoFor, listTodos, directory, monitor,
+    base, db, loadActor, isLeader, getTodoFor, listTodos, directory, monitor, requestApi, safeFetch,
     COMMENT_SELECT: todoWrites.COMMENT_SELECT,
     createTodoCore,
     updateTodo: todoWrites.updateTodo,

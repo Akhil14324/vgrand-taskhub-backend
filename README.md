@@ -384,6 +384,10 @@ person**, through the same service functions and permission checks as the web ap
   offers just those. `list_my_mcp_actions` (the audit reader) is offered whenever writing is.
 - **Deleting:** a deleted to-do sits in the recycle bin for 90 days (`delete_todo` says so and gives the entry id for
   `restore_todo`). Comments, attachments, lists, sections and labels are archived in `deleted_rows` too but have no restore tool.
+- **Everything else:** with `MCP_WRITE_TOOLS=all`, `list_actions`, `describe_action`, `app_read` and `app_change` reach the
+  rest of the web and mobile API as the signed-in person (the first three are read tools and are offered to every
+  connection). Sign-in, passwords, `login-as`, agent connections and server callbacks are never reachable; answers hide
+  password, token and key fields; `app_change` can upload files from https addresses.
 - **Audit:** every create, update, delete and restore writes one row to `mcp_audit_log` (user, connection, tool, entity,
   entity id, before / after JSON, `via = 'mcp'`) in the same transaction as the change. The table is append-only.
 - **Limits:** 60 write calls per person per 15 minutes (in memory, per server process), on top of the 300 requests per
