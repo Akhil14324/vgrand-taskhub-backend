@@ -10,6 +10,7 @@ const { buildTimeline, logEvent } = require('../services/todoTimeline');
 const { followDueChange } = require('../services/dependencies');
 const { SYSTEM_COLUMNS, DEFAULT_STATUS_LABELS } = require('../utils/columns');
 const { openProcesses } = require('../services/processes');
+const { statusesOnDay } = require('../services/statusOnDay');
 const {
   actorCanMonitor,
   monitorablePeople,
@@ -190,6 +191,26 @@ const WATCHER_PERMISSIONS = {
   can_hold: false, can_assign: false, can_approve: false, can_review: false, can_warn: false, can_nudge: false,
   can_comment: true, can_add_subtask: false, can_adjust: true,
 };
+
+// GET /api/monitor/people/:id/status-on?date=YYYY-MM-DD — the status each task on that person's board had at the end of
+// that day (the morning review). null = the task did not exist yet.
+router.get('/people/:id(\\d+)/status-on', authenticate, requireMonitor, async (req, res, next) => {
+  try {
+    const personId = parseInt(req.params.id, 10);
+    if (!req.monitor.people.some((p) => p.id === personId)) return res.status(404).json({ error: 'Person not found' });
+    const date = String(req.query.date || '');
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || Number.isNaN(Date.parse(date))) return res.status(400).json({ error: 'Choose a day' });
+    const rows = await listTodos(personId, {
+      listOnly: true,
+      dumped: 'any',
+      where: `(t.is_done = FALSE OR t.done_at > NOW() - INTERVAL '60 days')`,
+      tail: 'ORDER BY t.id LIMIT 600',
+    });
+    res.json({ date, statuses: await statusesOnDay(rows.map((t) => t.id), date) });
+  } catch (err) {
+    next(err);
+  }
+});
 
 // GET /api/monitor/people/:id/board — everything on one person's list as a read-only board (the table, filters, kanban,
 // calendar and gantt of the app draw it like any other board). Groups are the person's businesses; personal work has none.
