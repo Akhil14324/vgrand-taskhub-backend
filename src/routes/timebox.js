@@ -8,6 +8,7 @@ const { applyReasons } = require('../utils/unfinished');
 const { countsOn, isLocked, nowIn, minutesOf } = require('../utils/report');
 const { loadReportSettings, itemsFor, storedItems, saveItems, carryIntoBox, carriedOn } = require('../services/report');
 const { logEvent } = require('../services/todoTimeline');
+const { plateFor } = require('../services/ownership');
 const { cleanReport, SYSTEM_PROMPT } = require('../utils/dayReport');
 const { chatJSON } = require('../utils/openai');
 
@@ -101,6 +102,8 @@ async function accountability(userId, date, today, row) {
   const items = await itemsFor(userId, date, row);
   return {
     ...out,
+    // Today only: what is on their plate, to be picked up or put off with a reason.
+    ...(date === now.date ? { plate: await plateFor(userId, date, row) } : {}),
     needs_reason: items.filter((i) => !i.done),
     done_count: items.filter((i) => i.done).length,
     can_send: !sendProblem(date, today, row, { items: items.length }),
@@ -154,6 +157,34 @@ router.put('/day/:date', authenticate, async (req, res, next) => {
     if (!row) return res.status(409).json({ error: 'This timebox was sent, so it cannot be changed' });
     emitToUsers([req.user.id], 'timebox:changed', { date });
     res.json({ ...shape(row, date, today, { mine: true }), mine: true, seen_by: [], warnings: errors, ...(await accountability(req.user.id, date, today, row)) });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// POST /api/timebox/day/:date/own { todo_id, stance: 'own' | 'not_today', note }: "on my plate today" or why not.
+router.post('/day/:date/own', authenticate, async (req, res, next) => {
+  try {
+    const date = dateParam(req, res);
+    if (!date) return;
+    const settings = await loadReportSettings();
+    const now = nowIn();
+    if (!countsOn(date, settings) || date !== now.date) return res.status(400).json({ error: 'This is only for today, on a working day' });
+    if (isLocked(date, now, settings)) return res.status(409).json({ error: LOCKED });
+    const stance = req.body?.stance;
+    if (!['own', 'not_today'].includes(stance)) return res.status(400).json({ error: 'Say whether you will do it today' });
+    const note = String(req.body?.note || '').trim().slice(0, 1000);
+    if (stance === 'not_today' && note.length < 3) return res.status(400).json({ error: 'Say why it is not for today' });
+    const box = await loadBox(req.user.id, date);
+    if (box?.submitted_at) return res.status(409).json({ error: 'Today\'s report is already sent' });
+    const item = (await plateFor(req.user.id, date, box)).find((x) => x.todo_id === int(req.body?.todo_id));
+    if (!item) return res.status(404).json({ error: 'That task is not on your plate today' });
+    await db.query(
+      `INSERT INTO daily_ownership (user_id, day, todo_id, stance, note) VALUES ($1, $2::date, $3, $4, $5)
+       ON CONFLICT (user_id, day, todo_id) DO UPDATE SET stance = EXCLUDED.stance, note = EXCLUDED.note, at = NOW()`,
+      [req.user.id, date, item.todo_id, stance, stance === 'own' ? null : note]);
+    await logEvent({ todoId: item.todo_id, userId: req.user.id, subjectId: req.user.id, kind: stance === 'own' ? 'owned_today' : 'not_today', note: note || null });
+    res.json({ plate: await plateFor(req.user.id, date, box) });
   } catch (err) {
     next(err);
   }

@@ -405,7 +405,38 @@ async function phase6() {
   ok((await api('silent', 'POST', `/todos/${personal}/assign`, { user_id: ids.silent, takeover: true, note: 'give it' })).status === 404, 'without permission the server refuses');
 }
 
-const PHASES = [phase1, phase2, phase3, phase4, phase5, phase6];
+async function phase7() {
+  const { clock, nowIn } = require('../utils/report');
+  const { sendPlateNotices } = require('../jobs/dailyReport');
+  console.log('== Phase 7: on your plate today, and team insights');
+  clock.now = () => new Date();
+  const today = nowIn().date;
+  await db.query('DELETE FROM report_locks');
+  await db.query('DELETE FROM notifications');
+  await api('boss', 'PUT', '/report-settings', { enabled: true, lock_time: '23:59', own_time: '11:00', working_days: [1, 2, 3, 4, 5, 6, 7], start_date: today });
+  await user('plater', { business: ids.shop });
+  const make = async (title) => (await one(`INSERT INTO todos (business_id, created_by, assignee_id, title, due_date, review_state) VALUES ($1, $2, $3, $4, $5, 'accepted') RETURNING id`,
+    [ids.shop, ids.head, ids.plater, title, today])).id;
+  const x = await make('Order the valves');
+  const y = await make('Call the supplier');
+  let d = (await api('plater', 'GET', `/timebox/day/${today}`)).body;
+  ok(d.plate?.length === 2 && d.plate.every((p) => !p.stance), 'the two tasks are on the plate, not picked up');
+  await sendPlateNotices(at(today, '12:00'));
+  await sendPlateNotices(at(today, '12:05'));
+  ok((await one(`SELECT COUNT(*)::int AS n FROM notifications WHERE user_id = $1 AND type = 'timebox'`, [ids.plater])).n === 1, 'one reminder to pick them up');
+  const own = (body) => api('plater', 'POST', `/timebox/day/${today}/own`, body);
+  ok((await own({ todo_id: y, stance: 'not_today' })).status === 400, '"Not today" without a reason is refused');
+  ok((await own({ todo_id: x, stance: 'own' })).status === 200 && (await own({ todo_id: y, stance: 'not_today', note: 'Supplier is closed' })).status === 200, 'own one, put one off');
+  d = (await api('plater', 'GET', `/timebox/day/${today}`)).body;
+  ok(d.needs_reason.find((i) => i.todo_id === y)?.reason === 'Supplier is closed', 'the morning reason is filled in at the end of the day');
+  const over = (await api('head', 'GET', '/monitor/overview')).body.insights;
+  ok(over.per_person[ids.plater].plate === 2 && over.per_person[ids.plater].picked === 2, 'the manager sees what was picked up');
+  ok(Array.isArray(over.needs_you) && over.flow.length === 6, 'insights carry what needs the manager and six weeks of flow');
+  await api('boss', 'PUT', '/report-settings', { enabled: false, lock_time: '22:00', own_time: '11:00' });
+  ok((await api('head', 'GET', '/monitor/overview')).body.insights.accountability === false, 'off: insights still load, without report data');
+}
+
+const PHASES = [phase1, phase2, phase3, phase4, phase5, phase6, phase7];
 
 (async () => {
   const server = app.listen(0);

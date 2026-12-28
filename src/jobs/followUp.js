@@ -24,7 +24,7 @@ const carriedQuiet = async (today) => (await db.query(
     WHERE w.to_day = $1::date AND w.reminded_at IS NOT NULL AND w.followed_at IS NULL AND NOT t.is_done
       AND t.status NOT IN ('blocked', 'on_hold', 'in_review')
       AND COALESCE(t.acted_at, t.created_at) < w.reminded_at
-      AND NOT EXISTS (SELECT 1 FROM todo_events e WHERE e.todo_id = t.id AND e.created_at >= w.reminded_at AND e.kind <> 'not_done')
+      AND NOT EXISTS (SELECT 1 FROM todo_events e WHERE e.todo_id = t.id AND e.created_at >= w.reminded_at AND e.kind NOT IN ('not_done', 'owned_today', 'not_today'))
       AND NOT EXISTS (SELECT 1 FROM todo_comments c WHERE c.todo_id = t.id AND c.created_at >= w.reminded_at)
       AND NOT EXISTS (SELECT 1 FROM vendor_communications v WHERE v.todo_id = t.id AND v.created_at >= w.reminded_at)`,
   [today])).rows;
