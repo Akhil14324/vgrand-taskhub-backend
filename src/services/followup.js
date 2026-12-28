@@ -21,7 +21,7 @@ async function quietTasks(today, settings, { personIds = null } = {}) {
            UNION SELECT g.id FROM todos c JOIN todos g ON g.parent_id = c.id WHERE c.parent_id = t.id)
          SELECT (GREATEST(
            (SELECT MAX(COALESCE(y.acted_at, y.created_at)) FROM todos y WHERE y.id IN (SELECT id FROM tree)),
-           (SELECT MAX(e.created_at) FROM todo_events e WHERE e.todo_id IN (SELECT id FROM tree) AND e.kind <> 'not_done'),
+           (SELECT MAX(e.created_at) FROM todo_events e WHERE e.todo_id IN (SELECT id FROM tree) AND e.kind NOT IN ('not_done', 'owned_today', 'not_today')),
            (SELECT MAX(m.created_at) FROM todo_comments m WHERE m.todo_id IN (SELECT id FROM tree)),
            (SELECT MAX(v.created_at) FROM vendor_communications v WHERE v.todo_id IN (SELECT id FROM tree))
          ) AT TIME ZONE $2)::date AS last) x

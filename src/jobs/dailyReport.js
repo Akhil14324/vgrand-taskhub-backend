@@ -1,7 +1,8 @@
 const db = require('../db');
 const { notify } = require('../utils/notify');
 const { monitorablePeople } = require('../services/monitor');
-const { clock, nowIn, dueNotices } = require('../utils/report');
+const { clock, nowIn, dueNotices, countsOn, minutesOf } = require('../utils/report');
+const { plateCounts } = require('../services/ownership');
 const { loadReportSettings, requiredPeople, sentOn, lockDays } = require('../services/report');
 
 /**
@@ -55,6 +56,30 @@ async function alertManagers(date, waiting) {
   return sent;
 }
 
+/** For two hours from `own_time`: one message to each person with tasks for today they have not picked up or put off. */
+async function sendPlateNotices(instant = clock.now()) {
+  const settings = await loadReportSettings();
+  const now = nowIn(instant);
+  if (!countsOn(now.date, settings) || now.minutes < minutesOf(settings.own_time) || now.minutes >= Math.min(minutesOf(settings.own_time) + 120, minutesOf(settings.lock_time))) return 0;
+  const sent = await sentOn(now.date);
+  const told = new Set((await db.query(`SELECT user_id FROM brief_log WHERE day = $1::date AND kind = 'plate'`, [now.date])).rows.map((r) => r.user_id));
+  let n = 0;
+  const due = (await requiredPeople(now.date, settings)).filter((p) => !sent.has(p.id) && !told.has(p.id));
+  const plates = await plateCounts(due.map((p) => p.id), now.date);
+  for (const p of due) {
+    const waiting = plates.get(p.id)?.titles || [];
+    if (!waiting.length || !(await claim(p.id, now.date, 'plate'))) continue;
+    await notify([p.id], {
+      type: 'timebox',
+      title: `${waiting.length} task${waiting.length === 1 ? '' : 's'} on your plate today`,
+      body: `${waiting.slice(0, 3).join(', ')}${waiting.length > 3 ? '…' : ''}. Say which you will do today.`,
+      data: dataOf(now.date),
+    }, { push: 'always' });
+    n += 1;
+  }
+  return n;
+}
+
 async function sendReportNotices(instant = clock.now()) {
   const settings = await loadReportSettings();
   const now = nowIn(instant);
@@ -71,6 +96,7 @@ async function sendReportNotices(instant = clock.now()) {
 async function run() {
   try {
     await lockDays();
+    await sendPlateNotices();
     await sendReportNotices();
   } catch (err) {
     console.error('[dailyReport] failed:', err.message);
@@ -82,4 +108,4 @@ function scheduleDailyReport() {
   setInterval(run, INTERVAL_MS);
 }
 
-module.exports = { scheduleDailyReport, sendReportNotices };
+module.exports = { scheduleDailyReport, sendReportNotices, sendPlateNotices };

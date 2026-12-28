@@ -69,6 +69,11 @@ async function itemsFor(userId, day, box, q = db) {
     )).rows;
     for (const r of rows) last.set(r.todo_id, r);
   }
+  if (tasks.length) {
+    const said = (await q.query(`SELECT todo_id, note FROM daily_ownership WHERE user_id = $1 AND day = $2::date AND stance = 'not_today'`, [userId, day])).rows;
+    const why = new Map(said.map((r) => [r.todo_id, r.note]));
+    for (const t of tasks) if (!t.recorded_reason && why.get(t.id)) t.recorded_reason = why.get(t.id);
+  }
   const items = reportItems({ day, box: box || {}, tasks, last });
   // Days in a row: one more than on the last reported day, when it was unfinished then too.
   const before = await unfinishedBefore(userId, day, q);

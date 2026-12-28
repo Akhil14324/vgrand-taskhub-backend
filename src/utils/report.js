@@ -8,6 +8,7 @@ const DEFAULTS = Object.freeze({
   enabled: false,
   start_date: null,                // set when turned on; nothing before it counts as missed
   lock_time: '22:00',
+  own_time: '11:00',               // one reminder to say what of today's plate is yours
   remind_times: ['20:00', '21:15'],
   manager_alert_time: '22:05',
   working_days: [1, 2, 3, 4, 5, 6], // ISO: 1 = Monday ... 7 = Sunday
@@ -34,6 +35,7 @@ function cleanReportSettings(raw) {
     enabled: s.enabled === true,
     start_date: typeof s.start_date === 'string' && DATE.test(s.start_date) ? s.start_date : null,
     lock_time: time(s.lock_time, DEFAULTS.lock_time),
+    own_time: time(s.own_time, DEFAULTS.own_time),
     remind_times: reminds ? reminds : [...DEFAULTS.remind_times],
     manager_alert_time: time(s.manager_alert_time, DEFAULTS.manager_alert_time),
     working_days: days.length ? days : [...DEFAULTS.working_days],

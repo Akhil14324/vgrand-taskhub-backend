@@ -23,6 +23,7 @@ const {
 const { nowIn } = require('../utils/report');
 const { loadReportSettings } = require('../services/report');
 const { quietTasks } = require('../services/followup');
+const { teamInsights } = require('../services/teamInsights');
 
 const router = express.Router();
 
@@ -65,6 +66,7 @@ router.get('/overview', authenticate, requireMonitor, async (req, res, next) => 
       ...period,
       today: todayInAppZone(),
       team: teamTotals(stats),
+      insights: await teamInsights(people, { days: req.query.days }),
       people: people.map((p) => ({ ...p, stats: stats.get(p.id), ...(quiet ? { no_action: quiet.filter((q) => q.person_id === p.id).map((q) => ({ id: q.id, title: q.title, days: q.days })) } : {}) })),
       // Tasks made of steps where nothing has been finished for a while and the date is close, worst first.
       stalled: processes
