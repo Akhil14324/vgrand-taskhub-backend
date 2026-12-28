@@ -2,9 +2,12 @@ const express = require('express');
 const db = require('../db');
 const { authenticate } = require('../middleware/auth');
 const { monitorablePeople } = require('../services/monitor');
-const { todayInAppZone } = require('../utils/recurrence');
 const { emitToUsers } = require('../utils/notify');
 const { cleanBox, statusOf, summarize, editable, sendProblem } = require('../utils/timebox');
+const { applyReasons } = require('../utils/unfinished');
+const { countsOn, isLocked, nowIn, minutesOf } = require('../utils/report');
+const { loadReportSettings, itemsFor, storedItems, saveItems, carryIntoBox, carriedOn } = require('../services/report');
+const { logEvent } = require('../services/todoTimeline');
 const { cleanReport, SYSTEM_PROMPT } = require('../utils/dayReport');
 const { chatJSON } = require('../utils/openai');
 
@@ -25,7 +28,7 @@ const int = (v) => (Number.isInteger(v) ? v : parseInt(v, 10) || null);
 
 function dateParam(req, res) {
   const d = String(req.params.date || req.query.date || '');
-  if (d === 'today' || !d) return todayInAppZone();
+  if (d === 'today' || !d) return nowIn().date;
   if (!DATE.test(d) || Number.isNaN(Date.parse(`${d}T00:00:00Z`))) { res.status(400).json({ error: 'Use a date like 2026-10-31' }); return null; }
   return d;
 }
@@ -54,7 +57,11 @@ async function above(userId) {
   return out;
 }
 
-function shape(row, date, today, { mine }) {
+/** Has the daily lock passed for `date`? (Never while accountability is off.) */
+const lockedNow = async (date) => isLocked(date, nowIn(), await loadReportSettings());
+const LOCKED = 'This day is locked';
+
+function shape(row, date, today, { mine, locked = false }) {
   const empty = { priorities: [], brain_dump: [], blocks: [], reflection: '' };
   const box = row ? { priorities: row.priorities, brain_dump: row.brain_dump, blocks: row.blocks, reflection: row.reflection } : empty;
   return {
@@ -62,8 +69,8 @@ function shape(row, date, today, { mine }) {
     status: statusOf(row),
     submitted_at: row?.submitted_at || null,
     updated_at: row?.updated_at || null,
-    can_edit: mine && editable(date, today, row),
-    can_send: mine && !sendProblem(date, today, row),
+    can_edit: mine && editable(date, today, row, { locked }),
+    can_send: mine && !sendProblem(date, today, row, { locked }),
     summary: summarize(row),
     box,
     // The people above read the report with the box, once it is sent.
@@ -71,15 +78,46 @@ function shape(row, date, today, { mine }) {
   };
 }
 
+/**
+ * The daily accountability part of the owner's day, when it is on: `needs_reason` while the report is unsent (the
+ * unfinished items, with what to pre-fill), `items` once it is sent or locked, `lock_time`, `locked` and, on the day
+ * itself, `seconds_to_lock`. Nothing is added while accountability is off.
+ */
+async function accountability(userId, date, today, row) {
+  const settings = await loadReportSettings();
+  if (!settings.enabled) return {};
+  const now = nowIn();
+  const locked = isLocked(date, now, settings);
+  const out = {
+    lock_time: settings.lock_time,
+    locked,
+    carried: await carriedOn(userId, date),
+    can_edit: editable(date, today, row, { locked }),
+    can_send: !sendProblem(date, today, row, { locked }),
+  };
+  if (date === now.date && !locked) out.seconds_to_lock = (minutesOf(settings.lock_time) - now.minutes) * 60;
+  if (row?.submitted_at || locked) return { ...out, items: await storedItems(userId, date), needs_reason: [] };
+  if (date > today || !countsOn(date, settings)) return { ...out, needs_reason: [] };
+  const items = await itemsFor(userId, date, row);
+  return {
+    ...out,
+    needs_reason: items.filter((i) => !i.done),
+    done_count: items.filter((i) => i.done).length,
+    can_send: !sendProblem(date, today, row, { items: items.length }),
+  };
+}
+
 router.get('/day/:date', authenticate, async (req, res, next) => {
   try {
     const date = dateParam(req, res);
     if (!date) return;
-    const today = todayInAppZone();
+    const today = nowIn().date;
     const targetId = int(req.query.user_id) || req.user.id;
     if (targetId === req.user.id) {
-      const row = await loadBox(req.user.id, date);
-      return res.json({ ...shape(row, date, today, { mine: true }), mine: true, seen_by: row?.submitted_at ? await seenBy(row.id) : [] });
+      // The first read of a working day's box brings the last day's unfinished items into it.
+      const row = await carryIntoBox(req.user.id, date, await loadBox(req.user.id, date), await loadReportSettings());
+      const out = { ...shape(row, date, today, { mine: true }), mine: true, seen_by: row?.submitted_at ? await seenBy(row.id) : [] };
+      return res.json({ ...out, ...(await accountability(req.user.id, date, today, row)) });
     }
     const person = await below(req.user.id, targetId);
     if (!person) return res.status(404).json({ error: 'You can only see the timeboxes of people below you' });
@@ -87,7 +125,7 @@ router.get('/day/:date', authenticate, async (req, res, next) => {
     const out = shape(row, date, today, { mine: false });
     if (!row?.submitted_at) return res.json({ ...out, mine: false, person, box: null, summary: null });
     await db.query('INSERT INTO timebox_views (timebox_id, viewer_id) VALUES ($1, $2) ON CONFLICT DO NOTHING', [row.id, req.user.id]);
-    res.json({ ...out, mine: false, person });
+    res.json({ ...out, mine: false, person, items: await storedItems(targetId, date) });
   } catch (err) {
     next(err);
   }
@@ -97,9 +135,10 @@ router.put('/day/:date', authenticate, async (req, res, next) => {
   try {
     const date = dateParam(req, res);
     if (!date) return;
-    const today = todayInAppZone();
+    const today = nowIn().date;
     const existing = await loadBox(req.user.id, date);
     if (existing?.submitted_at) return res.status(409).json({ error: 'This timebox was sent, so it cannot be changed' });
+    if (await lockedNow(date)) return res.status(409).json({ error: LOCKED });
     if (!editable(date, today, existing)) return res.status(400).json({ error: 'You can plan from yesterday to two weeks ahead' });
     const { box, errors } = cleanBox(req.body || {});
     const row = (await db.query(
@@ -114,7 +153,7 @@ router.put('/day/:date', authenticate, async (req, res, next) => {
     )).rows[0];
     if (!row) return res.status(409).json({ error: 'This timebox was sent, so it cannot be changed' });
     emitToUsers([req.user.id], 'timebox:changed', { date });
-    res.json({ ...shape(row, date, today, { mine: true }), mine: true, seen_by: [], warnings: errors });
+    res.json({ ...shape(row, date, today, { mine: true }), mine: true, seen_by: [], warnings: errors, ...(await accountability(req.user.id, date, today, row)) });
   } catch (err) {
     next(err);
   }
@@ -124,18 +163,36 @@ router.post('/day/:date/send', authenticate, async (req, res, next) => {
   try {
     const date = dateParam(req, res);
     if (!date) return;
-    const today = todayInAppZone();
+    const today = nowIn().date;
     const existing = await loadBox(req.user.id, date);
-    const problem = sendProblem(date, today, existing);
+    const settings = await loadReportSettings();
+    if (isLocked(date, nowIn(), settings)) return res.status(409).json({ error: LOCKED });
+    const counts = countsOn(date, settings);
+    const found = counts && !existing?.submitted_at && date <= today ? await itemsFor(req.user.id, date, existing) : [];
+    const problem = sendProblem(date, today, existing, { items: found.length });
     if (problem) return res.status(400).json({ error: problem });
+    const { items, missing } = applyReasons(found, req.body?.reasons);
+    if (missing.length) return res.status(400).json({ error: 'Write a reason for each unfinished task', missing });
+    const boxId = existing?.id || (await ensureBox(req.user.id, date)).id;
     const row = (await db.query(
-      'UPDATE timeboxes SET submitted_at = NOW(), updated_at = NOW() WHERE id = $1 AND submitted_at IS NULL RETURNING *', [existing.id]
+      'UPDATE timeboxes SET submitted_at = NOW(), updated_at = NOW() WHERE id = $1 AND submitted_at IS NULL RETURNING *', [boxId]
     )).rows[0];
     if (!row) return res.status(409).json({ error: 'Already sent' });
+    if (counts) {
+      await saveItems(req.user.id, date, items);
+      await db.query(
+        `INSERT INTO daily_report_days (user_id, day, status, submitted_at) VALUES ($1, $2::date, 'sent', $3)
+         ON CONFLICT (user_id, day) DO UPDATE SET status = 'sent', submitted_at = EXCLUDED.submitted_at`,
+        [req.user.id, date, row.submitted_at]
+      );
+      for (const item of items) {
+        if (!item.done && item.todo_id) await logEvent({ todoId: item.todo_id, userId: req.user.id, subjectId: req.user.id, kind: 'not_done', note: item.reason });
+      }
+    }
     emitToUsers([req.user.id], 'timebox:changed', { date });
     // The people above see it arrive in their Team list (no notification: forty boxes a night would be noise).
     above(req.user.id).then((ids) => emitToUsers(ids, 'timebox:changed', { date, user_id: req.user.id })).catch(() => {});
-    res.json({ ...shape(row, date, today, { mine: true }), mine: true, seen_by: [] });
+    res.json({ ...shape(row, date, today, { mine: true }), mine: true, seen_by: [], ...(settings.enabled ? { items: await storedItems(req.user.id, date) } : {}) });
   } catch (err) {
     next(err);
   }
@@ -150,9 +207,10 @@ router.post('/day/:date/move', authenticate, async (req, res, next) => {
     if (!from) return;
     const to = String(req.body?.to || '');
     if (!DATE.test(to) || Number.isNaN(Date.parse(`${to}T00:00:00Z`))) return res.status(400).json({ error: 'Pick the day it belongs to' });
-    const today = todayInAppZone();
+    const today = nowIn().date;
     const diff = Math.round((Date.parse(`${today}T00:00:00Z`) - Date.parse(`${to}T00:00:00Z`)) / 86400000);
     if (to === from) return res.status(400).json({ error: 'That is the same day' });
+    if ((await lockedNow(from)) || (await lockedNow(to))) return res.status(409).json({ error: LOCKED });
     if (diff < 0 || diff > 7) return res.status(400).json({ error: 'You can move it to a day in the last 7 days, up to today' });
     const source = await loadBox(req.user.id, from);
     if (!source) return res.status(404).json({ error: 'There is no timebox on that day' });
@@ -189,8 +247,8 @@ async function ensureBox(userId, date) {
 }
 
 /** What the screen needs after a report is saved: it may be what makes the box sendable. */
-const reportReply = (row, date) => {
-  const { report, status, can_send } = shape(row, date, todayInAppZone(), { mine: true });
+const reportReply = async (row, date) => {
+  const { report, status, can_send } = shape(row, date, nowIn().date, { mine: true, locked: await lockedNow(date) });
   return { report, status, can_send };
 };
 
@@ -202,6 +260,7 @@ router.post('/day/:date/report/generate', authenticate, async (req, res, next) =
   try {
     const date = dateParam(req, res);
     if (!date) return;
+    if (await lockedNow(date)) return res.status(409).json({ error: LOCKED });
     const notes = String(req.body?.notes || '').slice(0, 4000);
     const me = (await db.query('SELECT name FROM users WHERE id = $1', [req.user.id])).rows[0];
     const row = await ensureBox(req.user.id, date);
@@ -236,7 +295,7 @@ router.post('/day/:date/report/generate', authenticate, async (req, res, next) =
     // A group cannot save time for more people than it has.
     const capped = cleanReport({ ...draft, time_saved: { ...draft.time_saved, people: Math.min(draft.time_saved.people, people.rows[0].n) } });
     const saved = await saveReport(row.id, { ...capped, generated_at: new Date().toISOString() });
-    res.json(reportReply(saved, date));
+    res.json(await reportReply(saved, date));
   } catch (err) {
     next(err);
   }
@@ -247,10 +306,11 @@ router.put('/day/:date/report', authenticate, async (req, res, next) => {
     const date = dateParam(req, res);
     if (!date) return;
     if (!req.body?.report || typeof req.body.report !== 'object') return res.status(400).json({ error: 'Send the report to save' });
+    if (await lockedNow(date)) return res.status(409).json({ error: LOCKED });
     const row = await ensureBox(req.user.id, date);
     const prev = row.report || {};
     const saved = await saveReport(row.id, { ...cleanReport(req.body.report), generated_at: prev.generated_at || null, edited_at: new Date().toISOString() });
-    res.json(reportReply(saved, date));
+    res.json(await reportReply(saved, date));
   } catch (err) {
     next(err);
   }
@@ -258,7 +318,7 @@ router.put('/day/:date/report', authenticate, async (req, res, next) => {
 
 router.get('/days', authenticate, async (req, res, next) => {
   try {
-    const today = todayInAppZone();
+    const today = nowIn().date;
     const shift = (d, n) => new Date(Date.parse(`${d}T00:00:00Z`) + n * 86400000).toISOString().slice(0, 10);
     const from = DATE.test(req.query.from || '') ? req.query.from : shift(today, -13);
     const to = DATE.test(req.query.to || '') ? req.query.to : shift(today, 1);
@@ -267,10 +327,12 @@ router.get('/days', authenticate, async (req, res, next) => {
     if (targetId !== req.user.id && !(await below(req.user.id, targetId))) return res.status(404).json({ error: 'You can only see the timeboxes of people below you' });
     const rows = (await db.query('SELECT * FROM timeboxes WHERE user_id = $1 AND box_date BETWEEN $2::date AND $3::date', [targetId, from, to])).rows;
     const byDate = new Map(rows.map((r) => [r.box_date, r]));
+    const missed = new Set((await db.query(
+      `SELECT day::text AS day FROM daily_report_days WHERE user_id = $1 AND status = 'missed' AND day BETWEEN $2::date AND $3::date`, [targetId, from, to])).rows.map((r) => r.day));
     const days = [];
     for (let d = from; d <= to; d = shift(d, 1)) {
       const s = summarize(byDate.get(d));
-      days.push({ date: d, status: s.status, percent: s.percent });
+      days.push({ date: d, status: missed.has(d) ? 'missed' : s.status, percent: s.percent });
     }
     res.json({ today, days });
   } catch (err) {
@@ -286,18 +348,20 @@ router.get('/team', authenticate, async (req, res, next) => {
     if (!people.length) return res.json({ date, people: [], counts: { sent: 0, planned: 0, none: 0 } });
     const rows = (await db.query('SELECT * FROM timeboxes WHERE box_date = $1::date AND user_id = ANY($2::int[])', [date, people.map((p) => p.id)])).rows;
     const byUser = new Map(rows.map((r) => [r.user_id, r]));
+    const missed = new Set((await db.query(
+      `SELECT user_id FROM daily_report_days WHERE day = $1::date AND status = 'missed'`, [date])).rows.map((r) => r.user_id));
     const list = people.map((p) => {
       const row = byUser.get(p.id);
       const s = summarize(row);
       // Before it is sent only the status shows; the numbers are part of the contents.
       return {
         id: p.id, name: p.name, profile_picture: p.profile_picture, display_title: p.display_title, businesses: p.businesses, business_ids: p.business_ids,
-        status: s.status, submitted_at: row?.submitted_at || null,
+        status: missed.has(p.id) ? 'missed' : s.status, submitted_at: row?.submitted_at || null,
         summary: row?.submitted_at ? s : null,
         top: row?.submitted_at ? (row.priorities || []).map((x) => x.text) : [],
       };
     });
-    const counts = { sent: 0, planned: 0, none: 0 };
+    const counts = { sent: 0, planned: 0, none: 0, ...(missed.size ? { missed: 0 } : {}) };
     for (const p of list) counts[p.status] += 1;
     res.json({ date, people: list, counts });
   } catch (err) {

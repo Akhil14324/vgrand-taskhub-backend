@@ -25,6 +25,7 @@ Internal only: no vendor or site logins. Dates, durations, lead times and the co
 - **Ticking the task or the step is the same thing:** completing a linked task anywhere (My work, Departments, the task window) finishes the activity with today's date, and finishing the activity finishes the task, through one write path (`finishTodo`), with no loop.
 - **Conditions:** `blood_storage_day1` is off. Its steps stay visible and grey and are left out of the opening's backward pass; turning it on links them to "Licences needed to open in hand" (opening 2027-10-11, one working day late).
 - **Department tasks have no owner** and stay off personal lists (My work, Top three, personal boards, carry-forward, personal reminders) **in businesses that have department editors** (the hospital). Other businesses are unchanged. The old owners are kept in `department_owner_backup`.
+  - **Except the lead** (2026-12-27): while daily accountability is on with `dept_tasks_on_lead_list` (both in `report_settings`), a department task with an assignee shows on that person's lists, and its assignment, due, overdue and reminder notices go to them instead of the editors. No lead is assigned automatically, and who can see a task is unchanged.
 - **Department editors** (`department_editors`: kaushal, akhil, vamsi_krishna, deepika_m) see and change every department task in the business, even when they are not members of it. Gates still warn them and they can always go ahead with a reason.
 
 ## Reproduced numbers (local database, never the live one)

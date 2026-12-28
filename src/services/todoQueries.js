@@ -167,12 +167,19 @@ const VISIBLE = `(tm.user_id IS NOT NULL OR 0 = ANY($3::int[]) OR (t.business_id
 /**
  * Department tasks stay off personal lists (Part G4 of the hospital brief): a task in a department of a business that has
  * department editors, or anything under one, never shows in My work, Top three, personal boards, today and inbox lists,
- * carry-forward or personal reminders, whoever is set as its lead. They show in Departments, the road to opening, search,
- * the assistant and the daily brief. Businesses without department editors are not affected.
+ * carry-forward or personal reminders. They show in Departments, the road to opening, search, the assistant and the
+ * daily brief. Businesses without department editors are not affected.
+ *
+ * One exception (2026-12-27), while daily accountability is on with `dept_tasks_on_lead_list`: a department task with
+ * an assignee (its lead) counts for that lead. `viewer` (a SQL expression) limits it to the lead's own lists; the
+ * jobs pass none. Nothing here changes who can see a task.
  */
-const NOT_DEPT_TASK = (a = 't') => `NOT (${a}.business_id IS NOT NULL
+const LEAD_ON = `EXISTS (SELECT 1 FROM report_settings rs WHERE rs.id = 1 AND rs.settings->>'enabled' = 'true'
+    AND COALESCE(rs.settings->>'dept_tasks_on_lead_list', 'true') = 'true')`;
+const NOT_DEPT_TASK = (a = 't', viewer = null) => `NOT (${a}.business_id IS NOT NULL
     AND EXISTS (SELECT 1 FROM department_editors de WHERE de.business_id = ${a}.business_id)
-    AND hierarchy_task_department(${a}.id) IS NOT NULL)`;
+    AND hierarchy_task_department(${a}.id) IS NOT NULL
+    AND NOT COALESCE(${a}.assignee_id IS NOT NULL${viewer ? ` AND ${a}.assignee_id = ${viewer}` : ''} AND ${LEAD_ON}, FALSE))`;
 
 /**
  * Decorated rows for a viewer. `where` may use $5 and up; `tail` is appended (ORDER BY / LIMIT).
@@ -186,7 +193,7 @@ async function listTodos(userId, { where = 'TRUE', params = [], tail = '', actor
   const a = actor || await loadActor(userId);
   const viewer = listOnly ? listOnlyParams(userId) : await viewerParams(userId, a, seeAll);
   const result = await db.query(
-    `${TODO_SELECT} WHERE ${VISIBLE} AND ${DUMPED[dumped] || DUMPED.hide} AND ${WATCHING[watching] || WATCHING.hide} AND (${where})${personal ? ` AND ${NOT_DEPT_TASK('t')}` : ''} ${tail}`,
+    `${TODO_SELECT} WHERE ${VISIBLE} AND ${DUMPED[dumped] || DUMPED.hide} AND ${WATCHING[watching] || WATCHING.hide} AND (${where})${personal ? ` AND ${NOT_DEPT_TASK('t', '$1::int')}` : ''} ${tail}`,
     [...viewer, ...params]
   );
   return result.rows.map((row) => decorateTodo(row, a));
@@ -265,6 +272,7 @@ async function heightOf(todoId) {
 
 module.exports = {
   NOT_DEPT_TASK,
+  LEAD_ON,
   TODO_SELECT,
   VISIBLE,
   listTodos,

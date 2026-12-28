@@ -96,19 +96,27 @@ function summarize(row) {
   };
 }
 
-/** Can the owner still change the box of `date`? Today, tomorrow and later, or yesterday's while it is unsent. */
-function editable(date, today, row) {
-  if (row?.submitted_at) return false;
+/**
+ * Can the owner still change the box of `date`? Today, tomorrow and later, or yesterday's while it is unsent.
+ * `locked` (utils/report.js isLocked): the daily lock has passed, so no.
+ */
+function editable(date, today, row, { locked = false } = {}) {
+  if (locked || row?.submitted_at) return false;
   const dayMs = 86400000;
   const diff = Math.round((Date.parse(`${date}T00:00:00Z`) - Date.parse(`${today}T00:00:00Z`)) / dayMs);
   return diff >= -1 && diff <= 14;
 }
 
-/** May this box be sent? It needs at least one block, priority or a written day report, and it cannot be sent before its own day. */
-function sendProblem(date, today, row) {
-  if (!row) return 'Write your timebox first';
-  if (row.submitted_at) return 'Already sent';
+/**
+ * May this box be sent? It needs at least one block, priority or a written day report (or, with daily accountability,
+ * a task to account for), and it cannot be sent before its own day.
+ */
+function sendProblem(date, today, row, { items = 0, locked = false } = {}) {
+  if (locked) return 'This day is locked';
+  if (!row && !items) return 'Write your timebox first';
+  if (row?.submitted_at) return 'Already sent';
   if (date > today) return 'You can send it on the day itself';
+  if (items) return null;
   if (!(row.blocks || []).length && !(row.priorities || []).length && !hasReport(row.report)) return 'Add at least one priority or one block';
   return null;
 }

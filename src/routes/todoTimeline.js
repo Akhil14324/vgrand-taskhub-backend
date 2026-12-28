@@ -9,6 +9,7 @@ const { getTodoFor, listTodos, memberIds, audienceIds } = require('../services/t
 const { buildSegments } = require('../utils/segments');
 const { todayInAppZone } = require('../utils/recurrence');
 const { isAssignable } = require('../services/todoGovernance');
+const { communications } = require('../services/vendorCentre');
 const { descendantIds } = require('../services/todoQueries');
 const { setTodoStatus, assignTodoTo, setOwners, addBlocker, resolveBlocker } = require('../services/todoTimelineWrites');
 const {
@@ -186,8 +187,44 @@ router.post('/:id(\\d+)/assign', authenticate, async (req, res, next) => {
   try {
     const todo = await openTodoFor(req, res);
     if (!todo) return;
+    // "Take over" ({ takeover: true, note }): I take a company task from its owner, saying why. It is written on the
+    // task as a comment and the previous owner is told.
+    let note = null;
+    if (req.body?.takeover) {
+      note = sanitizeText(req.body.note, 1000);
+      if (!todo.business_id) return res.status(400).json({ error: 'Only company tasks can be taken over' });
+      if (todo.assignee_id === req.actor.id) return res.status(400).json({ error: 'It is already yours' });
+      if (parseInt(req.body.user_id, 10) !== req.actor.id) return res.status(400).json({ error: 'You can only take a task over for yourself' });
+      if (!note || note.length < 3) return res.status(400).json({ error: 'Write a note about why you are taking it over' });
+    }
     const out = await assignTodoTo(req.actor, todo, req.body);
+    if (note && out.status === 200) {
+      await db.query(`INSERT INTO todo_comments (todo_id, user_id, body, kind) VALUES ($1, $2, $3, 'comment')`, [todo.id, req.actor.id, `Took this over: ${note}`]);
+      if (todo.assignee_id) {
+        await notify([todo.assignee_id], { type: 'todo_transferred', title: `${req.actor.name} took over a task`, body: `${todo.title}: ${note}`, data: { todoId: todo.id } }, { push: 'always' });
+      }
+      await broadcast(todo.id);
+    }
     res.status(out.status).json(out.body);
+  } catch (err) {
+    next(err);
+  }
+});
+
+// GET /api/todos/:id/handover — what someone taking the task over should read first (only for those who may give it on):
+// the last "Stop for today", the last reason it was not finished, the last 3 logged contacts and the open sub-tasks.
+router.get('/:id(\\d+)/handover', authenticate, async (req, res, next) => {
+  try {
+    const todo = await openTodoFor(req, res);
+    if (!todo) return;
+    if (!todo.permissions.can_assign) return res.status(403).json({ error: 'You cannot give this to someone else' });
+    const [stop, reason, contacts, steps] = await Promise.all([
+      db.query(`SELECT note, next_step, day::text AS day FROM work_carry WHERE todo_id = $1 AND (note IS NOT NULL OR next_step IS NOT NULL) ORDER BY day DESC LIMIT 1`, [todo.id]),
+      db.query(`SELECT reason, next_step, day::text AS day FROM daily_report_items WHERE todo_id = $1 AND reason IS NOT NULL ORDER BY day DESC, id DESC LIMIT 1`, [todo.id]),
+      communications([todo.id], { limit: 3 }),
+      db.query(`SELECT id, title FROM todos WHERE parent_id = $1 AND NOT is_done ORDER BY id LIMIT 30`, [todo.id]),
+    ]);
+    res.json({ stop: stop.rows[0] || null, reason: reason.rows[0] || null, contacts, subtasks: steps.rows });
   } catch (err) {
     next(err);
   }

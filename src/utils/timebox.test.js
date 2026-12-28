@@ -61,6 +61,12 @@ test('editing and sending rules', () => {
   assert.strictEqual(sendProblem('2026-10-31', today, { blocks: [{}], priorities: [] }), null);
 });
 
+test('a locked day can be neither edited nor sent', () => {
+  const box = { blocks: [{}], priorities: [] };
+  assert.equal(editable('2026-12-28', '2026-12-28', box, { locked: true }), false);
+  assert.equal(sendProblem('2026-12-28', '2026-12-28', box, { locked: true }), 'This day is locked');
+});
+
 test('a written day report is enough to send a box, an empty one is not', () => {
   const box = { priorities: [], blocks: [], brain_dump: [], reflection: '' };
   const written = { ...box, report: { items: [{ title: 'Site', text: 'Visited the site' }] } };

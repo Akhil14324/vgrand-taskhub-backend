@@ -8,10 +8,11 @@
  * Usage:
  *   node src/scripts/seed-review-account.js
  *
- * Review credentials (set via env or defaults below):
- *   REVIEW_USERNAME  (default: apple-review)
- *   REVIEW_PASSWORD   (default: Review1234)
- *   REVIEW_EMAIL      (default: apple-review@vgrand.com)
+ * Review credentials (set via env):
+ *   REVIEW_USERNAME        (default: apple-review)
+ *   REVIEW_PASSWORD        (required)
+ *   REVIEW_ADMIN_PASSWORD  (required, for demo-admin)
+ *   REVIEW_EMAIL           (default: apple-review@vgrand.com)
  */
 const dotenv = require('dotenv');
 const bcrypt = require('bcryptjs');
@@ -20,12 +21,19 @@ const { directPool } = require('../db');
 dotenv.config();
 
 const REVIEW_USERNAME = process.env.REVIEW_USERNAME || 'apple-review';
-const REVIEW_PASSWORD = process.env.REVIEW_PASSWORD || 'Review1234';
+const REVIEW_PASSWORD = process.env.REVIEW_PASSWORD;
+const REVIEW_ADMIN_PASSWORD = process.env.REVIEW_ADMIN_PASSWORD;
 const REVIEW_EMAIL = process.env.REVIEW_EMAIL || 'apple-review@vgrand.com';
 const REVIEW_NAME = 'App Review Demo';
 
 async function seedReviewAccount() {
   console.log('=== TaskHub Review Account Seeder ===\n');
+  if (!REVIEW_PASSWORD || !REVIEW_ADMIN_PASSWORD) {
+    console.error('Set REVIEW_PASSWORD and REVIEW_ADMIN_PASSWORD first. Nothing was changed.');
+    process.exitCode = 1;
+    await directPool.end();
+    return;
+  }
   const client = await directPool.connect();
   try {
     await client.query('BEGIN');
@@ -41,7 +49,7 @@ async function seedReviewAccount() {
     const businessId = bizRes.rows[0].id;
 
     // 2. Ensure an admin exists for the demo business (so the reviewer can see admin features too).
-    const adminHash = await bcrypt.hash('Admin1234', 10);
+    const adminHash = await bcrypt.hash(REVIEW_ADMIN_PASSWORD, 10);
     const adminRes = await client.query(
       `INSERT INTO users (name, email, username, password_hash, role, business_id, status)
        VALUES ('Demo Admin', 'demo-admin@vgrand.com', 'demo-admin', $1, 'admin', $2, 'active')
@@ -116,13 +124,11 @@ async function seedReviewAccount() {
     console.log('Review account ready.\n');
     console.log('  Username: ' + REVIEW_USERNAME);
     console.log('  Email:    ' + REVIEW_EMAIL);
-    console.log('  Password: ' + REVIEW_PASSWORD);
     console.log('  Role:     user (assigned to VGrand Demo Business)');
     console.log('');
     console.log('Admin account (to review admin features):');
     console.log('  Username: demo-admin');
     console.log('  Email:    demo-admin@vgrand.com');
-    console.log('  Password: Admin1234');
     console.log('  Role:     admin');
     console.log('\n=== Done ===');
   } catch (err) {

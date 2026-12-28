@@ -1,6 +1,7 @@
 const db = require('../db');
 const { notify } = require('../utils/notify');
 const { loadActor } = require('../utils/org');
+const { loadReportSettings } = require('../services/report');
 const { APP_TIMEZONE, todayInAppZone } = require('../utils/recurrence');
 
 // Automatic messages so nobody writes status reports by hand, and so the daily report counts as attendance:
@@ -113,6 +114,8 @@ async function run() {
     if (c.d > 6) return;
     const minutes = c.h * 60 + c.m;
     if (minutes >= LEADER_HOUR * 60 + LEADER_MIN && c.h < 12) { await leaderBriefs(); await roadBriefs(); }
+    // While accountability is on, jobs/dailyReport.js owns every report reminder.
+    if ((await loadReportSettings()).enabled) return;
     // The daily report is for working days (Monday to Friday, as in utils/standup.js).
     if (c.d >= 6 || minutes >= CUTOFF_MIN) return;
     if (minutes >= REPORT_MIN) await remindUnposted('report', 'Your daily report is due', 'We drafted it from what you finished. Check it and post it in one tap.');

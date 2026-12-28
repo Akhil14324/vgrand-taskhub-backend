@@ -38,7 +38,7 @@ On first start (`SEED_ORGANIZATION=true`, default) `src/seed/organization.js` cr
 | `nagarjuna` | Nagarjuna | Head, VGrand Infra |
 | `ashok` | Ashok Kumar | Head, VGrand Infra |
 
-New accounts get `SEED_DEFAULT_PASSWORD` and must change it on first login. An existing account with the same username is placed in the hierarchy instead (its password is untouched). Existing businesses whose names match are reused. The seed runs once (marker `seed:organization-v1` in the `migrations` table); afterwards everything is managed from the app's Organisation screen.
+New accounts get `SEED_DEFAULT_PASSWORD` and must change it on first login. There are no default passwords: without `SEED_DEFAULT_PASSWORD`, `OWNER_PASSWORD` (the `owner` login) or `SUPERADMIN_PASSWORD` (the `Superadmin` login), those accounts are skipped with a warning and created on the first start after the variable is set. An existing account with the same username is placed in the hierarchy instead (its password is untouched). Existing businesses whose names match are reused. The seed runs once (marker `seed:organization-v1` in the `migrations` table); afterwards everything is managed from the app's Organisation screen.
 
 ### Chain of command
 
@@ -60,6 +60,7 @@ See `.env.example`. Notable ones:
 | `APP_TIMEZONE` | Timezone for "today" and to-do reminders (default `Asia/Kolkata`) |
 | `FIREBASE_SERVICE_ACCOUNT` | Service-account JSON (raw or base64) for FCM — or use `FIREBASE_PROJECT_ID`, `FIREBASE_CLIENT_EMAIL`, `FIREBASE_PRIVATE_KEY` |
 | `SEED_ORGANIZATION`, `SEED_DEFAULT_PASSWORD` | One-time organisation seed |
+| `OWNER_PASSWORD`, `SUPERADMIN_PASSWORD` | First-time password of the `owner` and `Superadmin` logins |
 | `OPEN_SIGNUP` | Default off. `true` lets anyone make an account (it can then list the staff) |
 | `OPEN_PASSWORD_RESET` | Default off. `true` lets anyone set any account's password with no proof of identity |
 | `UPLOAD_DIR`, `UPLOAD_MAX_SIZE`, `UPLOAD_BASE_URL`, `CLOUDINARY_*` | Chat attachments |

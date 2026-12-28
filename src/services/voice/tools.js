@@ -85,6 +85,11 @@ const WRITE_TOOLS = [
   fn('ask_for_help', 'Ask a colleague for help on a task (they are told at once).', { ...TASK, person: { type: 'string' }, message: { type: 'string' } }, ['message']),
   fn('submit_daily_report', 'Send today\'s daily report (the day\'s Timebox) to the people above the person ("submit my daily report", "send today\'s report"). Finished tasks are added by themselves.', {
     notes: { type: 'string', description: 'what the person said they did today, in their words; never invent it' },
+    reasons: {
+      type: 'array',
+      description: 'why each unfinished task was not finished, in the person\'s words; only after this tool asked for them; never invent one',
+      items: { type: 'object', properties: { task: { type: 'string', description: 'the task name as it was asked' }, reason: { type: 'string' } }, required: ['task', 'reason'] },
+    },
   }),
   fn('stop_for_today', 'Stop work on a task for today and carry it to the next working day ("I will continue this tomorrow"). Call it straight away; do not ask where they stopped.', {
     ...TASK,
@@ -1050,10 +1055,22 @@ async function prepare(ctx, name, a) {
       const done = (await apiData(ctx, 'GET', '/voice/internal/tasks?which=done_today')).tasks || [];
       const notes = s(a.notes, 1500);
       const planned = (box.box?.priorities || []).length + (box.box?.blocks || []).length;
-      if (!notes && !done.length && !planned) throw new VoiceError('There is nothing to report yet. Ask what they worked on today, then call this again with it in `notes`.', { code: 'missing' });
+      // Every unfinished task needs its reason before the report can go (daily accountability).
+      const pending = box.needs_reason || [];
+      const heard = Array.isArray(a.reasons) ? a.reasons : [];
+      const same = (x, y) => String(x || '').trim().toLowerCase() === String(y || '').trim().toLowerCase();
+      const reasons = pending.map((item) => ({
+        key: item.key,
+        reason: s(heard.find((h) => same(h?.task, item.text))?.reason || item.reason, 500),
+      }));
+      const without = pending.filter((_, i) => reasons[i].reason.length < 3);
+      if (without.length) {
+        throw new VoiceError(`Ask why these were not finished, then call this again with each one in \`reasons\` (task named exactly): ${without.map((i) => i.text).join(' | ')}`, { code: 'missing' });
+      }
+      if (!notes && !done.length && !planned && !pending.length) throw new VoiceError('There is nothing to report yet. Ask what they worked on today, then call this again with it in `notes`.', { code: 'missing' });
       return {
-        args: { notes },
-        summary: `Send today's daily report: ${done.length} task${done.length === 1 ? '' : 's'} finished${done.length ? ` (${done.slice(0, 5).map((x) => x.title).join(', ')}${done.length > 5 ? ' and more' : ''})` : ''}${notes ? `; you said: ${s(notes, 200)}` : ''}. It cannot be changed after sending`,
+        args: { notes, reasons },
+        summary: `Send today's daily report: ${done.length} task${done.length === 1 ? '' : 's'} finished${done.length ? ` (${done.slice(0, 5).map((x) => x.title).join(', ')}${done.length > 5 ? ' and more' : ''})` : ''}${pending.length ? `; not finished: ${pending.map((p, i) => `${p.text} (${s(reasons[i].reason, 80)})`).join(', ')}` : ''}${notes ? `; you said: ${s(notes, 200)}` : ''}. It cannot be changed after sending`,
       };
     }
     case 'stop_for_today': {
@@ -1164,7 +1181,7 @@ async function perform(ctx, name, a) {
       }
       const reflection = [box.reflection, a.notes, done.length ? `Finished today: ${done.map((x) => x.title).join(', ')}` : ''].filter(Boolean).join('\n');
       await apiData(ctx, 'PUT', '/timebox/day/today', { priorities, brain_dump: box.brain_dump || [], blocks: box.blocks || [], reflection });
-      await apiData(ctx, 'POST', '/timebox/day/today/send', {});
+      await apiData(ctx, 'POST', '/timebox/day/today/send', { reasons: a.reasons || [] });
       return { message: 'Daily report sent' };
     }
     case 'stop_for_today': {

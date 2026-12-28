@@ -2,6 +2,8 @@ const db = require('../db');
 const { notify } = require('../utils/notify');
 const { APP_TIMEZONE, todayInAppZone } = require('../utils/recurrence');
 const { statusOf } = require('../utils/timebox');
+const { isWorkingDay } = require('../utils/report');
+const { loadReportSettings } = require('../services/report');
 
 // Company timezone. Morning: plan the day if nothing is written yet. Evening: fill it in and send it.
 const MORNING_FROM = 8;
@@ -13,14 +15,16 @@ const INTERVAL_MS = 5 * 60 * 1000;
 const hourNow = async () => (await db.query('SELECT EXTRACT(HOUR FROM NOW() AT TIME ZONE $1)::int AS h', [APP_TIMEZONE])).rows[0].h;
 
 /** Everyone who works here (not the owner account, not people who were deactivated, not on a rest day). */
-async function people(today) {
+async function people(today, skipCarried) {
   return (await db.query(
     `SELECT u.id, t.priorities, t.brain_dump, t.blocks, t.reflection, t.report, t.submitted_at
      FROM users u
      LEFT JOIN timeboxes t ON t.user_id = u.id AND t.box_date = $1::date
      WHERE u.status <> 'inactive' AND u.username <> 'owner'
-       AND NOT EXISTS (SELECT 1 FROM streak_rests r WHERE r.user_id = u.id AND r.day = $1::date)`,
-    [today]
+       AND NOT EXISTS (SELECT 1 FROM streak_rests r WHERE r.user_id = u.id AND r.day = $1::date)
+       -- With accountability on, someone who has carried work today already gets that one morning message.
+       AND NOT ($2::boolean AND EXISTS (SELECT 1 FROM work_carry w WHERE w.person_id = u.id AND w.to_day = $1::date))`,
+    [today, skipCarried]
   )).rows;
 }
 
@@ -30,11 +34,13 @@ const claim = async (userId, day, kind) => (await db.query(
 
 async function sendTimeboxReminders(hourOverride) {
   const hour = Number.isInteger(hourOverride) ? hourOverride : await hourNow();
-  const morning = hour >= MORNING_FROM && hour < MORNING_UNTIL;
-  const evening = hour >= EVENING_FROM;
-  if (!morning && !evening) return;
   const today = todayInAppZone();
-  for (const p of await people(today)) {
+  const settings = await loadReportSettings();
+  // While accountability is on, the evening reminders are jobs/dailyReport.js's, and rest days of the week stay quiet.
+  const morning = hour >= MORNING_FROM && hour < MORNING_UNTIL && (!settings.enabled || isWorkingDay(today, settings));
+  const evening = hour >= EVENING_FROM && !settings.enabled;
+  if (!morning && !evening) return;
+  for (const p of await people(today, settings.enabled && morning)) {
     const status = statusOf(p.priorities ? p : null); // no box row: priorities is NULL from the LEFT JOIN
     if (morning && status === 'none' && (await claim(p.id, today, 'morning'))) {
       await notify([p.id], {

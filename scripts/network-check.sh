@@ -8,6 +8,8 @@ ADMIN="${NETWORK_CHECK_ADMIN_URL:-postgres://postgres:pw@localhost:5432/postgres
 case "$ADMIN" in *localhost*|*127.0.0.1*) ;; *) echo "Refusing: the admin URL must be localhost"; exit 2;; esac
 BASE="${ADMIN%/*}"
 export DATABASE_SSL=false JWT_SECRET=network-check-secret-network-check-secret
+# The checks need the seeded accounts; the scratch database gets throw-away passwords.
+for v in SUPERADMIN_PASSWORD SEED_DEFAULT_PASSWORD OWNER_PASSWORD; do export "$v=$(node -e "console.log(require('crypto').randomBytes(18).toString('base64'))")"; done
 run() {  # a fresh database, migrations 001-115, the hospital test data (111 and 113 again), then 116 and a check
   psql "$ADMIN" -qc "DROP DATABASE IF EXISTS th_netcheck" -c "CREATE DATABASE th_netcheck"
   export DATABASE_URL="$BASE/th_netcheck" NETWORK_CHECK_DATABASE_URL="$BASE/th_netcheck"
