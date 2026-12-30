@@ -4,6 +4,7 @@ const { accessFor } = require('./bizAccess');
 const { schedule, wouldCycle, toNum, toStr, makeCalendar } = require('./programmeSchedule');
 const { todayInAppZone } = require('../utils/recurrence');
 const taskCodes = require('./taskCodes');
+const insights = require('./programmeInsights');
 const { emitToUsers, notify } = require('../utils/notify');
 
 /**
@@ -973,7 +974,140 @@ async function dismissProposals(actor, programmeId, ids) {
   return { dismissed: r.rowCount };
 }
 
+// ---------------------------------------------------------------------------------------------------------------- board
+
+/**
+ * Everything the Road to Opening views draw, in one read: every step with its status, what it waits for, who is responsible
+ * (the task's assignee, else the step's owner, else the department's manager), planned, forecast and actual dates, and what
+ * being late does to the opening. Nothing is stored: a tick, a new link or a new duration shows on the next read.
+ */
+async function board(actor, programmeId, { today = todayInAppZone() } = {}) {
+  await forActor(actor, programmeId);
+  await ensureFresh(programmeId);
+  const programme = await programmeRow(programmeId);
+  const g = await graph(programmeId);
+  const codes = await codesOf(programme.business_id);
+  const base = await baselineMap(programmeId);
+  const cal = calendarOf(programme, g.holidays);
+  const byId = new Map(g.activities.map((a) => [a.id, a]));
+  const todoIds = g.activities.map((a) => a.todo_id).filter(Boolean);
+  const [tasks, subs, people, managers] = await Promise.all([
+    db.query(`SELECT t.id, u.name AS assignee, p.title AS category FROM todos t LEFT JOIN users u ON u.id = t.assignee_id
+                LEFT JOIN todos p ON p.id = t.parent_id WHERE t.id = ANY($1::int[])`, [todoIds]),
+    db.query('SELECT id, parent_id, title, is_done FROM todos WHERE parent_id = ANY($1::int[]) ORDER BY id', [todoIds]),
+    db.query('SELECT id, name FROM users WHERE id = ANY($1::int[])', [g.activities.map((a) => a.owner_id).filter(Boolean)]),
+    db.query(`SELECT m.department_id, u.name FROM department_members m JOIN users u ON u.id = m.user_id
+               WHERE m.is_manager AND m.department_id = ANY($1::int[]) ORDER BY m.added_at`, [g.departments.map((d) => d.id)]),
+  ]);
+  const task = new Map(tasks.rows.map((r) => [r.id, r]));
+  const owner = new Map(people.rows.map((r) => [r.id, r.name]));
+  const manager = new Map();
+  for (const m of managers.rows) if (!manager.has(m.department_id)) manager.set(m.department_id, m.name);
+  const subtasks = new Map();
+  for (const s of subs.rows) { if (!subtasks.has(s.parent_id)) subtasks.set(s.parent_id, []); subtasks.get(s.parent_id).push({ id: s.id, title: s.title, done: s.is_done }); }
+  const links = g.links.map((l) => ({ pred: l.pred_id, succ: l.succ_id, type: l.type, lag: l.lag_days }));
+  const dependents = new Map();
+  for (const l of links) { if (!dependents.has(l.pred)) dependents.set(l.pred, []); dependents.get(l.pred).push(l.succ); }
+  const downstream = insights.downstreamCounts(g.activities, links);
+  const conditionOn = new Map(g.conditions.map((c) => [c.key, c.is_on]));
+  const person = (a) => {
+    const t = a.todo_id ? task.get(a.todo_id) : null;
+    if (t?.assignee) return { name: t.assignee, source: 'task' };
+    if (a.owner_id && owner.get(a.owner_id)) return { name: owner.get(a.owner_id), source: 'step' };
+    if (manager.get(a.department_id)) return { name: manager.get(a.department_id), source: 'department manager' };
+    return null;
+  };
+
+  const activities = g.activities.map((a) => {
+    const s = slim(a, codes);
+    const b = base.get(a.id);
+    const off = !!a.condition_key && !conditionOn.get(a.condition_key);
+    s.feeds_opening = off ? false : a.feeds_opening;
+    s.switched_off = off;
+    s.planned_start = b?.es || null;
+    s.planned_finish = b?.ef || null;
+    s.slip_days = b && b.ef && s.early_finish ? cal.between(toNum(b.ef), toNum(s.early_finish)) : 0;
+    const waiting = a.status === 'done' ? [] : blockingPreds(a, g, byId).map((x) => x.pred.id);
+    // The plan's start marker (a milestone with no task and nothing before it) has simply happened; it is not late work.
+    const marker = a.kind === 'milestone' && !a.todo_id && !g.links.some((l) => l.succ_id === a.id) && s.early_start <= today;
+    Object.assign(s, marker ? { state: 'done', risk_reason: null } : insights.stateOf(s, { today, blocked: waiting.length > 0, plannedFinish: s.planned_finish }));
+    s.can_work = !off && a.status !== 'done' && (a.status === 'in_progress' || (!waiting.length && !(s.snet && s.snet > today))) && (a.kind !== 'milestone' || !!a.todo_id);
+    s.waiting_on = waiting;
+    s.dependents = dependents.get(a.id) || [];
+    s.holds_up = downstream.get(a.id) || 0;
+    s.responsible = person(a);
+    s.category = (a.todo_id && task.get(a.todo_id)?.category) || null;
+    s.subtasks = (a.todo_id && subtasks.get(a.todo_id)) || [];
+    s.impact = insights.impactOf(s);
+    return s;
+  });
+
+  const inPlan = activities.filter((a) => !a.switched_off);
+  const openingDate = day(programme.opening_date);
+  const counts = { done: 0, ready: 0, progress: 0, blocked: 0, risk: 0 };
+  for (const a of inPlan) if (a.kind !== 'milestone') counts[a.state] += 1;
+  const building = activities.find((a) => a.key === 'MS.BUILDING');
+  const floors = g.floors.map((f) => {
+    const rows = inPlan.filter((a) => a.floor === f.code && a.kind !== 'milestone');
+    const n = { done: 0, ready: 0, progress: 0, blocked: 0, risk: 0 };
+    for (const a of rows) n[a.state] += 1;
+    return { code: f.code, name: f.name, total: rows.length, counts: n, ...insights.progressOf(rows, today) };
+  }).filter((f) => f.total);
+
+  return {
+    summary: {
+      target_date: openingDate, days_left: toNum(openingDate) - toNum(today), forecast_date: day(programme.early_opening),
+      buffer_working_days: programme.opening_float, construction_forecast_date: building?.early_finish || null,
+      progress: insights.progressOf(inPlan, today), counts,
+      critical_delays: inPlan.filter((a) => a.is_critical && a.status !== 'done' && a.kind !== 'milestone' && (a.state === 'risk' || a.slip_days > 0)).length,
+      could_affect: inPlan.filter((a) => a.status !== 'done' && a.kind !== 'milestone' && a.feeds_opening && a.total_float != null && a.total_float <= 10).length,
+    },
+    today,
+    floors,
+    activities,
+    links,
+  };
+}
+
+// ---------------------------------------------------------------------------------------------------- proposed links
+
+async function openSuggestions(programmeId) {
+  const g = await graph(programmeId);
+  const rows = g.activities.map((a) => ({ id: a.id, key: a.key, name: a.name, area: a.area, floor: a.floor_code, kind: a.kind, status: a.status }));
+  // Decisions are kept in programme_link_decisions. Where that table has not been created, nothing is proposed.
+  const stored = await db.query('SELECT pred_id, succ_id FROM programme_link_decisions WHERE programme_id = $1', [programmeId])
+    .catch((e) => { if (e.code === '42P01') return null; throw e; });
+  if (!stored) return { rows, open: [] };
+  const decided = new Set(stored.rows.map((r) => `${r.pred_id}:${r.succ_id}`));
+  return { rows, open: insights.suggestLinks(rows, g.links.map((l) => ({ pred: l.pred_id, succ: l.succ_id }))).filter((s) => !decided.has(`${s.pred_id}:${s.succ_id}`)) };
+}
+
+async function suggestions(actor, programmeId) {
+  await forActor(actor, programmeId);
+  const { rows, open } = await openSuggestions(programmeId);
+  const byId = new Map(rows.map((r) => [r.id, r]));
+  const name = (id) => (id ? { id, name: byId.get(id).name, floor: byId.get(id).floor } : null);
+  return { suggestions: open.map((s) => ({ ...s, pred: name(s.pred_id), succ: name(s.succ_id), drop: name(s.drop_pred_id) })) };
+}
+
+async function decideSuggestion(actor, programmeId, { pred_id, succ_id, approve }) {
+  const info = await forActor(actor, programmeId);
+  if (!info.leader) throw httpError(403, 'Only leadership and department editors can approve a dependency');
+  const { open } = await openSuggestions(programmeId);
+  const s = open.find((x) => x.pred_id === Number(pred_id) && x.succ_id === Number(succ_id));
+  if (!s) throw httpError(404, 'That suggestion is no longer open');
+  if (approve) {
+    await addLink(actor, programmeId, { pred_id: s.pred_id, succ_id: s.succ_id, note: s.reason });
+    if (s.drop_pred_id) await removeLink(actor, programmeId, { pred_id: s.drop_pred_id, succ_id: s.succ_id });
+  }
+  await db.query(
+    `INSERT INTO programme_link_decisions (programme_id, pred_id, succ_id, decision, decided_by) VALUES ($1, $2, $3, $4, $5)
+     ON CONFLICT DO NOTHING`, [programmeId, s.pred_id, s.succ_id, approve ? 'approved' : 'rejected', actor.id]);
+  return { ok: true, approved: !!approve };
+}
+
 module.exports = {
+  board, suggestions, decideSuggestion,
   current, forActor, programmeRow, graph, engineInput, recalc, scheduleRecalc, ensureFresh, road, listActivities, whyBlocked, unblocks,
   addActivity, removeActivity, gateForTodo, delayCost, whatIf, targetOpening, slipPastTarget, start, done, reopen, onTodoDone, onTodoReopened, patchActivity, addLink, removeLink, updateSettings, takeBaseline,
   resolveTarget, proposals, applyProposals, dismissProposals, announce, logEvent, editorIds, readyIds, slim, blockingPreds, codeList,

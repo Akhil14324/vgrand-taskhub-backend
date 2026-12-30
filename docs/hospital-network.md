@@ -62,3 +62,11 @@ Early opening 2027-09-23, 14 working days of float, 65 critical steps. Blood sto
 
 ## Why questions in the assistants (2026-12-21)
 
+
+## Board and proposed dependencies (2026-12-30)
+
+`GET /api/programmes/:id/board` returns what the Road to opening views draw: each step's status (done, ready, progress, blocked, risk), what it waits for, who is responsible (task assignee, else step owner, else department manager), planned (baseline), forecast and actual dates, the effect on the opening, floor totals and the deadline summary. Worked out on each read; the target date is never changed by it.
+
+`GET|POST /api/programmes/:id/suggestions` proposes dependencies that look missing (`services/programmeInsights.js`: floor readiness, approved drawing, HT power, water). Nothing changes until leadership or a department editor approves; the answer is kept in `programme_link_decisions` (migration 124).
+
+The migration that creates `programme_link_decisions` is not in the repository yet, so no dependency is proposed until that table is added.

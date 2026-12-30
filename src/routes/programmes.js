@@ -9,6 +9,8 @@ const extras = require('../services/programmeExtras');
  * hospital's road to opening. Rules are in services/programme.js; a person outside the business gets a plain 404.
  *   GET    /current?businessId                          the programme id for a business (or null)
  *   GET    /:id/road                                    days to opening, early opening, float, start this week, late, decide now, blocked ...
+ *   GET    /:id/board                                   every step with status, blockers, responsible, impact; floors; summary
+ *   GET    /:id/suggestions, POST { pred_id, succ_id, approve }   proposed dependencies, applied only on approval
  *   GET    /:id/activities?floor&department&status&critical&from&to&block
  *   GET    /:id/activities/:aid                         one activity with waits-for, unblocks, checks, linked task
  *   POST   /:id/activities/:aid/start | /done | /reopen { date?, override_reason?, delay?, skip_photo_reason? }
@@ -40,6 +42,9 @@ const aid = (req) => parseInt(req.params.aid, 10);
 
 router.get('/current', h(async (req) => ({ id: await prog.current(req.actor, req.query.businessId) })));
 router.get('/:id/road', h(async (req) => { const info = await prog.forActor(req.actor, pid(req)); return { ...(await prog.road(pid(req))), may_edit: !!info.leader, is_admin: !!info.admin }; }));
+router.get('/:id/board', h(async (req) => prog.board(req.actor, pid(req))));
+router.get('/:id/suggestions', h(async (req) => prog.suggestions(req.actor, pid(req))));
+router.post('/:id/suggestions', h(async (req) => prog.decideSuggestion(req.actor, pid(req), req.body || {})));
 router.get('/:id/activities', h(async (req) => { await prog.forActor(req.actor, pid(req)); await prog.ensureFresh(pid(req)); return prog.listActivities(pid(req), { ...req.query, critical: req.query.critical === '1' }); }));
 
 router.get('/:id/activities/:aid', h(async (req) => {
