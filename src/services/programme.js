@@ -1055,6 +1055,7 @@ async function board(actor, programmeId, { today = todayInAppZone() } = {}) {
   }).filter((f) => f.total);
 
   return {
+    business_id: programme.business_id,
     summary: {
       target_date: openingDate, days_left: toNum(openingDate) - toNum(today), forecast_date: day(programme.early_opening),
       buffer_working_days: programme.opening_float, construction_forecast_date: building?.early_finish || null,

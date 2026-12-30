@@ -6,7 +6,7 @@
 // permission and returns a plain sentence of what would happen; the change is made by `perform` only after the
 // person says yes (services/voice/agent.js).
 const { todayInAppZone } = require('../../utils/recurrence');
-const { LANGS, romanize } = require('../../utils/voiceLang');
+const { asksAboutPlace, LANGS, romanize } = require('../../utils/voiceLang');
 const scopes = require('./scope');
 
 const fn = (name, description, properties = {}, required = []) => ({
@@ -26,10 +26,19 @@ const AREA = {
   section: { type: 'string', enum: ['my_todos', 'assigned', 'vendor_followups', 'everything'], description: 'a part of their own work they named: my_todos = their personal to-do list; assigned = tasks someone gave them; vendor_followups = vendor / contractor follow-ups; everything = all their own work again ("my tasks", "overall"), leaving a place talked about before' },
 };
 
+const work = require('./workBoard');
+// Enough to tell whether a sentence may be about a department before the programme is loaded.
+const DEPARTMENT_NAMES = ['Construction & MEP', 'Purchase & Vendors', 'Finance & Loan', 'Hospital Setup & Handover', 'HR & Doctors', 'Approvals & Licences'].map((name, i) => ({ id: i + 1, name }));
 const { DOCUMENT_TOOLS, DOCUMENT_NAMES, runDocumentTool } = require('../knowledge/tools');
 const { PROGRAMME_TOOLS, PROGRAMME_NAMES, runProgrammeTool } = require('../programmeTools');
 
 const READ_TOOLS = [
+  fn('department_work', 'Work of the hospital being built (Road to opening): use it for a department (Construction, Purchase, Finance, Setup, HR, Approvals), a floor, or a trade (electrical, fire safety, plumbing, HVAC, medical gas, lifts, equipment): pending work, what to do next, status, what is blocked and why, who is responsible, "when can we start X", and whether the opening date is affected. With nothing named it covers all departments ("what should we do next?"). Questions may be in English, Telugu or mixed.', {
+    department: { type: 'string', description: 'the department named, in English' },
+    floor: { type: 'string', description: 'cellar, ground, first, second, third, fourth or roof' },
+    trade: { type: 'string', description: 'the kind of work named, in English: electrical, fire safety, plumbing, HVAC, medical gas, lifts, medical equipment, civil' },
+    task: { type: 'string', description: 'for "when can we start X" or "why is X blocked": the task X in English' },
+  }),
   fn('my_day', 'The person\'s work to do now: the top 3 tasks they can start, in the order My Work gives (real priorities, deadlines, dependencies, and work that holds up others first). Only those 3 are shown and read; the rest wait in the queue. Use it for a general "what are my tasks", "what should I do", "what work is pending", "plan my day", "whom should I call", and with `area` / `section` for the same question about one department, company, board, goal, work category or part of their work ("what is pending in Hospital?", "what should we do next in Construction?", "next plans in Architecture", "my to-dos"). Pass all: true only when the person asks for all / every task. For a specific kind of task (today\'s, overdue, high priority, this week...) use find_tasks with that `which` instead.', {
     all: { type: 'boolean', description: 'only when the person asked for all of their tasks, not just the top ones' },
     ...AREA,
@@ -217,6 +226,7 @@ function show(ctx, kind, title, items, extra = {}) {
   // ...and when a kind of list was asked for in words ("my pending tasks"), looking up one task to answer a second
   // question in the same sentence ("and what comes after X?") keeps that list on the screen, explained card by card.
   if (kind === 'task' && ctx.listKind && ctx.show && LIST_KINDS.has(ctx.show.kind) && ctx.show.items?.length) return;
+  if (ctx.focus && LIST_KINDS.has(kind)) delete ctx.focus.dept;
   ctx.show = { kind, title, items: kind === 'tasks' || kind === 'reviews' ? items : items.slice(0, 12), ...extra };
   // The top three (activeWork) is kept up to date after a change; any other list on the screen is not.
   if (LIST_KINDS.has(kind) && ctx.focus) ctx.focus.active = !!extra.active;
@@ -606,6 +616,7 @@ async function decideScope(ctx, args = {}) {
  * reading it aloud.
  */
 async function activeWork(ctx, { walk: readAloud = true } = {}) {
+  if (ctx.focus) delete ctx.focus.dept;
   const scope = ctx.focus && ctx.focus.scope ? ctx.focus.scope : null;
   const got = scope ? await scopedTop(ctx, scope) : await overallTop(ctx);
   const { today, top } = got;
@@ -641,6 +652,135 @@ async function activeWork(ctx, { walk: readAloud = true } = {}) {
       : got.open ? `Nothing${where} can be started now (the rest waits for other work or a review). Say so in a few words.`
       : `Nothing is left to do${where}. Say so in a few words.`,
   };
+}
+
+// ---- department, floor and trade work (the Road to opening) ------------------------------------------------------
+
+const FRESH_MINUTES = 30;
+const plainDate = (d) => d || undefined;
+
+/** The Road to opening as this person may see it, or null when there is none for them. */
+async function roadBoard(ctx) {
+  if (ctx.road !== undefined) return ctx.road;
+  ctx.road = null;
+  try {
+    const { id } = await apiData(ctx, 'GET', '/programmes/current');
+    if (id) ctx.road = await apiData(ctx, 'GET', `/programmes/${id}/board`);
+  } catch (_) { ctx.road = null; }
+  return ctx.road;
+}
+
+const departmentsOf = (board) => [...new Map(board.activities.filter((a) => a.department_id).map((a) => [a.department_id, { id: a.department_id, name: a.department }])).values()];
+
+/**
+ * What these words ask about department work: the parsed question, the last one again for a follow-up that names
+ * nothing ("what next?"), or null when the question belongs to the rest of the assistant.
+ */
+async function departmentQuestion(ctx, words) {
+  if (!words) return null;
+  const last = ctx.focus?.dept && scopes.fresh(ctx.focus.dept) ? ctx.focus.dept : null;
+  // Cheap check first, so an ordinary sentence does not load the whole programme.
+  if (!work.parseQuestion(words, { departments: DEPARTMENT_NAMES }) && !(last && asksAboutPlace(words) && !scopes.meansOwnWork(words))) return null;
+  const board = await roadBoard(ctx);
+  if (!board) return null;
+  let places = {};
+  try { places = await placesOf(ctx); } catch (_) { /* no other names to check */ }
+  const others = (places.businesses || []).filter((b) => b.id !== board.business_id).map((b) => b.name);
+  const q = work.parseQuestion(words, { departments: departmentsOf(board), others });
+  const names = q && (q.departmentIds.length || q.floor || q.trade || q.task);
+  if (names) return q;
+  if (last && asksAboutPlace(words) && !scopes.meansOwnWork(words)) return { departmentIds: last.departmentIds, floor: last.floor, trade: last.trade, task: null };
+  // "What should we do next?" with nothing named: everything, unless another place is the subject just now.
+  return q && !(ctx.focus?.scope && scopes.fresh(ctx.focus.scope)) ? q : null;
+}
+
+/**
+ * Department, floor or trade work from the Road to opening: the three to do now (never blocked work), what is blocked
+ * and what must be finished first, who is responsible, and whether it touches the opening date. Shown as cards and
+ * worked out again whenever a task changes, so the next eligible task comes in by itself.
+ */
+async function departmentWork(ctx, q) {
+  const board = await roadBoard(ctx);
+  if (!board) return { problem: 'No Road to opening plan is set up that this person can see.' };
+  const departments = departmentsOf(board);
+  const floorName = q.floor ? (board.floors.find((f) => f.code === q.floor)?.name || q.floor) : null;
+  const names = departments.filter((d) => q.departmentIds?.includes(d.id)).map((d) => d.name);
+  const label = [...names, q.trade ? work.tradeLabel(q.trade) : null, floorName].filter(Boolean).join(' · ') || 'All departments';
+  const sum = work.summarize(board.activities, q);
+  const nameOf = (id) => sum.byId.get(id)?.name;
+  const { summary } = board;
+  const openingEffect = (a) => (!a.feeds_opening || a.total_float == null ? undefined
+    : a.total_float < 0 ? `late for the opening by ${-a.total_float} working days`
+    : a.total_float <= 10 ? `only ${a.total_float} working days spare before it delays the opening` : undefined);
+  const line = (a) => ({
+    task: a.name, code: a.code || undefined, floor: a.floor || undefined, department: a.department,
+    responsible: a.responsible?.name || 'nobody is assigned', status: a.status === 'done' ? 'finished' : a.status === 'in_progress' ? 'in progress' : a.can_work ? 'ready to start' : 'blocked',
+    complete_first: a.waiting_on?.length ? a.waiting_on.map(nameOf).filter(Boolean).slice(0, 3) : undefined,
+    expected_start: a.status === 'in_progress' ? undefined : plainDate(a.early_start), expected_finish: plainDate(a.early_finish),
+    effect_on_opening: openingEffect(a),
+  });
+  const card = (a, i) => ({
+    id: a.todo_id || null, ref: i == null ? undefined : i + 1, title: a.code ? `${a.code} ${a.name}` : a.name,
+    status: a.status === 'done' ? 'done' : a.status === 'in_progress' ? 'in_progress' : a.can_work ? 'todo' : 'blocked',
+    department: a.department, category: board.floors.find((f) => f.code === a.floor)?.name, assignee: a.responsible?.name || null,
+    due: a.early_finish || null, overdue: a.state === 'risk', starts: a.can_work ? null : a.early_start || null,
+    waits_for: a.waiting_on?.length ? a.waiting_on.map(nameOf).filter(Boolean).slice(0, 3) : undefined,
+    holds_up: a.holds_up || undefined, departmentId: a.department_id,
+  });
+  const late = work.inScope(board.activities, q).filter((a) => a.status !== 'done' && a.feeds_opening && a.total_float != null && a.total_float < 0);
+  const deadline = {
+    opening_date: summary.target_date, forecast_opening: summary.forecast_date, spare_working_days: summary.buffer_working_days,
+    tasks_here_already_late_for_it: late.length, at_risk: !!late.length || (summary.forecast_date || '') > summary.target_date,
+  };
+
+  let top = sum.top;
+  let blocked = sum.blocked;
+  let asked;
+  if (q.task) {
+    const step = work.findStep(work.inScope(board.activities, { departmentIds: q.departmentIds }), q.task);
+    if (step) {
+      const chain = work.chainBefore(step, sum.byId.size === board.activities.length ? sum.byId : new Map(board.activities.map((a) => [a.id, a])));
+      top = chain.filter((a) => a.can_work).sort(work.byUrgency).slice(0, 3);
+      blocked = [step];
+      asked = {
+        ...line(step), steps_still_to_finish_before_it: chain.length,
+        complete_first: chain.slice(0, 6).map((a) => ({ task: a.name, responsible: a.responsible?.name || 'nobody is assigned', can_start_now: !!a.can_work, expected_finish: a.early_finish })),
+        start_now_with: top.map((a) => a.name),
+      };
+    } else if (!q.departmentIds?.length && !q.floor && !q.trade) {
+      return { problem: 'The task asked about could not be told apart from the others.', say: 'Ask in one short sentence which task they mean.' };
+    }
+  }
+
+  const ids = [...new Set([...top, ...blocked].map((a) => a.department_id))];
+  const only = q.departmentIds?.length === 1 ? q.departmentIds[0] : ids.length === 1 && !q.floor ? ids[0] : null;
+  const items = top.map(card);
+  const blockedCards = blocked.map((a) => card(a));
+  delete ctx.focus.scope;
+  ctx.focus.dept = { departmentIds: q.departmentIds || [], floor: q.floor || null, trade: q.trade || null, task: q.task || null, at: new Date().toISOString() };
+  ctx.focus.active = true;
+  remember(ctx, [...items, ...blockedCards].filter((c) => c.id));
+  ctx.walk = null;
+  ctx.show = {
+    kind: 'department', title: asked ? asked.task : `Top 3 · ${label}`, items, blocked: blockedCards, active: true,
+    open_in: { businessId: board.business_id, departmentId: only, label: only ? departments.find((d) => d.id === only)?.name : 'Road to Opening' },
+    deadline, progress: { ...sum.counts },
+  };
+  return {
+    about: label, question_task: asked, progress: sum.counts,
+    top_tasks_to_do_now: asked ? undefined : sum.top.map(line),
+    blocked_tasks: asked ? undefined : sum.blocked.map(line),
+    deadline,
+    say: asked
+      ? 'Answer in two or three short, simple sentences in the person\'s language: whether it can start now, what must be completed first, who is responsible, the expected start date (an estimate), and whether it affects the opening date. Do not read the cards out.'
+      : 'Answer in at most four short, simple sentences in the person\'s language: name the top tasks to do now in order with who is responsible; then what is blocked and what to complete first; then whether the opening date is affected. For a status question give done, in progress and blocked counts first. Never tell them to start a blocked task. Dates are estimates.',
+  };
+}
+
+/** The live list on the voice screen, worked out again after a change: the department question, or the top three. */
+async function refreshActive(ctx) {
+  if (ctx.focus?.dept) return departmentWork(ctx, ctx.focus.dept);
+  return activeWork(ctx, { walk: false });
 }
 
 // Lists of work still to do, where work already sent for review is shown apart.
@@ -814,6 +954,24 @@ async function runRead(ctx, name, args) {
   if (DOCUMENT_NAMES.has(name)) return runDocumentTool(ctx.actor, name, args, ctx.sources);
   if (PROGRAMME_NAMES.has(name)) return runProgrammeTool(ctx.actor, name, args);
   const listTool = name === 'my_day' || name === 'find_tasks';
+  // Department, floor and trade work is answered from the Road to opening, whichever list tool the AI chose.
+  if (name === 'department_work') {
+    const board = await roadBoard(ctx);
+    const departments = board ? departmentsOf(board) : [];
+    const heard = await departmentQuestion(ctx, ctx.heard);
+    const said = {
+      departmentIds: args?.department ? work.departmentsIn(departments, s(args.department, 80)).map((d) => d.id) : [],
+      floor: args?.floor ? work.floorIn(`${s(args.floor, 30)} floor`) : null,
+      trade: args?.trade ? work.tradeIn(s(args.trade, 40))?.key || null : null,
+      task: args?.task ? s(args.task, 160) : null,
+    };
+    const pick = (k) => (heard && (Array.isArray(heard[k]) ? heard[k].length : heard[k]) ? heard[k] : said[k]);
+    return departmentWork(ctx, { departmentIds: pick('departmentIds'), floor: pick('floor'), trade: pick('trade'), task: pick('task') });
+  }
+  if (listTool && !args?.person && !args?.words && !args?.section && !ctx.wantsAll && !args?.all) {
+    const q = await departmentQuestion(ctx, ctx.heard);
+    if (q) return departmentWork(ctx, q);
+  }
   const named = listTool && !!(args?.area || args?.section) && !args?.person && !args?.words;
   // A named kind of list ("today's tasks", "pending tasks"...): only those tasks, whichever list tool the AI chose.
   // "What first?" in a place ("what should we do first in Electrical?", or right after asking about one) is that
@@ -1202,7 +1360,7 @@ async function showChanged(ctx, id, kind = 'changed') {
 }
 
 module.exports = {
-  activeWork, showChanged, card, sameWork, proofHint, walkFacts, decideScope, placeIn, forgetPlaces,
+  activeWork, refreshActive, departmentWork, departmentQuestion, showChanged, card, sameWork, proofHint, walkFacts, decideScope, placeIn, forgetPlaces,
   READ_TOOLS, WRITE_TOOLS, READ_NAMES, WRITE_NAMES, VoiceError,
   runRead, prepare, perform, resolveTask, resolvePerson, slim,
 };

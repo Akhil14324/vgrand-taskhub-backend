@@ -229,11 +229,11 @@ router.get('/active', authenticate, async (req, res, next) => {
     const row = sessionId ? (await db.query('SELECT focus FROM voice_sessions WHERE id = $1 AND user_id = $2', [sessionId, req.user.id])).rows[0] : null;
     const focus = { ...((row && row.focus) || {}) };
     const ctx = { actor, focus, show: null, call: (method, path, body) => callApi(req.user.id, method, path, body) };
-    await tools.activeWork(ctx, { walk: false });
+    await tools.refreshActive(ctx);
     if (row) {
       await db.query(
         `UPDATE voice_sessions SET focus = COALESCE(focus, '{}'::jsonb) || $3::jsonb, updated_at = NOW() WHERE id = $1 AND user_id = $2`,
-        [sessionId, req.user.id, JSON.stringify({ list: focus.list || [], active: true })]
+        [sessionId, req.user.id, JSON.stringify({ list: focus.list || [], active: true, ...(focus.dept ? { dept: focus.dept } : {}) })]
       );
     }
     res.json({ show: ctx.show });
