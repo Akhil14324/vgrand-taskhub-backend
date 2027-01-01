@@ -28,7 +28,7 @@ const AREA = {
 
 const work = require('./workBoard');
 // Enough to tell whether a sentence may be about a department before the programme is loaded.
-const DEPARTMENT_NAMES = ['Construction & MEP', 'Purchase & Vendors', 'Finance & Loan', 'Hospital Setup & Handover', 'HR & Doctors', 'Approvals & Licences'].map((name, i) => ({ id: i + 1, name }));
+const DEPARTMENT_NAMES = ['Construction & MEP', 'Purchase & Vendors', 'Finance & Loan', 'Hospital Setup & Handover', 'Doctors', 'Approvals & Licences'].map((name, i) => ({ id: i + 1, name }));
 const { DOCUMENT_TOOLS, DOCUMENT_NAMES, runDocumentTool } = require('../knowledge/tools');
 const { PROGRAMME_TOOLS, PROGRAMME_NAMES, runProgrammeTool } = require('../programmeTools');
 

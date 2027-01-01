@@ -2,7 +2,7 @@ const test = require('node:test');
 const assert = require('node:assert');
 const w = require('./workBoard');
 
-const departments = [{ id: 1, name: 'Construction & MEP' }, { id: 2, name: 'Purchase & Vendors' }, { id: 3, name: 'HR & Doctors' }];
+const departments = [{ id: 1, name: 'Construction & MEP' }, { id: 2, name: 'Purchase & Vendors' }, { id: 3, name: 'Doctors' }];
 const ask = (text) => w.parseQuestion(text, { departments, others: ['VGrand Family Restaurant'] });
 const act = (id, extra) => ({ id, todo_id: id, name: `Step ${id}`, department_id: 1, status: 'open', kind: 'work', waiting_on: [], can_work: true, feeds_opening: true, total_float: 20, duration_days: 2, ...extra });
 
