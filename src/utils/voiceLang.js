@@ -349,4 +349,13 @@ function asksAboutPlace(text) {
   return WORK_QUESTION.test(t);
 }
 
-module.exports = { LANGS, CODES, normalizeLang, detectScript, romanize, soundsTelugu, wantsAll, asksMore, yesNo, navCommand, listKind, mentionsThisTask, asksAboutPlace, looksEmpty, splitReply, phrase, PHRASES };
+// A question about the speaker's own work as a whole ("my priority tasks", "show my board", "what work should I
+// complete next?", "nenu next em cheyali?"): answered from their own live top three before the AI speaks.
+const OWN_NEXT = /\bmy (priorit(y|ies)|tasks?|work|board|to-?dos?|to-?do list)\b|\b(what|which)\b[^?]*\bshould i\b[^?]*\b(next|now)\b|\bnenu\b.*\b(next|em|cheyali|cheyyali)\b|\bnaa (pani|panulu|tasks?|board)\b|నేను.*(ఏం|ఏమి|తర్వాత)|నా (పని|పనులు|టాస్క్|బోర్డ్)/i;
+const NOT_ASKING = /\b(add|create|assign|move|postpone|reschedule|remind|mark|delete|finished|completed|done)\b|జోడించు|మార్చు|అయిపోయింది|పూర్తయింది/i;
+function asksOwnNext(text) {
+  const t = String(text || '');
+  return !!t && !mentionsThisTask(t) && !NOT_ASKING.test(t) && !ORDER_OF_ONE.test(t) && OWN_NEXT.test(t);
+}
+
+module.exports = { asksOwnNext, LANGS, CODES, normalizeLang, detectScript, romanize, soundsTelugu, wantsAll, asksMore, yesNo, navCommand, listKind, mentionsThisTask, asksAboutPlace, looksEmpty, splitReply, phrase, PHRASES };

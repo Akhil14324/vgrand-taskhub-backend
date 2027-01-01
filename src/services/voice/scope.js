@@ -63,7 +63,7 @@ function sectionOf(text) {
 
 // The person's own work as a whole ("my tasks", "what is my next work", "everything"): leaves a place talked about
 // before. A follow-up without these words ("what should we do next?") stays in that place.
-const OWN_WORK = /\b(my|mine|i|me|overall|everything|all of it|every ?thing)\b|నా |నాకు|నా$|मेरा|मेरे|मेरी|मुझे|என் |எனக்கு|ನನ್ನ|ನನಗೆ/i;
+const OWN_WORK = /\b(my|mine|i|me|nenu|naa|naaku|overall|everything|all of it|every ?thing)\b|నా |నాకు|నా$|मेरा|मेरे|मेरी|मुझे|என் |எனக்கு|ನನ್ನ|ನನಗೆ/i;
 const meansOwnWork = (text) => OWN_WORK.test(String(text || ''));
 
 // A place stays the subject of the conversation for this long after it was last used.

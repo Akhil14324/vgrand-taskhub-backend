@@ -146,3 +146,9 @@ test('short confirmations in the person\'s language', () => {
   assert.equal(phrase('completed', 'te'), 'పని పూర్తయింది.');
   assert.equal(phrase('sent_review', 'mr'), 'Submitted for review.');
 });
+
+test('own-work questions are told apart from changes and department questions', () => {
+  const { asksOwnNext } = require('./voiceLang');
+  for (const t of ['What are my priority tasks?', 'Show my board', 'What work should I complete next?', 'Nenu next em cheyali?', 'నా పనులు చూపించు']) assert.ok(asksOwnNext(t), t);
+  for (const t of ['Add a task to my board', 'I finished my task', 'What comes after my task?', 'Show electrical pending tasks', 'Mark this task done']) assert.ok(!asksOwnNext(t), t);
+});

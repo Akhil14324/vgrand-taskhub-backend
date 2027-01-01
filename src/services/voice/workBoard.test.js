@@ -40,3 +40,11 @@ test('a "when can we start" question finds the step and everything before it', (
   assert.strictEqual(w.findStep(acts, 'డయాలసిస్ వాటర్ ప్లాంట్ ఇన్స్టాలేషన్ ఎప్పుడు?').id, 3);
   assert.strictEqual(w.findStep(acts, 'when can we start the swimming pool?'), null);
 });
+
+test('my own top three takes assigned department tasks by priority, without re-ordering either list', () => {
+  const t = (id, priority, due) => ({ id, priority, due_date: due });
+  const mine = [t(1, 2, '2027-01-05'), t(2, 3, '2027-01-01')];
+  const dept = [t(3, 1, '2027-02-01'), t(1, 2, '2027-01-05'), t(4, 4, null)];
+  assert.deepStrictEqual(w.mergeByPriority(mine, dept).map((x) => x.id), [3, 1, 2]);
+  assert.deepStrictEqual(w.mergeByPriority([], dept).map((x) => x.id), [3, 1, 4]);
+});

@@ -992,7 +992,7 @@ async function board(actor, programmeId, { today = todayInAppZone() } = {}) {
   const byId = new Map(g.activities.map((a) => [a.id, a]));
   const todoIds = g.activities.map((a) => a.todo_id).filter(Boolean);
   const [tasks, subs, people, managers] = await Promise.all([
-    db.query(`SELECT t.id, u.name AS assignee, p.title AS category FROM todos t LEFT JOIN users u ON u.id = t.assignee_id
+    db.query(`SELECT t.id, t.priority, t.assignee_id, u.name AS assignee, p.title AS category FROM todos t LEFT JOIN users u ON u.id = t.assignee_id
                 LEFT JOIN todos p ON p.id = t.parent_id WHERE t.id = ANY($1::int[])`, [todoIds]),
     db.query('SELECT id, parent_id, title, is_done FROM todos WHERE parent_id = ANY($1::int[]) ORDER BY id', [todoIds]),
     db.query('SELECT id, name FROM users WHERE id = ANY($1::int[])', [g.activities.map((a) => a.owner_id).filter(Boolean)]),
@@ -1036,6 +1036,8 @@ async function board(actor, programmeId, { today = todayInAppZone() } = {}) {
     s.dependents = dependents.get(a.id) || [];
     s.holds_up = downstream.get(a.id) || 0;
     s.responsible = person(a);
+    s.priority = (a.todo_id && task.get(a.todo_id)?.priority) || null;
+    s.assignee_id = (a.todo_id && task.get(a.todo_id)?.assignee_id) || null;
     s.category = (a.todo_id && task.get(a.todo_id)?.category) || null;
     s.subtasks = (a.todo_id && subtasks.get(a.todo_id)) || [];
     s.impact = insights.impactOf(s);

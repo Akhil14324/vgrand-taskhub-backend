@@ -5,7 +5,7 @@
 const crypto = require('crypto');
 const db = require('../../db');
 const { todayInAppZone, APP_TIMEZONE } = require('../../utils/recurrence');
-const { LANGS, normalizeLang, detectScript, yesNo, splitReply, listKind, mentionsThisTask, soundsTelugu, romanize, wantsAll, asksMore, asksAboutPlace, phrase } = require('../../utils/voiceLang');
+const { LANGS, normalizeLang, detectScript, yesNo, splitReply, listKind, mentionsThisTask, soundsTelugu, romanize, wantsAll, asksMore, asksAboutPlace, asksOwnNext, phrase } = require('../../utils/voiceLang');
 const tools = require('./tools');
 const { fresh: scopeFresh, meansOwnWork } = require('./scope');
 
@@ -324,6 +324,11 @@ async function turn(opts) {
     } else if (heard && ctx.listKind && !result) {
       preloadCall = { name: 'find_tasks', args: { which: ctx.listKind } };
       try { preloaded = await tools.runRead(ctx, 'find_tasks', preloadCall.args); } catch (err) { preloaded = { problem: 'The tasks could not be loaded just now.' }; }
+    } else if (heard && !result && !s.pending && asksOwnNext(heard) && !(await tools.placeIn(ctx, heard).catch(() => null))?.ids) {
+      // The person's own work ("my priority tasks", "what should I do next?"): their live top three, nothing made up.
+      const mine = /\bboard\b|బోర్డ్/i.test(heard) ? { section: 'my_todos' } : { section: 'everything' };
+      preloadCall = { name: 'my_day', args: mine };
+      try { preloaded = await tools.runRead(ctx, 'my_day', mine); } catch (err) { preloaded = { problem: 'The tasks could not be loaded just now.' }; }
     } else if (heard && !result && !s.pending && asksAboutPlace(heard)) {
       // "What should we do next in Construction?", "Marketing work": a place named in a question about work shows
       // that place's top three at once, whatever the AI would pick.

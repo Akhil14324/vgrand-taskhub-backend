@@ -152,6 +152,20 @@ function summarize(activities, q) {
   };
 }
 
+/**
+ * Two lists already in their own order (My Work's, and the department tasks assigned to the person) as one: the more
+ * important head goes first (management's priority, then the nearer date). Neither list is re-ordered inside.
+ */
+function mergeByPriority(mine, dept, limit = 3) {
+  const a = [...mine]; const b = [...dept]; const out = [];
+  const key = (t) => `${t.priority || 5}|${String(t.due_date || t.deadline_date || '9999-12-31').slice(0, 10)}`;
+  while (out.length < limit && (a.length || b.length)) {
+    const next = !b.length || (a.length && key(a[0]) <= key(b[0])) ? a.shift() : b.shift();
+    if (!out.some((t) => t.id === next.id)) out.push(next);
+  }
+  return out;
+}
+
 const tradeLabel = (key) => TRADES.find((t) => t.key === key)?.label || null;
 
-module.exports = { parseQuestion, departmentsIn, tradeIn, floorIn, inScope, findStep, chainBefore, summarize, byUrgency, tradeLabel, TRADES };
+module.exports = { mergeByPriority, parseQuestion, departmentsIn, tradeIn, floorIn, inScope, findStep, chainBefore, summarize, byUrgency, tradeLabel, TRADES };

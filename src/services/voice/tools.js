@@ -477,10 +477,29 @@ async function overallTop(ctx) {
     ? plan.top.map((x) => byId.get(x.id)).filter(Boolean).slice(0, TOP)
     : items.filter((t) => t.plan && t.plan.rank && !t.plan.coordinating).sort((a, b) => a.plan.rank - b.plan.rank).slice(0, TOP);
   const mine = items.filter((t) => !t.plan?.coordinating);
+  // Department tasks are kept off My Work, so the ones assigned to the person are added here: "my priority tasks"
+  // means across every department they can see.
+  const dept = await myDepartmentTasks(ctx, byId);
   return {
-    today, top, open: mine.length, overdue: mine.filter((t) => t.plan?.urgency === 'overdue').length,
+    today, top: work.mergeByPriority(top, dept.top, TOP), open: mine.length + dept.open, overdue: mine.filter((t) => t.plan?.urgency === 'overdue').length,
     unblock: plan.first && plan.first.kind === 'unblock' ? plan.first : null,
   };
+}
+
+/** The department (Road to opening) tasks assigned to the person: those that can start now, in the order of work. */
+async function myDepartmentTasks(ctx, known) {
+  const none = { top: [], open: 0 };
+  try {
+    const board = await roadBoard(ctx);
+    const open = (board?.activities || []).filter((a) => a.todo_id && a.assignee_id === ctx.actor.id && a.status !== 'done' && !a.switched_off && !known.has(a.todo_id));
+    const ready = open.filter((a) => a.can_work).sort(work.byUrgency).slice(0, TOP);
+    if (!ready.length) return { top: [], open: open.length };
+    const rows = (await apiData(ctx, 'GET', `/voice/internal/task-rows?ids=${ready.map((a) => a.todo_id).join(',')}`)).tasks || [];
+    const byId = new Map(rows.map((t) => [t.id, t]));
+    return { top: ready.map((a) => byId.get(a.todo_id)).filter(Boolean), open: open.length };
+  } catch (_) {
+    return none;
+  }
 }
 
 const PLACES = new Set(scopes.KIND_ORDER);
@@ -689,6 +708,8 @@ async function departmentQuestion(ctx, words) {
   const q = work.parseQuestion(words, { departments: departmentsOf(board), others });
   const names = q && (q.departmentIds.length || q.floor || q.trade || q.task);
   if (names) return q;
+  // "Hospital" or "all departments" said out loud: everything again, not the department talked about before.
+  if (q && /hospital|హాస్పిటల్|all departments|every department|road to opening/i.test(words)) return q;
   if (last && asksAboutPlace(words) && !scopes.meansOwnWork(words)) return { departmentIds: last.departmentIds, floor: last.floor, trade: last.trade, task: null };
   // "What should we do next?" with nothing named: everything, unless another place is the subject just now.
   return q && !(ctx.focus?.scope && scopes.fresh(ctx.focus.scope)) ? q : null;
@@ -722,6 +743,7 @@ async function departmentWork(ctx, q) {
   const card = (a, i) => ({
     id: a.todo_id || null, ref: i == null ? undefined : i + 1, title: a.code ? `${a.code} ${a.name}` : a.name,
     status: a.status === 'done' ? 'done' : a.status === 'in_progress' ? 'in_progress' : a.can_work ? 'todo' : 'blocked',
+    priority: a.priority || null, priority_name: PRIORITY_NAMES[a.priority] || null, high: !!a.priority && a.priority <= 2,
     department: a.department, category: board.floors.find((f) => f.code === a.floor)?.name, assignee: a.responsible?.name || null,
     due: a.early_finish || null, overdue: a.state === 'risk', starts: a.can_work ? null : a.early_start || null,
     waits_for: a.waiting_on?.length ? a.waiting_on.map(nameOf).filter(Boolean).slice(0, 3) : undefined,
